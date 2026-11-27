@@ -2,6 +2,7 @@ package coordinator_test
 
 import (
 	"bytes"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -631,6 +632,56 @@ func TestTransactionCoordinator_RestoreBlockDataFromStorage(t *testing.T) {
 	nrTxs, err = tc.RestoreBlockDataFromStorage(body)
 	assert.Equal(t, 1, nrTxs)
 	assert.Nil(t, err)
+}
+
+// KLC-2978: restoring a rolled-back block into the pools deletes its stored logs, even when
+// the tx restore fails.
+func TestTransactionCoordinator_RestoreBlockDataFromStorageRemovesTheBlockLogs(t *testing.T) {
+	t.Parallel()
+
+	cache, err := storageUnit.NewCache(storageUnit.CacheConfig{Type: storageUnit.LRUCache, Capacity: 10, Shards: 1})
+	require.Nil(t, err)
+	logsStorer, err := storageUnit.NewStorageUnit(cache, memorydb.New())
+	require.Nil(t, err)
+	txLogs, err := transactionLog.NewTxLogProcessor(transactionLog.ArgTxLogProcessor{
+		Storer:               logsStorer,
+		Marshalizer:          &commonMock.MarshalizerMock{},
+		SaveInStorageEnabled: true,
+	})
+	require.Nil(t, err)
+
+	errRestore := errors.New("tx missing from storage")
+	tc, err := coordinator.NewTransactionCoordinator(
+		&commonMock.HasherMock{},
+		&commonMock.MarshalizerMock{},
+		&commonMock.AccountsStub{},
+		&commonMock.AccountsStub{},
+		&commonMock.RequestHandlerStub{},
+		&commonMock.PreProcessorMock{
+			RestoreBlockDataIntoPoolsCalled: func(_ *block.Block) (int, error) {
+				return 0, errRestore
+			},
+		},
+		&commonMock.FeeAccumulatorStub{},
+		&commonMock.FeeHandlerStub{},
+		txLogs,
+		newForkController(),
+		&commonMock.SCProcessorMock{},
+	)
+	require.Nil(t, err)
+
+	txHash := []byte("tx_hash1")
+	logs := []*vmcommon.LogEntry{{Identifier: []byte("event"), Address: []byte("sc")}}
+	require.Nil(t, txLogs.SaveLog(txHash, []byte("sender"), &transaction.SmartContract{Address: []byte("sc")}, 0, logs))
+	require.Nil(t, txLogs.SaveLogsToStorage())
+	_, err = logsStorer.Get(txHash)
+	require.Nil(t, err)
+
+	_, err = tc.RestoreBlockDataFromStorage(&block.Block{Header: &block.BlockHeader{Epoch: 1}, TxHashes: [][]byte{txHash}})
+	require.Equal(t, errRestore, err)
+
+	_, err = logsStorer.Get(txHash)
+	require.NotNil(t, err)
 }
 
 func TestTransactionCoordinator_RemoveTxsFromPool(t *testing.T) {

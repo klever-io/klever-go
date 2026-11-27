@@ -42,6 +42,12 @@ func (tlp *TxLogProcessor) RemoveLog(_ []byte) {
 	// no-op: SaveLog discards every log, so there is nothing to remove
 }
 
+// RemoveStoredLogs does nothing
+func (tlp *TxLogProcessor) RemoveStoredLogs(_ [][]byte, _ uint32) error {
+	// no-op: SaveLogsToStorage stores nothing, so there is nothing to remove
+	return nil
+}
+
 // IsInterfaceNil returns true if there is no value under the interface
 func (tlp *TxLogProcessor) IsInterfaceNil() bool {
 	return tlp == nil

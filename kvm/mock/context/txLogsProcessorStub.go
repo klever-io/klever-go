@@ -7,9 +7,10 @@ import (
 
 // TxLogsProcessorStub -
 type TxLogsProcessorStub struct {
-	GetLogCalled    func(txHash []byte) (data.LogHandler, error)
-	SaveLogCalled   func(txHash []byte, sender []byte, tc data.SmartContractHandler, contractID int, vmLogs []*vmcommon.LogEntry) error
-	RemoveLogCalled func(txHash []byte)
+	GetLogCalled           func(txHash []byte) (data.LogHandler, error)
+	SaveLogCalled          func(txHash []byte, sender []byte, tc data.SmartContractHandler, contractID int, vmLogs []*vmcommon.LogEntry) error
+	RemoveLogCalled        func(txHash []byte)
+	RemoveStoredLogsCalled func(txHashes [][]byte, epoch uint32) error
 }
 
 // GetLog -
@@ -54,4 +55,13 @@ func (txls *TxLogsProcessorStub) RemoveLog(txHash []byte) {
 	if txls.RemoveLogCalled != nil {
 		txls.RemoveLogCalled(txHash)
 	}
+}
+
+// RemoveStoredLogs -
+func (txls *TxLogsProcessorStub) RemoveStoredLogs(txHashes [][]byte, epoch uint32) error {
+	if txls.RemoveStoredLogsCalled != nil {
+		return txls.RemoveStoredLogsCalled(txHashes, epoch)
+	}
+
+	return nil
 }

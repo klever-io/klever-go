@@ -26,6 +26,11 @@ type multiEpochRemover interface {
 	RemoveFromAllActivePersisters(key []byte) error
 }
 
+// epochRemover also reaches an epoch's persister outside the active window
+type epochRemover interface {
+	RemoveFromEpoch(key []byte, epoch uint32) error
+}
+
 // ArgTxLogProcessor defines the arguments needed for transaction logs processor
 type ArgTxLogProcessor struct {
 	Storer               storage.Storer
@@ -222,6 +227,28 @@ func (tlp *txLogProcessor) removeStoredLog(key []byte) error {
 	}
 
 	return tlp.storer.Remove(key)
+}
+
+// RemoveStoredLogs deletes, right away, the stored logs of a rolled-back block's txs from the
+// epoch the block was written in; a replay on the new chain writes them again. A failed
+// remove does not stop the rest; the first error is returned.
+func (tlp *txLogProcessor) RemoveStoredLogs(txHashes [][]byte, epoch uint32) error {
+	remover, isEpochRemover := tlp.storer.(epochRemover)
+
+	var firstErr error
+	for _, txHash := range txHashes {
+		var err error
+		if isEpochRemover {
+			err = remover.RemoveFromEpoch(txHash, epoch)
+		} else {
+			err = tlp.removeStoredLog(txHash)
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	return firstErr
 }
 
 // RemoveLog drops every cached log of a tx and stages the removal of its stored log,

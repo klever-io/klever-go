@@ -583,6 +583,37 @@ func (ps *PruningStorer) RemoveFromAllActivePersisters(key []byte) error {
 	ps.lock.Lock()
 	defer ps.lock.Unlock()
 
+	firstErr := ps.removeFromActivePersisters(key)
+	ps.cacher.Remove(key)
+
+	return firstErr
+}
+
+// RemoveFromEpoch removes the key from the cache, every active persister and the persister of the
+// given epoch, opening it if it is closed. It reaches data written in an epoch the active window
+// has since left, as after a rollback across an epoch boundary. Returns the first error.
+func (ps *PruningStorer) RemoveFromEpoch(key []byte, epoch uint32) error {
+	ps.lock.Lock()
+	defer ps.lock.Unlock()
+
+	firstErr := ps.removeFromActivePersisters(key)
+	if pd, ok := ps.persistersMapByEpoch[epoch]; ok {
+		persister, closePersister, err := ps.createAndInitPersisterIfClosed(pd)
+		if err == nil {
+			err = persister.Remove(key)
+			closePersister()
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	ps.cacher.Remove(key)
+
+	return firstErr
+}
+
+// removeFromActivePersisters must be called under the write lock
+func (ps *PruningStorer) removeFromActivePersisters(key []byte) error {
 	var firstErr error
 	for _, pd := range ps.activePersisters {
 		err := pd.persister.Remove(key)
@@ -590,8 +621,6 @@ func (ps *PruningStorer) RemoveFromAllActivePersisters(key []byte) error {
 			firstErr = err
 		}
 	}
-
-	ps.cacher.Remove(key)
 
 	return firstErr
 }
