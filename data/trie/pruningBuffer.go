@@ -6,6 +6,9 @@ import (
 	"sync"
 )
 
+// cancelOverflowLogInterval spaces the warnings for cancels admitted past the buffer size.
+const cancelOverflowLogInterval = 100
+
 type pruningBuffer struct {
 	mutOp  sync.RWMutex
 	buffer [][]byte
@@ -25,11 +28,14 @@ func (pb *pruningBuffer) add(rootHash []byte) {
 
 	// A cancel is never dropped and supersedes a queued prune of the same key, which FIFO replay
 	// would otherwise run first. A full buffer only drops prunes, which leak nodes at worst.
+	// Cancels may therefore grow the buffer past its size while pruning stays blocked.
+	// A prune queued after a cancel of the same key stays queued, but may reclaim nothing: the
+	// cancel replays first and evicts the only waiting list entry of that key.
 	if isCancelPrune(rootHash) {
 		pruneEntry := append(bytes.Clone(rootHash[:len(rootHash)-1]), byte(prune))
 		pb.buffer = slices.DeleteFunc(pb.buffer, func(entry []byte) bool { return bytes.Equal(entry, pruneEntry) })
-		if pb.isFull() {
-			log.Warn("pruning buffer is full, keeping cancel prune", "rootHash", rootHash, "len", len(pb.buffer))
+		if pb.isFull() && (len(pb.buffer)-int(pb.size))%cancelOverflowLogInterval == 0 {
+			log.Warn("pruning buffer is full, keeping cancel prune", "rootHash", rootHash, "len", len(pb.buffer)+1)
 		}
 	} else if pb.isFull() {
 		log.Warn("pruning buffer is full", "rootHash", rootHash)
