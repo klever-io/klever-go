@@ -3,6 +3,7 @@ package trie
 import (
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/klever-io/klever-go/common/mock"
@@ -33,130 +34,119 @@ func (db *failOncePutDb) Put(key, val []byte) error {
 }
 
 func requireAllInDb(t *testing.T, db data.DBWriteCacher, hashes data.ModifiedHashes) {
+	t.Helper()
+
 	for h := range hashes {
-		key, _ := hex.DecodeString(h)
-		_, err := db.Get(key)
-		assert.Nil(t, err, "node %s missing from db", h)
+		key, err := hex.DecodeString(h)
+		require.NoError(t, err)
+
+		_, err = db.Get(key)
+		require.NoError(t, err, "node %s missing from db", h)
 	}
 }
 
+// allNodeHashes runs setHash before the commit under test, so that commit starts
+// from already hashed nodes.
 func allNodeHashes(t *testing.T, n node) data.ModifiedHashes {
+	t.Helper()
+
 	require.Nil(t, n.setHash())
 	hashes := make(data.ModifiedHashes)
 	require.Nil(t, n.getDirtyHashes(hashes))
 	return hashes
 }
 
-func TestLeafNode_commitRetryAfterFailedPutWritesNode(t *testing.T) {
+func TestNode_commitRetryAfterFailedPutWritesEveryNode(t *testing.T) {
 	t.Parallel()
 
-	db := newFailOncePutDb(1)
-	ln := getLn(getTestMarshalizerAndHasher())
-	hashes := allNodeHashes(t, ln)
+	newLeaf := func() node { return getLn(getTestMarshalizerAndHasher()) }
+	newBranch := func() node {
+		bn, _ := getBnAndCollapsedBn(getTestMarshalizerAndHasher())
+		return bn
+	}
+	newExtension := func() node { return getCanonicalEn() }
 
-	err := ln.commit(false, 0, 5, db, db)
-	assert.Equal(t, errInjectedPut, err)
-	assert.True(t, ln.isDirty())
+	testCases := []struct {
+		name           string
+		newNode        func() node
+		failAt         int
+		numNodes       int
+		checkAfterFail func(t *testing.T, n node)
+	}{
+		{name: "leaf own put", newNode: newLeaf, failAt: 1, numNodes: 1},
+		{
+			// puts run child 2, child 6, child 13, then the branch
+			name:     "branch child put",
+			newNode:  newBranch,
+			failAt:   2,
+			numNodes: 4,
+			checkAfterFail: func(t *testing.T, n node) {
+				assert.True(t, n.(*branchNode).children[6].isDirty())
+			},
+		},
+		{name: "branch own put", newNode: newBranch, failAt: 4, numNodes: 4},
+		// puts run the three leaves, the branch child, then the extension
+		{name: "extension child put", newNode: newExtension, failAt: 3, numNodes: 5},
+		{name: "extension own put", newNode: newExtension, failAt: 5, numNodes: 5},
+	}
 
-	err = ln.commit(false, 0, 5, db, db)
-	assert.Nil(t, err)
-	assert.False(t, ln.isDirty())
-	assert.Equal(t, 2, db.puts)
-	requireAllInDb(t, db, hashes)
-}
+	for _, tc := range testCases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-func TestBranchNode_commitRetryAfterFailedChildPutWritesEveryNode(t *testing.T) {
-	t.Parallel()
+			db := newFailOncePutDb(tc.failAt)
+			n := tc.newNode()
+			hashes := allNodeHashes(t, n)
+			require.Len(t, hashes, tc.numNodes)
 
-	// puts run child 2, child 6, child 13, then the branch: fail child 6
-	db := newFailOncePutDb(2)
-	bn, _ := getBnAndCollapsedBn(getTestMarshalizerAndHasher())
-	hashes := allNodeHashes(t, bn)
-	require.Len(t, hashes, 4)
+			err := n.commit(false, 0, 5, db, db)
+			assert.Equal(t, errInjectedPut, err)
+			assert.True(t, n.isDirty())
+			if tc.checkAfterFail != nil {
+				tc.checkAfterFail(t, n)
+			}
 
-	err := bn.commit(false, 0, 5, db, db)
-	assert.Equal(t, errInjectedPut, err)
-	assert.True(t, bn.isDirty())
-	assert.True(t, bn.children[6].isDirty())
-
-	err = bn.commit(false, 0, 5, db, db)
-	assert.Nil(t, err)
-	assert.False(t, bn.isDirty())
-	requireAllInDb(t, db, hashes)
-}
-
-func TestBranchNode_commitRetryAfterFailedOwnPutWritesNode(t *testing.T) {
-	t.Parallel()
-
-	db := newFailOncePutDb(4)
-	bn, _ := getBnAndCollapsedBn(getTestMarshalizerAndHasher())
-	hashes := allNodeHashes(t, bn)
-
-	err := bn.commit(false, 0, 5, db, db)
-	assert.Equal(t, errInjectedPut, err)
-	assert.True(t, bn.isDirty())
-
-	err = bn.commit(false, 0, 5, db, db)
-	assert.Nil(t, err)
-	assert.False(t, bn.isDirty())
-	assert.Equal(t, 5, db.puts)
-	requireAllInDb(t, db, hashes)
-}
-
-func TestExtensionNode_commitRetryAfterFailedOwnPutWritesNode(t *testing.T) {
-	t.Parallel()
-
-	// puts run the three leaves, the branch child, then the extension
-	db := newFailOncePutDb(5)
-	en := getCanonicalEn()
-	hashes := allNodeHashes(t, en)
-	require.Len(t, hashes, 5)
-
-	err := en.commit(false, 0, 5, db, db)
-	assert.Equal(t, errInjectedPut, err)
-	assert.True(t, en.isDirty())
-
-	err = en.commit(false, 0, 5, db, db)
-	assert.Nil(t, err)
-	assert.False(t, en.isDirty())
-	assert.Equal(t, 6, db.puts)
-	requireAllInDb(t, db, hashes)
-}
-
-func TestExtensionNode_commitRetryAfterFailedChildPutWritesEveryNode(t *testing.T) {
-	t.Parallel()
-
-	db := newFailOncePutDb(3)
-	en := getCanonicalEn()
-	hashes := allNodeHashes(t, en)
-
-	err := en.commit(false, 0, 5, db, db)
-	assert.Equal(t, errInjectedPut, err)
-	assert.True(t, en.isDirty())
-
-	err = en.commit(false, 0, 5, db, db)
-	assert.Nil(t, err)
-	assert.False(t, en.isDirty())
-	requireAllInDb(t, db, hashes)
+			err = n.commit(false, 0, 5, db, db)
+			assert.Nil(t, err)
+			assert.False(t, n.isDirty())
+			// one extra put for the failed one: persisted nodes are not rewritten
+			assert.Equal(t, tc.numNodes+1, db.puts)
+			requireAllInDb(t, db, hashes)
+		})
+	}
 }
 
 func TestPatriciaMerkleTrie_CommitRetryAfterFailedPutPersistsEveryNode(t *testing.T) {
 	t.Parallel()
 
-	for failAt := 1; failAt <= 4; failAt++ {
-		db := newFailOncePutDb(failAt)
-		tr := initTrie()
-		tr.trieStorage.(*trieStorageManager).db = db
-		hashes := allNodeHashes(t, tr.root)
-		require.GreaterOrEqual(t, len(hashes), failAt)
+	const numNodes = 6
 
-		err := tr.Commit()
-		assert.Equal(t, errInjectedPut, err, "failAt %d", failAt)
-		assert.True(t, tr.root.isDirty(), "failAt %d", failAt)
+	// level 5 keeps the whole trie in memory, level 1 collapses during the commit
+	for _, maxTrieLevelInMemory := range []uint{5, 1} {
+		// the last put is the root, behind the clean-root early return of Commit
+		for failAt := 1; failAt <= numNodes; failAt++ {
+			maxTrieLevelInMemory, failAt := maxTrieLevelInMemory, failAt
+			t.Run(fmt.Sprintf("level %d failAt %d", maxTrieLevelInMemory, failAt), func(t *testing.T) {
+				t.Parallel()
 
-		err = tr.Commit()
-		assert.Nil(t, err, "failAt %d", failAt)
-		assert.False(t, tr.root.isDirty(), "failAt %d", failAt)
-		requireAllInDb(t, db, hashes)
+				db := newFailOncePutDb(failAt)
+				tr := initTrie()
+				tr.trieStorage.(*trieStorageManager).db = db
+				tr.maxTrieLevelInMemory = maxTrieLevelInMemory
+				hashes := allNodeHashes(t, tr.root)
+				require.Len(t, hashes, numNodes)
+
+				err := tr.Commit()
+				assert.Equal(t, errInjectedPut, err)
+				assert.True(t, tr.root.isDirty())
+
+				err = tr.Commit()
+				assert.Nil(t, err)
+				assert.False(t, tr.root.isDirty())
+				assert.Equal(t, numNodes+1, db.puts)
+				requireAllInDb(t, db, hashes)
+			})
+		}
 	}
 }
