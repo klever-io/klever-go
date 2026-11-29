@@ -105,3 +105,66 @@ func TestFileLogging_ChangeFileLifeSpanAfterCloseShouldErr(t *testing.T) {
 	err = fl.ChangeFileLifeSpan(time.Second)
 	assert.True(t, errors.Is(err, common.ErrFileLoggingProcessIsClosed))
 }
+
+func createOldLogFiles(t *testing.T, logsDir string, prefix string, numFiles int) []string {
+	err := os.MkdirAll(logsDir, os.ModePerm)
+	assert.Nil(t, err)
+
+	names := make([]string, 0, numFiles)
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < numFiles; i++ {
+		name := prefix + "-" + start.Add(time.Duration(i)*time.Hour).Format(backupTimeFormat) + ".log"
+		err = os.WriteFile(filepath.Join(logsDir, name), []byte("log"), 0600)
+		assert.Nil(t, err)
+		names = append(names, name)
+	}
+
+	return names
+}
+
+func TestFileLogging_CheckAndRemoveShouldKeepLessThanMaxBackups(t *testing.T) {
+	t.Parallel()
+
+	t.Run("as many files as max backups", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		names := createOldLogFiles(t, filepath.Join(dir, logsDirectory), "klever-go", 10)
+		fl := &fileLogging{
+			workingDir:      dir,
+			defaultLogsPath: logsDirectory,
+			logFilePrefix:   "klever-go",
+			MaxBackups:      10,
+		}
+
+		err := fl.checkAndRemove()
+		assert.Nil(t, err)
+
+		files, _ := fl.oldLogFiles()
+		assert.Equal(t, 9, len(files))
+		_, err = os.Stat(filepath.Join(dir, logsDirectory, names[0]))
+		assert.True(t, os.IsNotExist(err), "oldest file should have been removed")
+	})
+	t.Run("more files than max backups", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		names := createOldLogFiles(t, filepath.Join(dir, logsDirectory), "klever-go", 10)
+		fl := &fileLogging{
+			workingDir:      dir,
+			defaultLogsPath: logsDirectory,
+			logFilePrefix:   "klever-go",
+			MaxBackups:      5,
+		}
+
+		err := fl.checkAndRemove()
+		assert.Nil(t, err)
+
+		files, _ := fl.oldLogFiles()
+		assert.Equal(t, 4, len(files))
+		for _, name := range names[6:] {
+			_, err = os.Stat(filepath.Join(dir, logsDirectory, name))
+			assert.Nil(t, err, "newest files should be kept")
+		}
+	})
+}
