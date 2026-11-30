@@ -734,3 +734,67 @@ func TestShouldNotRemoveSnapshotDbIfItIsStillInUse(t *testing.T) {
 	assert.Nil(t, val)
 	assert.NotNil(t, err)
 }
+
+func TestTrieCancelPruneOnFullPruningBufferKeepsQueuedPruneFromDeleting(t *testing.T) {
+	t.Parallel()
+
+	run := func(cancel bool) (*trieStorageManager, []byte) {
+		tr, trieStorage, _ := newEmptyTrie()
+		require.Nil(t, tr.Update([]byte("doe"), []byte("reindeer")))
+		require.Nil(t, tr.Update([]byte("dog"), []byte("puppy")))
+		require.Nil(t, tr.Commit())
+		oldRootHash, _ := tr.RootHash()
+		require.Nil(t, tr.Update([]byte("dog"), []byte("doee")))
+		require.Nil(t, tr.Commit())
+		trieStorage.CancelPrune(oldRootHash, data.NewRoot)
+
+		trieStorage.pruningBuffer = newPruningBuffer(1)
+		trieStorage.EnterPruningBufferingMode()
+		trieStorage.Prune(oldRootHash, data.OldRoot)
+		if cancel {
+			trieStorage.CancelPrune(oldRootHash, data.OldRoot)
+		}
+		trieStorage.ExitPruningBufferingMode()
+		trieStorage.Prune([]byte("flush"), data.OldRoot)
+
+		return trieStorage, oldRootHash
+	}
+
+	trieStorage, oldRootHash := run(false)
+	_, err := trieStorage.Database().Get(oldRootHash)
+	require.NotNil(t, err, "control: the queued prune deletes the old root")
+
+	trieStorage, oldRootHash = run(true)
+	_, err = trieStorage.Database().Get(oldRootHash)
+	assert.Nil(t, err)
+	assert.Equal(t, 0, trieStorage.pruningBuffer.len())
+}
+
+func TestTrieCancelPruneIsAdmittedByPruningBufferFilledByAnotherRoot(t *testing.T) {
+	t.Parallel()
+
+	tr, trieStorage, _ := newEmptyTrie()
+	require.Nil(t, tr.Update([]byte("doe"), []byte("reindeer")))
+	require.Nil(t, tr.Update([]byte("dog"), []byte("puppy")))
+	require.Nil(t, tr.Commit())
+	oldRootHash, err := tr.RootHash()
+	require.Nil(t, err)
+	require.Nil(t, tr.Update([]byte("dog"), []byte("doee")))
+	require.Nil(t, tr.Commit())
+	trieStorage.CancelPrune(oldRootHash, data.NewRoot)
+
+	trieStorage.pruningBuffer = newPruningBuffer(1)
+	trieStorage.EnterPruningBufferingMode()
+	trieStorage.Prune([]byte("other"), data.OldRoot)
+	trieStorage.CancelPrune(oldRootHash, data.OldRoot)
+	assert.Equal(t, 2, trieStorage.pruningBuffer.len())
+	trieStorage.ExitPruningBufferingMode()
+
+	// the first prune drains the buffer, so the cancel is applied before the old root is pruned
+	trieStorage.Prune([]byte("flush"), data.OldRoot)
+	trieStorage.Prune(oldRootHash, data.OldRoot)
+
+	_, err = trieStorage.Database().Get(oldRootHash)
+	assert.Nil(t, err)
+	assert.Equal(t, 0, trieStorage.pruningBuffer.len())
+}
