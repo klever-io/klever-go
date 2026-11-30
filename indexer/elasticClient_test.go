@@ -3,6 +3,8 @@ package indexer
 import (
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -29,6 +31,34 @@ func TestDoBulkRemoveByTimestamp_EncodeError(t *testing.T) {
 	err = ec.DoBulkRemoveByTimestamp("test-index", 12345)
 	// May or may not error depending on ES availability - just verify no panic
 	_ = err
+}
+
+func TestDoBulkRemoveByTimestamp_StatusCode(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		status  int
+		body    string
+		wantErr bool
+	}{
+		{http.StatusOK, `{"deleted":1,"failures":[]}`, false},
+		{http.StatusConflict, `{"deleted":0,"version_conflicts":1,"failures":[{"status":409}]}`, true},
+		{http.StatusTooManyRequests, `{"error":{"type":"es_rejected_execution_exception"},"status":429}`, true},
+		{http.StatusInternalServerError, `{"error":{"type":"exception"},"status":500}`, true},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Elastic-Product", "Elasticsearch")
+			w.WriteHeader(tc.status)
+			_, _ = w.Write([]byte(tc.body))
+		}))
+
+		ec, err := NewElasticClient(elasticsearch.Config{Addresses: []string{srv.URL}})
+		require.NoError(t, err)
+
+		err = ec.DoBulkRemoveByTimestamp(accountsKDAHistoryIndex, 12345)
+		srv.Close()
+		require.Equal(t, tc.wantErr, err != nil, "status %d: %v", tc.status, err)
+	}
 }
 
 func TestDoSearch_ValidInput(t *testing.T) {
