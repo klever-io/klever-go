@@ -179,17 +179,15 @@ func (instance *Wasmer2Instance) CallFunction(functionName string) error {
 	var wasmFunctionName = cCString(functionName)
 	defer cFree(unsafe.Pointer(wasmFunctionName)) // #nosec G103: free is used to free the memory allocated by cCString
 
-	var callResult = cWasmerInstanceCall(
-		instance.cgoInstance,
-		wasmFunctionName,
+	return callExecutorWith(
+		func() cWasmerResultT {
+			return cWasmerInstanceCall(instance.cgoInstance, wasmFunctionName)
+		},
+		func(detail string, readErr error) error {
+			err := fmt.Errorf("failed to call the `%s` exported function", functionName)
+			return wrapLastError(err, detail, readErr)
+		},
 	)
-
-	if callResult != cWasmerOk {
-		err := fmt.Errorf("failed to call the `%s` exported function", functionName)
-		return newWrappedError(err)
-	}
-
-	return nil
 }
 
 // HasFunction checks if loaded contract has a function (endpoint) with given name.
