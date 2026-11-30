@@ -478,6 +478,30 @@ func (context *outputContext) TransferKDA(
 		return 0, err
 	}
 
+	gasRemaining, err := context.gasForPostTransferExecution(callInput, isSmartContract, isExecution, gasConsumedByTransfer)
+	if err != nil {
+		return 0, err
+	}
+
+	destAcc, _ := context.GetOutputAccount(transfersArgs.Destination)
+	outputAcc, ok := vmOutput.OutputAccounts[string(transfersArgs.Destination)]
+
+	if ok {
+		AppendOutputTransfers(destAcc, outputAcc.OutputTransfers...)
+	}
+
+	context.host.CompleteLogEntriesWithCallType(vmOutput, getExecutionTypeString(executionType, isBackTransfer))
+
+	context.outputState.Logs = append(context.outputState.Logs, vmOutput.Logs...)
+	return gasRemaining, nil
+}
+
+func (context *outputContext) gasForPostTransferExecution(
+	callInput *vmcommon.ContractCallInput,
+	isSmartContract bool,
+	isExecution bool,
+	gasConsumedByTransfer uint64,
+) (uint64, error) {
 	gasRemaining := uint64(0)
 
 	if callInput != nil && isSmartContract {
@@ -495,16 +519,6 @@ func (context *outputContext) TransferKDA(
 		}
 	}
 
-	destAcc, _ := context.GetOutputAccount(transfersArgs.Destination)
-	outputAcc, ok := vmOutput.OutputAccounts[string(transfersArgs.Destination)]
-
-	if ok {
-		AppendOutputTransfers(destAcc, outputAcc.OutputTransfers...)
-	}
-
-	context.host.CompleteLogEntriesWithCallType(vmOutput, getExecutionTypeString(executionType, isBackTransfer))
-
-	context.outputState.Logs = append(context.outputState.Logs, vmOutput.Logs...)
 	return gasRemaining, nil
 }
 
