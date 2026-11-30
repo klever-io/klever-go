@@ -433,9 +433,7 @@ func (ec *elasticClient) DoBulkRemoveByTimestamp(index string, timestamp time.Du
 		return err
 	}
 
-	defer closeResponseBody(res, "elasticClient.DoBulkRemoveByTimestamp")
-
-	return nil
+	return parseResponse(res, nil, elasticDefaultErrorResponseHandler)
 }
 
 // DoSearch performs a search query on elasticsearch
