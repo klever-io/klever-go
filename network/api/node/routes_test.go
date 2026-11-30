@@ -554,6 +554,7 @@ func getRoutesConfig() config.APIRoutesConfig {
 					{Name: "/p2pstatus", Open: true, Secured: true},
 					{Name: "/debug", Open: true, Secured: true},
 					{Name: "/peerinfo", Open: true, Secured: true},
+					{Name: "/set-redundancy", Open: true, Secured: true},
 				},
 			},
 		},
@@ -596,5 +597,39 @@ func TestNodeDiagnosticRoutes_SecuredRejectsUnauthenticated(t *testing.T) {
 		ws.ServeHTTP(resp, httptest.NewRequest(tt.method, tt.path, bytes.NewBufferString(tt.body)))
 
 		require.Equal(t, http.StatusUnauthorized, resp.Code, "%s %s", tt.method, tt.path)
+	}
+}
+
+func TestNodeRoutes_MalformedJSONShouldReturnBadRequest(t *testing.T) {
+	t.Parallel()
+
+	for _, path := range []string{"/node/debug", "/node/set-redundancy"} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+
+			facade := &mock.Facade{
+				GetQueryHandlerCalled: func(name string) (debug.QueryHandler, error) {
+					require.Fail(t, "GetQueryHandler must not be called for a malformed body")
+					return nil, nil
+				},
+				SetRedundancyCalled: func(level int64) error {
+					require.Fail(t, "SetRedundancy must not be called for a malformed body")
+					return nil
+				},
+			}
+
+			ws := startNodeServerWithFacade(facade)
+			req, _ := http.NewRequest("POST", path, strings.NewReader("invalid json"))
+			resp := httptest.NewRecorder()
+			ws.ServeHTTP(resp, req)
+
+			response := shared.GenericAPIResponse{}
+			loadResponse(resp.Body, &response)
+
+			assert.Equal(t, http.StatusBadRequest, resp.Code)
+			assert.Equal(t, shared.ReturnCodeRequestError, response.Code)
+			assert.True(t, strings.HasPrefix(response.Error, errors.ErrValidation.Error()+": "))
+			assert.Nil(t, response.Data)
+		})
 	}
 }
