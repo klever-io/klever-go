@@ -208,14 +208,7 @@ func returnQueryError(context *gin.Context, errScope string, err error) {
 
 func returnBadRequest(context *gin.Context, errScope string, err error) {
 	message := fmt.Sprintf("%s: %s", errScope, err)
-	context.JSON(
-		http.StatusBadRequest,
-		shared.GenericAPIResponse{
-			Data:  nil,
-			Error: message,
-			Code:  shared.ReturnCodeRequestError,
-		},
-	)
+	shared.RespondWithValidationError(context, message)
 }
 
 func returnOkResponse(context *gin.Context, data interface{}, errorMsg string) {
