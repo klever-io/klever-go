@@ -28,6 +28,7 @@ type outputContext struct {
 	codeUpdatesStack []map[string]struct{}
 	crtTransferIndex uint32
 	callArgsParser   vmcommon.CallArgsParser
+	// outputAccountErr is outside the state stack: a pop keeps it, as every nested failure is fatal.
 	outputAccountErr error
 }
 
@@ -682,7 +683,8 @@ func (context *outputContext) SetCrtTransferIndex(index uint32) {
 // mergeVMOutputs merges rightOutput into leftOutput. Storage updates, transfer contents, log
 // entries, return-data and deleted-account items, and code stay shared: replace them, never
 // write in place. The one exception is CompleteLogEntriesWithCallType setting an unset call
-// type on a returned call's logs.
+// type on a returned call's logs. An account of rightOutput that is nil or not stored under its
+// address is skipped and reported as ErrOutputAccountAddressMismatch; the rest is still merged.
 func mergeVMOutputs(leftOutput *vmcommon.VMOutput, rightOutput *vmcommon.VMOutput) error {
 	return mergeVMOutputsConditionally(leftOutput, rightOutput, false)
 }
@@ -691,9 +693,22 @@ func isOutputAccountStoredUnderAddress(key string, account *vmcommon.OutputAccou
 	return account != nil && key == string(account.Address)
 }
 
+func logMisplacedOutputAccount(key string, account *vmcommon.OutputAccount) {
+	var address []byte
+	if account != nil {
+		address = account.Address
+	}
+
+	logOutput.Error("output account is not stored under its address",
+		"key", []byte(key),
+		"address", address,
+		"nil account", account == nil)
+}
+
 func validateOutputAccounts(outputAccounts map[string]*vmcommon.OutputAccount) error {
 	for key, account := range outputAccounts {
 		if !isOutputAccountStoredUnderAddress(key, account) {
+			logMisplacedOutputAccount(key, account)
 			return vmhost.ErrOutputAccountAddressMismatch
 		}
 	}
@@ -709,6 +724,7 @@ func mergeVMOutputsConditionally(leftOutput *vmcommon.VMOutput, rightOutput *vmc
 	var err error
 	for key, rightAccount := range rightOutput.OutputAccounts {
 		if !isOutputAccountStoredUnderAddress(key, rightAccount) {
+			logMisplacedOutputAccount(key, rightAccount)
 			err = vmhost.ErrOutputAccountAddressMismatch
 			continue
 		}
