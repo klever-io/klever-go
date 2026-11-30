@@ -154,14 +154,7 @@ func bindSendTXRequest(c *gin.Context) (*sendTXRequest, bool) {
 		err = errors.ErrInvalidJSONRequest
 	}
 	if err != nil {
-		c.JSON(
-			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data:  nil,
-				Error: fmt.Sprintf("%s: %s", errors.ErrValidation.Error(), err.Error()),
-				Code:  shared.ReturnCodeRequestError,
-			},
-		)
+		shared.RespondWithRequestError(c, err)
 		return nil, false
 	}
 
@@ -211,16 +204,12 @@ func SendTX(c *gin.Context) {
 		if returnBusyIfSimulatorBusy(c, err) {
 			return
 		}
-		c.JSON(
+		shared.RespondWith(
+			c,
 			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data: gin.H{
-					"result": tx,
-					"txHash": "",
-				},
-				Error: fmt.Sprintf("%s: %s", errors.ErrValidation.Error(), err.Error()),
-				Code:  shared.ReturnCodeRequestError,
-			},
+			gin.H{"result": tx, "txHash": ""},
+			shared.ValidationErrorMessage(err),
+			shared.ReturnCodeRequestError,
 		)
 		return
 	}
@@ -264,14 +253,7 @@ func BroadcastTX(c *gin.Context) {
 	var gtx = BroadcastTXRequest{}
 	err := c.ShouldBindJSON(&gtx)
 	if err != nil {
-		c.JSON(
-			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data:  nil,
-				Error: fmt.Sprintf("%s: %s", errors.ErrValidation.Error(), err.Error()),
-				Code:  shared.ReturnCodeRequestError,
-			},
-		)
+		shared.RespondWithRequestError(c, err)
 		return
 	}
 
@@ -281,14 +263,7 @@ func BroadcastTX(c *gin.Context) {
 		)
 
 		if err != nil {
-			c.JSON(
-				http.StatusBadRequest,
-				shared.GenericAPIResponse{
-					Data:  nil,
-					Error: fmt.Sprintf("%s: %s", errors.ErrValidation.Error(), err.Error()),
-					Code:  shared.ReturnCodeRequestError,
-				},
-			)
+			shared.RespondWithRequestError(c, err)
 			return
 		}
 
@@ -310,29 +285,16 @@ func BroadcastTX(c *gin.Context) {
 	}
 
 	if len(gtx.TXs) > maxBulkBroadcastTxs {
-		c.JSON(
-			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data: nil,
-				Error: fmt.Sprintf("%s: bulk broadcast exceeds the maximum of %d transactions per request, got %d",
-					errors.ErrValidation.Error(), maxBulkBroadcastTxs, len(gtx.TXs)),
-				Code: shared.ReturnCodeRequestError,
-			},
-		)
+		shared.RespondWithValidationError(c, fmt.Sprintf(
+			"%s: bulk broadcast exceeds the maximum of %d transactions per request, got %d",
+			errors.ErrValidation.Error(), maxBulkBroadcastTxs, len(gtx.TXs)))
 		return
 	}
 
 	txsHashes, err := facade.SendBulkTransactions(gtx.TXs)
 
 	if err != nil {
-		c.JSON(
-			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data:  nil,
-				Error: fmt.Sprintf("%s: %s", errors.ErrValidation.Error(), err.Error()),
-				Code:  shared.ReturnCodeRequestError,
-			},
-		)
+		shared.RespondWithRequestError(c, err)
 		return
 	}
 
@@ -369,27 +331,13 @@ func DecodeTX(c *gin.Context) {
 	var gtx transaction.Transaction
 	err := c.ShouldBindJSON(&gtx)
 	if err != nil {
-		c.JSON(
-			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data:  nil,
-				Error: fmt.Sprintf("%s: %s", errors.ErrValidation.Error(), err.Error()),
-				Code:  shared.ReturnCodeRequestError,
-			},
-		)
+		shared.RespondWithRequestError(c, err)
 		return
 	}
 
 	decodedTX, err := facade.DecodeTransaction(&gtx)
 	if err != nil {
-		c.JSON(
-			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data:  nil,
-				Error: fmt.Sprintf("%s: %s", errors.ErrValidation.Error(), err.Error()),
-				Code:  shared.ReturnCodeRequestError,
-			},
-		)
+		shared.RespondWithRequestError(c, err)
 		return
 	}
 
@@ -428,14 +376,7 @@ func TXMemPool(c *gin.Context) {
 	if data := values.Get("page"); len(data) > 0 {
 		v, err := strconv.ParseInt(data, 10, 32)
 		if err != nil {
-			c.JSON(
-				http.StatusBadRequest,
-				shared.GenericAPIResponse{
-					Data:  nil,
-					Error: fmt.Sprintf("%s: %s", errors.ErrValidation.Error(), err.Error()),
-					Code:  shared.ReturnCodeRequestError,
-				},
-			)
+			shared.RespondWithRequestError(c, err)
 			return
 		}
 		page = max(int(v), 0)
@@ -444,14 +385,7 @@ func TXMemPool(c *gin.Context) {
 	if data := values.Get("pageSize"); len(data) > 0 {
 		v, err := strconv.ParseInt(data, 10, 32)
 		if err != nil {
-			c.JSON(
-				http.StatusBadRequest,
-				shared.GenericAPIResponse{
-					Data:  nil,
-					Error: fmt.Sprintf("%s: %s", errors.ErrValidation.Error(), err.Error()),
-					Code:  shared.ReturnCodeRequestError,
-				},
-			)
+			shared.RespondWithRequestError(c, err)
 			return
 		}
 		pageSize = int(v)
@@ -523,27 +457,13 @@ func GetTransaction(c *gin.Context) {
 
 	txhash := c.Param("txhash")
 	if txhash == "" {
-		c.JSON(
-			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data:  nil,
-				Error: fmt.Sprintf("%s: %s", errors.ErrValidation.Error(), errors.ErrValidationEmptyTxHash.Error()),
-				Code:  shared.ReturnCodeRequestError,
-			},
-		)
+		shared.RespondWithRequestError(c, errors.ErrValidationEmptyTxHash)
 		return
 	}
 
 	withResults, err := getQueryParamWithResults(c)
 	if err != nil {
-		c.JSON(
-			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data:  nil,
-				Error: errors.ErrValidation.Error(),
-				Code:  shared.ReturnCodeRequestError,
-			},
-		)
+		shared.RespondWithValidationError(c, errors.ErrValidation.Error())
 		return
 	}
 
@@ -588,14 +508,7 @@ func EstimateTransactionFees(c *gin.Context) {
 
 	var gtx = transaction.Transaction{}
 	if err := c.ShouldBindJSON(&gtx); err != nil {
-		c.JSON(
-			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data:  nil,
-				Error: fmt.Sprintf("%s: %s", errors.ErrValidation.Error(), err.Error()),
-				Code:  shared.ReturnCodeRequestError,
-			},
-		)
+		shared.RespondWithRequestError(c, err)
 		return
 	}
 
@@ -606,14 +519,7 @@ func EstimateTransactionFees(c *gin.Context) {
 		if returnBusyIfSimulatorBusy(c, err) {
 			return
 		}
-		c.JSON(
-			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data:  nil,
-				Error: fmt.Sprintf("%s: %s", errors.ErrValidation.Error(), err.Error()),
-				Code:  shared.ReturnCodeRequestError,
-			},
-		)
+		shared.RespondWithRequestError(c, err)
 		return
 	}
 
@@ -682,16 +588,12 @@ func SimulateTransaction(c *gin.Context) {
 		if returnBusyIfSimulatorBusy(c, err) {
 			return
 		}
-		c.JSON(
+		shared.RespondWith(
+			c,
 			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data: gin.H{
-					"result": tx,
-					"txHash": "",
-				},
-				Error: fmt.Sprintf("%s: %s", errors.ErrValidation.Error(), err.Error()),
-				Code:  shared.ReturnCodeRequestError,
-			},
+			gin.H{"result": tx, "txHash": ""},
+			shared.ValidationErrorMessage(err),
+			shared.ReturnCodeRequestError,
 		)
 		return
 	}
