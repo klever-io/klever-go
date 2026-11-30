@@ -620,9 +620,6 @@ func TestOutputContext_Transfer_IsAccountPayable(t *testing.T) {
 	require.Nil(t, err)
 }
 
-// TestOutputContext_TransferValueOnly_FixAuditV6_RecordsACopy pins that, once FixAuditChangesV6 is
-// active, the recorded output transfer does not share the caller's big int: a nested call's value
-// is the caller's own managed big int, which the caller gets back after the call (KLC-2678).
 func newOutputContextForTransferKDA(
 	isSmartContract bool,
 	gasLeft uint64,
@@ -783,6 +780,9 @@ func TestOutputContext_TransferKDAFailsWhenRemainingGasExceedsGasLeft(t *testing
 	require.Empty(t, *completedCallTypes)
 }
 
+// TestOutputContext_TransferValueOnly_FixAuditV6_RecordsACopy pins that, once FixAuditChangesV6 is
+// active, the recorded output transfer does not share the caller's big int: a nested call's value
+// is the caller's own managed big int, which the caller gets back after the call (KLC-2678).
 func TestOutputContext_TransferValueOnly_FixAuditV6_RecordsACopy(t *testing.T) {
 	t.Parallel()
 
