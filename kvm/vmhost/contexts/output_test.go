@@ -9,6 +9,7 @@ import (
 	commonMock "github.com/klever-io/klever-go/common/mock"
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/core/process/kda/kdautils"
+	"github.com/klever-io/klever-go/data/vm"
 	contextmock "github.com/klever-io/klever-go/kvm/mock/context"
 	worldmock "github.com/klever-io/klever-go/kvm/mock/world"
 	"github.com/klever-io/klever-go/kvm/vmhost"
@@ -622,6 +623,166 @@ func TestOutputContext_Transfer_IsAccountPayable(t *testing.T) {
 // TestOutputContext_TransferValueOnly_FixAuditV6_RecordsACopy pins that, once FixAuditChangesV6 is
 // active, the recorded output transfer does not share the caller's big int: a nested call's value
 // is the caller's own managed big int, which the caller gets back after the call (KLC-2678).
+func newOutputContextForTransferKDA(
+	isSmartContract bool,
+	gasLeft uint64,
+	transferOutput *vmcommon.VMOutput,
+	gasConsumedByTransfer uint64,
+) (*outputContext, *[]string) {
+	host := &contextmock.VMHostStub{}
+	completedCallTypes := make([]string, 0)
+
+	blockchainContext, _ := NewBlockchainContext(host, &contextmock.BlockchainHookStub{
+		IsSmartContractCalled: func(_ []byte) bool {
+			return isSmartContract
+		},
+	})
+	metering := &contextmock.MeteringContextMock{GasLeftMock: gasLeft}
+	runtime := &contextmock.RuntimeContextMock{VMInput: &vmcommon.ContractCallInput{}}
+
+	host.BlockchainCalled = func() vmhost.BlockchainContext {
+		return blockchainContext
+	}
+	host.MeteringCalled = func() vmhost.MeteringContext {
+		return metering
+	}
+	host.RuntimeCalled = func() vmhost.RuntimeContext {
+		return runtime
+	}
+	host.ExecuteKDATransferCalled = func(_ *vmhost.KDATransfersArgs, _ vm.CallType) (*vmcommon.VMOutput, uint64, error) {
+		return transferOutput, gasConsumedByTransfer, nil
+	}
+	host.CompleteLogEntriesWithCallTypeCalled = func(_ *vmcommon.VMOutput, callType string) {
+		completedCallTypes = append(completedCallTypes, callType)
+	}
+
+	outputContext, _ := NewOutputContext(host)
+
+	return outputContext, &completedCallTypes
+}
+
+func newTransferKDAArgs(sender []byte, destination []byte) *vmhost.KDATransfersArgs {
+	return &vmhost.KDATransfersArgs{
+		Sender:      sender,
+		Destination: destination,
+		Transfers: []*vmcommon.KDATransfer{
+			{KDAValue: big.NewInt(10), KDATokenName: []byte("TKN-0001")},
+		},
+	}
+}
+
+func newTransferKDAOutput(key string, destination []byte, transfer vmcommon.OutputTransfer, logEntry *vmcommon.LogEntry) *vmcommon.VMOutput {
+	return &vmcommon.VMOutput{
+		OutputAccounts: map[string]*vmcommon.OutputAccount{
+			key: {Address: destination, OutputTransfers: []vmcommon.OutputTransfer{transfer}},
+		},
+		Logs: []*vmcommon.LogEntry{logEntry},
+	}
+}
+
+func newPostTransferCallInput(gasProvided uint64) *vmcommon.ContractCallInput {
+	return &vmcommon.ContractCallInput{
+		VMInput:  vmcommon.VMInput{GasProvided: gasProvided},
+		Function: "accept",
+	}
+}
+
+func TestOutputContext_TransferKDARecordsTransferAndLogsForExecution(t *testing.T) {
+	t.Parallel()
+
+	sender := []byte("sender")
+	destination := []byte("destination")
+	transfer := vmcommon.OutputTransfer{Index: 1, SenderAddress: sender, RcvAddr: destination}
+	logEntry := &vmcommon.LogEntry{Identifier: []byte("KleverTransfer")}
+	transferOutput := newTransferKDAOutput(string(destination), destination, transfer, logEntry)
+	outputContext, completedCallTypes := newOutputContextForTransferKDA(true, 1000, transferOutput, 30)
+
+	gasRemaining, err := outputContext.TransferKDA(newTransferKDAArgs(sender, destination), newPostTransferCallInput(100))
+
+	require.NoError(t, err)
+	require.Equal(t, uint64(70), gasRemaining)
+	require.Equal(t, []vmcommon.OutputTransfer{transfer}, outputContext.GetOutputAccounts()[string(destination)].OutputTransfers)
+	require.Equal(t, []*vmcommon.LogEntry{logEntry}, outputContext.outputState.Logs)
+	require.Equal(t, []string{vmhost.TransferAndExecuteString}, *completedCallTypes)
+}
+
+func TestOutputContext_TransferKDARecordsTransferWithoutExecution(t *testing.T) {
+	t.Parallel()
+
+	sender := []byte("sender")
+	destination := []byte("destination")
+	transfer := vmcommon.OutputTransfer{Index: 1, SenderAddress: sender, RcvAddr: destination}
+	logEntry := &vmcommon.LogEntry{Identifier: []byte("KleverTransfer")}
+	transferOutput := newTransferKDAOutput(string(destination), destination, transfer, logEntry)
+	outputContext, completedCallTypes := newOutputContextForTransferKDA(false, 0, transferOutput, 30)
+
+	gasRemaining, err := outputContext.TransferKDA(newTransferKDAArgs(sender, destination), nil)
+
+	require.NoError(t, err)
+	require.Zero(t, gasRemaining)
+	require.Equal(t, []vmcommon.OutputTransfer{transfer}, outputContext.GetOutputAccounts()[string(destination)].OutputTransfers)
+	require.Equal(t, []*vmcommon.LogEntry{logEntry}, outputContext.outputState.Logs)
+	require.Equal(t, []string{vmhost.DirectCallString}, *completedCallTypes)
+}
+
+func TestOutputContext_TransferKDARejectsBuiltinOutputUnderAnotherKey(t *testing.T) {
+	t.Parallel()
+
+	sender := []byte("sender")
+	destination := []byte("destination")
+	transfer := vmcommon.OutputTransfer{Index: 1, SenderAddress: sender, RcvAddr: destination}
+	logEntry := &vmcommon.LogEntry{Identifier: []byte("KleverTransfer")}
+	transferOutput := newTransferKDAOutput("another key", destination, transfer, logEntry)
+	outputContext, completedCallTypes := newOutputContextForTransferKDA(true, 1000, transferOutput, 30)
+
+	gasRemaining, err := outputContext.TransferKDA(newTransferKDAArgs(sender, destination), newPostTransferCallInput(100))
+
+	require.ErrorIs(t, err, vmhost.ErrOutputAccountAddressMismatch)
+	require.Zero(t, gasRemaining)
+	require.NotContains(t, outputContext.GetOutputAccounts(), string(destination))
+	require.NotContains(t, outputContext.GetOutputAccounts(), "another key")
+	require.Empty(t, outputContext.outputState.Logs)
+	require.Empty(t, *completedCallTypes)
+}
+
+func TestOutputContext_TransferKDAFailsWhenTransferUsesMoreThanProvidedGas(t *testing.T) {
+	t.Parallel()
+
+	sender := []byte("sender")
+	destination := []byte("destination")
+	transfer := vmcommon.OutputTransfer{Index: 1, SenderAddress: sender, RcvAddr: destination}
+	logEntry := &vmcommon.LogEntry{Identifier: []byte("KleverTransfer")}
+	transferOutput := newTransferKDAOutput(string(destination), destination, transfer, logEntry)
+	outputContext, completedCallTypes := newOutputContextForTransferKDA(true, 1000, transferOutput, 150)
+
+	gasRemaining, err := outputContext.TransferKDA(newTransferKDAArgs(sender, destination), newPostTransferCallInput(100))
+
+	require.ErrorIs(t, err, vmhost.ErrNotEnoughGas)
+	require.Zero(t, gasRemaining)
+	require.NotContains(t, outputContext.GetOutputAccounts(), string(destination))
+	require.Empty(t, outputContext.outputState.Logs)
+	require.Empty(t, *completedCallTypes)
+}
+
+func TestOutputContext_TransferKDAFailsWhenRemainingGasExceedsGasLeft(t *testing.T) {
+	t.Parallel()
+
+	sender := []byte("sender")
+	destination := []byte("destination")
+	transfer := vmcommon.OutputTransfer{Index: 1, SenderAddress: sender, RcvAddr: destination}
+	logEntry := &vmcommon.LogEntry{Identifier: []byte("KleverTransfer")}
+	transferOutput := newTransferKDAOutput(string(destination), destination, transfer, logEntry)
+	outputContext, completedCallTypes := newOutputContextForTransferKDA(true, 50, transferOutput, 30)
+
+	gasRemaining, err := outputContext.TransferKDA(newTransferKDAArgs(sender, destination), newPostTransferCallInput(100))
+
+	require.ErrorIs(t, err, vmhost.ErrNotEnoughGas)
+	require.Zero(t, gasRemaining)
+	require.NotContains(t, outputContext.GetOutputAccounts(), string(destination))
+	require.Empty(t, outputContext.outputState.Logs)
+	require.Empty(t, *completedCallTypes)
+}
+
 func TestOutputContext_TransferValueOnly_FixAuditV6_RecordsACopy(t *testing.T) {
 	t.Parallel()
 
