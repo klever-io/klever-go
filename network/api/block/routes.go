@@ -18,6 +18,8 @@ const (
 	getBlockByNoncePath = "/by-nonce/:nonce"
 	getBlockByHashPath  = "/by-hash/:hash"
 	getEpochStartPath   = "/epoch-start/:epoch"
+	// errorFormat joins an API error kind with its detail
+	errorFormat = "%s: %s"
 )
 
 var log = logger.GetOrCreate("api/block")
@@ -53,7 +55,7 @@ func getBlockByNonce(c *gin.Context) {
 	nonce, err := getQueryParamNonce(c)
 	if err != nil {
 		shared.RespondWithValidationError(
-			c, fmt.Sprintf("%s: %s", errors.ErrValidation.Error(), errors.ErrInvalidBlockNonce.Error()),
+			c, fmt.Sprintf(errorFormat, errors.ErrValidation.Error(), errors.ErrInvalidBlockNonce.Error()),
 		)
 		return
 	}
@@ -61,7 +63,7 @@ func getBlockByNonce(c *gin.Context) {
 	withTxs, err := getQueryParamWithTxs(c)
 	if err != nil {
 		shared.RespondWithValidationError(
-			c, fmt.Sprintf("%s: %s", errors.ErrValidation.Error(), errors.ErrInvalidQueryParameter.Error()),
+			c, fmt.Sprintf(errorFormat, errors.ErrValidation.Error(), errors.ErrInvalidQueryParameter.Error()),
 		)
 		return
 	}
@@ -74,7 +76,7 @@ func getBlockByNonce(c *gin.Context) {
 			c,
 			http.StatusInternalServerError,
 			nil,
-			fmt.Sprintf("%s: %s", errors.ErrGetBlock.Error(), err.Error()),
+			fmt.Sprintf(errorFormat, errors.ErrGetBlock.Error(), err.Error()),
 			shared.ReturnCodeInternalError,
 		)
 		return
@@ -101,7 +103,7 @@ func getBlockByHash(c *gin.Context) {
 	hash := c.Param("hash")
 	if hash == "" {
 		shared.RespondWithValidationError(
-			c, fmt.Sprintf("%s: %s", errors.ErrValidation.Error(), errors.ErrValidationEmptyBlockHash.Error()),
+			c, fmt.Sprintf(errorFormat, errors.ErrValidation.Error(), errors.ErrValidationEmptyBlockHash.Error()),
 		)
 		return
 	}
@@ -109,7 +111,7 @@ func getBlockByHash(c *gin.Context) {
 	withTxs, err := getQueryParamWithTxs(c)
 	if err != nil {
 		shared.RespondWithValidationError(
-			c, fmt.Sprintf("%s: %s", errors.ErrValidation.Error(), errors.ErrInvalidQueryParameter.Error()),
+			c, fmt.Sprintf(errorFormat, errors.ErrValidation.Error(), errors.ErrInvalidQueryParameter.Error()),
 		)
 		return
 	}
@@ -122,7 +124,7 @@ func getBlockByHash(c *gin.Context) {
 			c,
 			http.StatusInternalServerError,
 			nil,
-			fmt.Sprintf("%s: %s", errors.ErrGetBlock.Error(), err.Error()),
+			fmt.Sprintf(errorFormat, errors.ErrGetBlock.Error(), err.Error()),
 			shared.ReturnCodeInternalError,
 		)
 		return
@@ -148,7 +150,7 @@ func getEpochStart(c *gin.Context) {
 	epoch, err := strconv.ParseUint(c.Param("epoch"), 10, 32)
 	if err != nil {
 		shared.RespondWithValidationError(
-			c, fmt.Sprintf("%s: %s", errors.ErrValidation.Error(), errors.ErrInvalidEpoch.Error()),
+			c, fmt.Sprintf(errorFormat, errors.ErrValidation.Error(), errors.ErrInvalidEpoch.Error()),
 		)
 		return
 	}
@@ -159,7 +161,7 @@ func getEpochStart(c *gin.Context) {
 			c,
 			http.StatusInternalServerError,
 			nil,
-			fmt.Sprintf("%s: %s", errors.ErrGetBlock.Error(), err.Error()),
+			fmt.Sprintf(errorFormat, errors.ErrGetBlock.Error(), err.Error()),
 			shared.ReturnCodeInternalError,
 		)
 		return

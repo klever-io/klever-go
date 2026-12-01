@@ -387,27 +387,12 @@ func (e *epochStartBootstrap) Bootstrap() (Parameters, error) {
 		return params, err
 	}
 
-	if e.generalConfig.StartInEpochCheckpoint == nil {
-		log.Warn("start in epoch without --start-in-epoch-checkpoint: the epoch start block and state " +
-			"are trusted on a majority of the connected peers alone")
-	}
-
 	err = e.prepareComponentsToSyncFromNetwork()
 	if err != nil {
 		return Parameters{}, err
 	}
 
-	e.epochStartMeta, err = e.syncEpochStartMeta()
-	if err != nil {
-		return Parameters{}, err
-	}
-
-	e.prevEpochStartMeta, err = syncPrevEpochStartMeta(e.epochStartMetaBlockSyncer, e.epochStartMeta, timeToWait)
-	if err != nil {
-		return Parameters{}, err
-	}
-
-	err = e.verifyEpochStartCheckpoint()
+	err = e.syncEpochStartMetas()
 	if err != nil {
 		return Parameters{}, err
 	}
@@ -429,12 +414,31 @@ func (e *epochStartBootstrap) Bootstrap() (Parameters, error) {
 	return params, nil
 }
 
+// syncEpochStartMetas fetches the epoch start metablock to bootstrap from and the previous one, and
+// checks both against the operator's checkpoint when there is one.
+func (e *epochStartBootstrap) syncEpochStartMetas() error {
+	var err error
+	e.epochStartMeta, err = e.syncEpochStartMeta()
+	if err != nil {
+		return err
+	}
+
+	e.prevEpochStartMeta, err = syncPrevEpochStartMeta(e.epochStartMetaBlockSyncer, e.epochStartMeta, timeToWait)
+	if err != nil {
+		return err
+	}
+
+	return e.verifyEpochStartCheckpoint()
+}
+
 // syncEpochStartMeta fetches the epoch start metablock to bootstrap from: the latest one, or the
 // checkpoint's epoch when the operator pinned one, so the checkpoint still matches after the network
 // has moved to a later epoch.
 func (e *epochStartBootstrap) syncEpochStartMeta() (*block.Block, error) {
 	checkpoint := e.generalConfig.StartInEpochCheckpoint
 	if checkpoint == nil {
+		log.Warn("start in epoch without --start-in-epoch-checkpoint: the epoch start block and state " +
+			"are trusted on a majority of the connected peers alone")
 		return e.epochStartMetaBlockSyncer.SyncEpochStartMeta(timeToWait)
 	}
 
