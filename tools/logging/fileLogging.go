@@ -150,8 +150,13 @@ func (fl *fileLogging) checkAndRemove() error {
 		return err
 	}
 
-	if len(files) == fl.MaxBackups {
-		errRemove := os.Remove(filepath.Join(fl.workingDir, fl.defaultLogsPath, files[len(files)-1].Name()))
+	if fl.MaxBackups <= 0 || len(files) < fl.MaxBackups {
+		return nil
+	}
+
+	// files are sorted newest first; keep MaxBackups-1 of them to leave room for the new file
+	for _, file := range files[fl.MaxBackups-1:] {
+		errRemove := os.Remove(filepath.Join(fl.workingDir, fl.defaultLogsPath, file.Name()))
 		if err == nil && errRemove != nil {
 			err = errRemove
 		}
