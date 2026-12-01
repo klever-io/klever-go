@@ -1119,6 +1119,107 @@ func TestPreForkVoteIDBoundPropagatesStorageErrors(t *testing.T) {
 	}
 }
 
+func TestPreForkVoteIDBoundIsZeroOnAChainWithNoProposals(t *testing.T) {
+	proposalKApp, accCacher, _, _ := setupVoteTest(t)
+
+	proposalKappAcc, err := accCacher.LoadKApp(kapps.ProposalKAppAddress)
+	require.NoError(t, err)
+
+	idBound, err := proposalKApp.PreForkVoteIDBound(proposalKappAcc, &kapps.ProposalController{})
+	require.NoError(t, err)
+	require.Equal(t, uint64(0), idBound, "nothing predates the fork, so the scan reads nothing")
+}
+
+func TestAccountVoteIndexRoundTripsThroughStorage(t *testing.T) {
+	proposalKApp, accCacher, _, _ := setupVoteTest(t)
+
+	proposalKappAcc, err := accCacher.LoadKApp(kapps.ProposalKAppAddress)
+	require.NoError(t, err)
+
+	voter := hex.EncodeToString(makeAddress("indexedvoter"))
+
+	active := controllerWithActive(1, 2)
+	require.NoError(t, proposalKApp.addVoterToIndex(proposalKappAcc, voter, 1, 100, active))
+	require.NoError(t, proposalKApp.addVoterToIndex(proposalKappAcc, voter, 2, 200, active))
+	require.NoError(t, proposalKApp.addVoterToIndex(proposalKappAcc, voter, 1, 100, active))
+
+	entries, err := proposalKApp.GetAccountProposalVotes(proposalKappAcc, voter)
+	require.NoError(t, err)
+	require.Equal(t, []kapp.ProposalVoteIndexEntry{{ProposalID: 1, Amount: 100}, {ProposalID: 2, Amount: 200}}, entries)
+
+	require.NoError(t, proposalKApp.SetAccountProposalVotes(proposalKappAcc, voter, []kapp.ProposalVoteIndexEntry{{ProposalID: 2, Amount: 150}}))
+
+	entries, err = proposalKApp.GetAccountProposalVotes(proposalKappAcc, voter)
+	require.NoError(t, err)
+	require.Equal(t, []kapp.ProposalVoteIndexEntry{{ProposalID: 2, Amount: 150}}, entries)
+}
+
+func TestAccountVoteIndexReadsBackEmptyAfterLastEntryRemoved(t *testing.T) {
+	proposalKApp, accCacher, _, _ := setupVoteTest(t)
+
+	proposalKappAcc, err := accCacher.LoadKApp(kapps.ProposalKAppAddress)
+	require.NoError(t, err)
+
+	voter := hex.EncodeToString(makeAddress("indexedvoter"))
+
+	require.NoError(t, proposalKApp.addVoterToIndex(proposalKappAcc, voter, 7, 70, controllerWithActive(7)))
+	require.NoError(t, proposalKApp.SetAccountProposalVotes(proposalKappAcc, voter, nil))
+
+	entries, err := proposalKApp.GetAccountProposalVotes(proposalKappAcc, voter)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+
+	require.NoError(t, proposalKApp.addVoterToIndex(proposalKappAcc, voter, 8, 80, controllerWithActive(8)))
+
+	entries, err = proposalKApp.GetAccountProposalVotes(proposalKappAcc, voter)
+	require.NoError(t, err)
+	require.Equal(t, []kapp.ProposalVoteIndexEntry{{ProposalID: 8, Amount: 80}}, entries)
+}
+
+func TestAccountVoteIndexTreatsMissingDataTrieAsEmpty(t *testing.T) {
+	proposalKApp, _, _, _ := setupVoteTest(t)
+
+	freshKapp, err := state.NewKAppAccount(kapps.ProposalKAppAddress)
+	require.NoError(t, err)
+
+	voter := hex.EncodeToString(makeAddress("indexedvoter"))
+
+	entries, err := proposalKApp.GetAccountProposalVotes(freshKapp, voter)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+
+	require.NoError(t, proposalKApp.SetAccountProposalVotes(freshKapp, voter, nil))
+}
+
+// TestVoteRecordsTheAmountAndAReVoteReplacesIt drives the real Vote twice: the index must carry
+// the amount the proposal records for the voter, and a re-vote — which replaces the vote — must
+// replace the indexed amount too, or the unfreeze skip would trust a stale figure.
+func TestVoteRecordsTheAmountAndAReVoteReplacesIt(t *testing.T) {
+	proposalKApp, accCacher, forkController, _ := setupVoteTest(t)
+	forkController.FixAuditChangesV5Value = true
+
+	voterAddr := makeAddress("voter")
+	createActiveProposal(t, proposalKApp, accCacher, 1, map[string]*kapps.ProposalData_VoteDetail{})
+	createVoterAccount(t, accCacher, voterAddr, 1000)
+
+	for _, amount := range []int64{100, 40} {
+		resultCode, err := proposalKApp.Vote(voterAddr, &transaction.VoteContract{
+			ProposalID: 1,
+			Amount:     amount,
+			Type:       transaction.VoteContract_Yes,
+		})
+		require.Equal(t, transaction.Transaction_Ok, resultCode)
+		require.NoError(t, err)
+
+		proposalKappAcc, err := accCacher.LoadKApp(kapps.ProposalKAppAddress)
+		require.NoError(t, err)
+
+		entries, err := proposalKApp.GetAccountProposalVotes(proposalKappAcc, hex.EncodeToString(voterAddr))
+		require.NoError(t, err)
+		require.Equal(t, []kapp.ProposalVoteIndexEntry{{ProposalID: 1, Amount: amount}}, entries)
+	}
+}
+
 // TestPreForkVoteIDBoundFailsClosedOnAMalformedBound: a recorded bound of the wrong shape is
 // corruption. Recomputing it from the count as it stands now would let a later proposal widen the
 // scan this key exists to freeze, so the unfreeze must fail instead.
