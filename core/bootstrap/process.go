@@ -3,6 +3,7 @@ package bootstrap
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -448,8 +449,10 @@ func (e *epochStartBootstrap) syncEpochStartMeta() (*block.Block, error) {
 // verifyEpochStartCheckpoint checks the two epoch start metablocks the peers agreed on against the
 // operator's checkpoint. Their headers carry every trie root the bootstrap syncs, and the synced
 // trie data is checked against those roots, so pinning the two header hashes pins the validator
-// sets and the whole state. The signatures and transaction results are outside the header hash;
-// the bootstrap does not use them.
+// sets and the whole state. The signatures, the signer bitmap and the transaction results are
+// outside the header hash. The bootstrap does not use them, but the first block processed on top
+// reads the bitmap for the validator statistics, so peers that pass on a copy with another bitmap
+// can stall the node. They cannot make it accept a forged state.
 func (e *epochStartBootstrap) verifyEpochStartCheckpoint() error {
 	checkpoint := e.generalConfig.StartInEpochCheckpoint
 	if checkpoint == nil {
@@ -469,6 +472,30 @@ func (e *epochStartBootstrap) verifyEpochStartCheckpoint() error {
 	log.Info("start in epoch bootstrap: epoch start blocks match the checkpoint",
 		"epoch", checkpoint.Epoch, "hash", checkpoint.Hash, "prev hash", checkpoint.PrevHash)
 	return nil
+}
+
+// warnCheckpointNotChecked makes it visible that a start in epoch checkpoint was given but the
+// node does not fetch the epoch start blocks it pins, so nothing was checked against it
+func (e *epochStartBootstrap) warnCheckpointNotChecked(reason string) {
+	checkpoint := e.generalConfig.StartInEpochCheckpoint
+	if checkpoint == nil {
+		return
+	}
+
+	log.Warn("--start-in-epoch-checkpoint was not checked: "+reason, "checkpoint epoch", checkpoint.Epoch)
+}
+
+// explainCheckpointTimeout points at the checkpoint's age when the state sync times out: peers keep
+// the state of an epoch start only until two epochs later, so an old checkpoint ends here
+func (e *epochStartBootstrap) explainCheckpointTimeout(err error) error {
+	checkpoint := e.generalConfig.StartInEpochCheckpoint
+	isTimeout := errors.Is(err, trie.ErrTimeIsOut) || errors.Is(err, common.ErrTimeIsOut)
+	if checkpoint == nil || !isTimeout {
+		return err
+	}
+
+	return fmt.Errorf("%w: the checkpoint epoch %d may be too old, peers drop its state once epoch %d begins; "+
+		"take a new checkpoint and start again with an empty db", err, checkpoint.Epoch, checkpoint.Epoch+2)
 }
 
 func (e *epochStartBootstrap) verifyHeaderHash(metaBlock *block.Block, expectedHash []byte) error {
@@ -600,7 +627,7 @@ func (e *epochStartBootstrap) requestAndProcessing() (Parameters, error) {
 
 	epochStartValidators, prevEpochStartValidators, err := e.requestAndProcess()
 	if err != nil {
-		return Parameters{}, err
+		return Parameters{}, e.explainCheckpointTimeout(err)
 	}
 
 	log.Debug("removing cached received trie nodes")
@@ -949,12 +976,14 @@ func (e *epochStartBootstrap) startFromSavedEpoch() (Parameters, bool, error) {
 
 	if isStartInEpochZero || isCurrentEpochSaved {
 		if e.baseData.lastEpoch <= e.startEpoch {
+			e.warnCheckpointNotChecked("the network is still in epoch zero")
 			params, err := e.prepareEpochZero()
 			return params, false, err
 		}
 
 		parameters, errPrepare := e.prepareEpochFromStorage()
 		if errPrepare == nil {
+			e.warnCheckpointNotChecked("the node starts from its local database")
 			return parameters, false, nil
 		}
 

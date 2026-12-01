@@ -2,6 +2,7 @@ package bootstrap
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -1023,4 +1024,33 @@ func TestSyncEpochStartMetas(t *testing.T) {
 		e.marshalizer = &mock.MarshalizerStub{MarshalCalled: func(interface{}) ([]byte, error) { return nil, errMarshal }}
 		require.ErrorIs(t, e.syncEpochStartMetas(), errMarshal)
 	})
+}
+
+func TestExplainCheckpointTimeout(t *testing.T) {
+	t.Parallel()
+
+	withCheckpoint := &epochStartBootstrap{
+		generalConfig: config.Config{StartInEpochCheckpoint: &config.EpochStartCheckpoint{Epoch: 7}},
+	}
+	withoutCheckpoint := &epochStartBootstrap{}
+	errOther := errors.New("other")
+
+	for _, errTimeout := range []error{trie.ErrTimeIsOut, common.ErrTimeIsOut} {
+		err := withCheckpoint.explainCheckpointTimeout(fmt.Errorf("sync: %w", errTimeout))
+		require.ErrorIs(t, err, errTimeout)
+		require.Contains(t, err.Error(), "checkpoint epoch 7 may be too old, peers drop its state once epoch 9 begins")
+
+		require.Same(t, errTimeout, withoutCheckpoint.explainCheckpointTimeout(errTimeout))
+	}
+	require.Same(t, errOther, withCheckpoint.explainCheckpointTimeout(errOther))
+}
+
+func TestWarnCheckpointNotChecked(t *testing.T) {
+	t.Parallel()
+
+	// only logs; both paths must be safe to call
+	(&epochStartBootstrap{}).warnCheckpointNotChecked("no checkpoint")
+	(&epochStartBootstrap{
+		generalConfig: config.Config{StartInEpochCheckpoint: &config.EpochStartCheckpoint{Epoch: 7}},
+	}).warnCheckpointNotChecked("local database")
 }
