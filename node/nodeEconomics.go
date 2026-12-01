@@ -195,7 +195,10 @@ func (n *Node) scanKAppDataTrie(address []byte, prefix []byte, accumulate func(v
 	}
 
 	for _, key := range keys {
-		raw := app.GetStorage(key)
+		raw, errRead := app.GetStorageWithError(key)
+		if errRead != nil {
+			return errRead
+		}
 		if len(raw) == 0 {
 			continue
 		}

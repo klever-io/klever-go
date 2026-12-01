@@ -249,7 +249,10 @@ func (m *marketKapp) GetMarketEscrowTotal() (int64, error) {
 // orderEscrowAmount returns the KLV escrowed by one stored order: RoyaltiesFixedDeposit plus
 // CurrentBid when priced in KLV; zero for empty, claimed, or negative-value entries.
 func (m *marketKapp) orderEscrowAmount(app state.KAppAccountHandler, key []byte) (int64, error) {
-	raw := app.GetStorage(key) // trims the trie tail, unlike the raw leaf value
+	raw, err := app.GetStorageWithError(key) // trims the trie tail, unlike the raw leaf value
+	if err != nil {
+		return 0, err
+	}
 	if len(raw) == 0 {
 		return 0, nil
 	}

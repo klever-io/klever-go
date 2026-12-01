@@ -148,6 +148,61 @@ func TestKAppAccount_GetStorage_NotFound(t *testing.T) {
 	assert.Nil(t, result)
 }
 
+func TestKAppAccount_GetStorageWithError_NoDataTrieReadsEveryKeyAsEmpty(t *testing.T) {
+	t.Parallel()
+
+	acc, _ := state.NewKAppAccount([]byte("kapp-address"))
+	acc.SetDataTrie(nil)
+
+	for _, key := range [][]byte{[]byte("key"), []byte("other-key"), {}} {
+		value, err := acc.GetStorageWithError(key)
+		require.NoError(t, err)
+		assert.Nil(t, value)
+		assert.Nil(t, acc.GetStorage(key))
+	}
+}
+
+func TestKAppAccount_GetStorageWithError_ReturnsAFailedTrieRead(t *testing.T) {
+	t.Parallel()
+
+	expectedErr := errors.New("trie node missing from the DB")
+	acc, _ := state.NewKAppAccount([]byte("kapp-address"))
+	acc.SetDataTrie(&mock.TrieStub{
+		GetCalled: func(_ []byte) ([]byte, error) { return nil, expectedErr },
+	})
+
+	value, err := acc.GetStorageWithError([]byte("key"))
+	require.ErrorIs(t, err, expectedErr)
+	assert.Nil(t, value)
+	// GetStorage keeps its contract: a failed read still reads as nil.
+	assert.Nil(t, acc.GetStorage([]byte("key")))
+}
+
+func TestKAppAccount_GetStorageWithError_ClearedInTheSameBlockReadsAsEmpty(t *testing.T) {
+	t.Parallel()
+
+	acc, _ := state.NewKAppAccount([]byte("kapp-address"))
+	key := []byte("key")
+	require.NoError(t, acc.SetStorage(key, []byte("value")))
+	require.NoError(t, acc.SetStorage(key, []byte{}))
+
+	value, err := acc.GetStorageWithError(key)
+	require.NoError(t, err)
+	assert.Nil(t, value)
+}
+
+func TestKAppAccount_GetStorageWithError_Success(t *testing.T) {
+	t.Parallel()
+
+	acc, _ := state.NewKAppAccount([]byte("kapp-address"))
+	key := []byte("key")
+	require.NoError(t, acc.SetStorage(key, []byte("value")))
+
+	value, err := acc.GetStorageWithError(key)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("value"), value)
+}
+
 func TestKAppAccount_SetStorage_Success(t *testing.T) {
 	t.Parallel()
 

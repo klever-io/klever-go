@@ -9,21 +9,22 @@ import (
 
 // KAppAccountHandlerStub -
 type KAppAccountHandlerStub struct {
-	GetStorageCalled         func(key []byte) []byte
-	SetStorageCalled         func(key []byte, value []byte) error
-	SetRootHashCalled        func([]byte)
-	GetRootHashCalled        func() []byte
-	SetNameCalled            func(userName []byte)
-	GetNameCalled            func() []byte
-	StartProposalsKAppCalled func(forks core.ForkController) (kapps.ActiveProposalController, error)
-	GetNonceCalled           func() uint64
-	IncreaseNonceCalled      func(nonce uint64)
-	AddInternalKDACalled     func(assetID []byte, internalID []byte, data []byte) error
-	SubInternalKDACalled     func(assetID []byte, internalID []byte) ([]byte, error)
-	SetDataTrieCalled        func(trie data.Trie)
-	DataTrieCalled           func() data.Trie
-	DataTrieTrackerCalled    func() state.DataTrieTracker
-	GetUserKDACalled         func(assetID []byte, nonce []byte) (*kapps.UserKDA, error)
+	GetStorageCalled          func(key []byte) []byte
+	GetStorageWithErrorCalled func(key []byte) ([]byte, error)
+	SetStorageCalled          func(key []byte, value []byte) error
+	SetRootHashCalled         func([]byte)
+	GetRootHashCalled         func() []byte
+	SetNameCalled             func(userName []byte)
+	GetNameCalled             func() []byte
+	StartProposalsKAppCalled  func(forks core.ForkController) (kapps.ActiveProposalController, error)
+	GetNonceCalled            func() uint64
+	IncreaseNonceCalled       func(nonce uint64)
+	AddInternalKDACalled      func(assetID []byte, internalID []byte, data []byte) error
+	SubInternalKDACalled      func(assetID []byte, internalID []byte) ([]byte, error)
+	SetDataTrieCalled         func(trie data.Trie)
+	DataTrieCalled            func() data.Trie
+	DataTrieTrackerCalled     func() state.DataTrieTracker
+	GetUserKDACalled          func(assetID []byte, nonce []byte) (*kapps.UserKDA, error)
 	state.AccountHandler
 }
 
@@ -40,6 +41,15 @@ func (k *KAppAccountHandlerStub) GetStorage(key []byte) []byte {
 	}
 
 	return nil
+}
+
+// GetStorageWithError falls back to GetStorageCalled when GetStorageWithErrorCalled is not set
+func (k *KAppAccountHandlerStub) GetStorageWithError(key []byte) ([]byte, error) {
+	if k.GetStorageWithErrorCalled != nil {
+		return k.GetStorageWithErrorCalled(key)
+	}
+
+	return k.GetStorage(key), nil
 }
 
 func (k *KAppAccountHandlerStub) SetStorage(key []byte, value []byte) error {
