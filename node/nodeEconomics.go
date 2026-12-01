@@ -159,7 +159,7 @@ func addGuarded(total *int64, amount int64, context string) {
 }
 
 // scanKAppDataTrie invokes accumulate with each stored value whose key matches prefix (nil scans all;
-// GetStorage trims the trie tail). Keys are collected before reading values so the scan goroutine
+// GetStorageWithError trims the trie tail). Keys are collected before reading values so the scan goroutine
 // finishes first. A walk truncated by a read failure or a cancelled context is reported as an error
 // rather than yielding a silently undercounted total.
 func (n *Node) scanKAppDataTrie(address []byte, prefix []byte, accumulate func(value []byte) error) error {

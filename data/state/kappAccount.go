@@ -65,17 +65,6 @@ func (a *kappAccount) GetNonce() uint64 {
 func (a *kappAccount) IncreaseNonce(_ uint64) {
 }
 
-// GetStorage returns the value stored under key, or nil when the key is absent. A failed read is
-// logged and also returns nil; callers that must tell the two apart use GetStorageWithError.
-func (a *kappAccount) GetStorage(key []byte) []byte {
-	data, err := a.GetStorageWithError(key)
-	if err != nil {
-		log.Warn("kapp storage read failed", "address", a.address, "key", key, "err", err)
-		return nil
-	}
-	return data
-}
-
 // GetStorageWithError returns the value stored under key, nil with no error when the key is absent,
 // and the error when the read failed. A missing data trie means the account never wrote storage, and
 // ErrNegativeValue is how a value cleared earlier in the same block reads back from the dirty cache:

@@ -35,21 +35,17 @@ func (k *KAppAccountHandlerStub) GetUserKDA(assetID []byte, nonce []byte, _ bool
 	return nil, nil
 }
 
-func (k *KAppAccountHandlerStub) GetStorage(key []byte) []byte {
-	if k.GetStorageCalled != nil {
-		return k.GetStorageCalled(key)
-	}
-
-	return nil
-}
-
 // GetStorageWithError falls back to GetStorageCalled when GetStorageWithErrorCalled is not set
 func (k *KAppAccountHandlerStub) GetStorageWithError(key []byte) ([]byte, error) {
 	if k.GetStorageWithErrorCalled != nil {
 		return k.GetStorageWithErrorCalled(key)
 	}
 
-	return k.GetStorage(key), nil
+	if k.GetStorageCalled != nil {
+		return k.GetStorageCalled(key), nil
+	}
+
+	return nil, nil
 }
 
 func (k *KAppAccountHandlerStub) SetStorage(key []byte, value []byte) error {

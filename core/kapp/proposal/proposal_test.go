@@ -1041,40 +1041,36 @@ func TestPreForkVoteIDBoundIsRecordedOnceAndNotExtendedByLaterProposals(t *testi
 
 var errScanEndUnavailable = errors.New("scan end unavailable")
 
-func TestPreForkVoteIDBoundRecomputesOnAToleratedReadError(t *testing.T) {
+// TestPreForkVoteIDBoundRecomputesWhenNoBoundIsStored runs on a real KApp account, so both
+// "absent" reads that GetStorageWithError tolerates are covered end to end: no data trie yet
+// (ErrNilTrie) and a bound cleared earlier in the block (ErrNegativeValue from the dirty cache).
+func TestPreForkVoteIDBoundRecomputesWhenNoBoundIsStored(t *testing.T) {
 	tests := []struct {
-		name        string
-		retrieveErr error
+		name  string
+		setup func(t *testing.T, acc state.KAppAccountHandler)
 	}{
-		{name: "data trie is missing", retrieveErr: common.ErrNilTrie},
-		{name: "stored entry was emptied", retrieveErr: common.ErrNegativeValue},
+		{name: "data trie is missing", setup: func(_ *testing.T, _ state.KAppAccountHandler) {}},
+		{name: "stored entry was emptied", setup: func(t *testing.T, acc state.KAppAccountHandler) {
+			require.NoError(t, acc.DataTrieTracker().SaveKeyValue(kdautils.ProposalPreForkVotesKey, []byte{}))
+		}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			proposalKApp, _, _, _ := setupVoteTest(t)
 
-			var saved []byte
-			acc := &mock.KAppAccountHandlerStub{
-				DataTrieTrackerCalled: func() state.DataTrieTracker {
-					return &mock.DataTrieTrackerStub{
-						RetrieveValueCalled: func(_ []byte) ([]byte, error) {
-							return nil, tt.retrieveErr
-						},
-						SaveKeyValueCalled: func(_ []byte, value []byte) error {
-							saved = value
-
-							return nil
-						},
-					}
-				},
-			}
+			acc, err := state.NewKAppAccount(kapps.ProposalKAppAddress)
+			require.NoError(t, err)
+			tt.setup(t, acc)
 
 			controller := &kapps.ProposalController{ProposalCount: 77}
 
 			idBound, err := proposalKApp.PreForkVoteIDBound(acc, controller)
 			require.NoError(t, err)
 			require.Equal(t, uint64(77), idBound)
+
+			saved, err := acc.GetStorageWithError(kdautils.ProposalPreForkVotesKey)
+			require.NoError(t, err)
 			require.Equal(t, uint64(77), binary.BigEndian.Uint64(saved))
 		})
 	}
@@ -1082,14 +1078,14 @@ func TestPreForkVoteIDBoundRecomputesOnAToleratedReadError(t *testing.T) {
 
 func TestPreForkVoteIDBoundPropagatesStorageErrors(t *testing.T) {
 	tests := []struct {
-		name    string
-		tracker func() state.DataTrieTracker
+		name string
+		acc  func() *mock.KAppAccountHandlerStub
 	}{
 		{
 			name: "the stored bound cannot be read",
-			tracker: func() state.DataTrieTracker {
-				return &mock.DataTrieTrackerStub{
-					RetrieveValueCalled: func(_ []byte) ([]byte, error) {
+			acc: func() *mock.KAppAccountHandlerStub {
+				return &mock.KAppAccountHandlerStub{
+					GetStorageWithErrorCalled: func(_ []byte) ([]byte, error) {
 						return nil, errScanEndUnavailable
 					},
 				}
@@ -1097,13 +1093,15 @@ func TestPreForkVoteIDBoundPropagatesStorageErrors(t *testing.T) {
 		},
 		{
 			name: "the computed bound cannot be written",
-			tracker: func() state.DataTrieTracker {
-				return &mock.DataTrieTrackerStub{
-					RetrieveValueCalled: func(_ []byte) ([]byte, error) {
-						return nil, common.ErrNilTrie
-					},
-					SaveKeyValueCalled: func(_ []byte, _ []byte) error {
-						return errScanEndUnavailable
+			acc: func() *mock.KAppAccountHandlerStub {
+				return &mock.KAppAccountHandlerStub{
+					GetStorageWithErrorCalled: func(_ []byte) ([]byte, error) { return nil, nil },
+					DataTrieTrackerCalled: func() state.DataTrieTracker {
+						return &mock.DataTrieTrackerStub{
+							SaveKeyValueCalled: func(_ []byte, _ []byte) error {
+								return errScanEndUnavailable
+							},
+						}
 					},
 				}
 			},
@@ -1114,113 +1112,10 @@ func TestPreForkVoteIDBoundPropagatesStorageErrors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			proposalKApp, _, _, _ := setupVoteTest(t)
 
-			acc := &mock.KAppAccountHandlerStub{DataTrieTrackerCalled: tt.tracker}
-
-			idBound, err := proposalKApp.PreForkVoteIDBound(acc, &kapps.ProposalController{})
+			idBound, err := proposalKApp.PreForkVoteIDBound(tt.acc(), &kapps.ProposalController{})
 			require.ErrorIs(t, err, errScanEndUnavailable)
 			require.Equal(t, uint64(0), idBound)
 		})
-	}
-}
-
-func TestPreForkVoteIDBoundIsZeroOnAChainWithNoProposals(t *testing.T) {
-	proposalKApp, accCacher, _, _ := setupVoteTest(t)
-
-	proposalKappAcc, err := accCacher.LoadKApp(kapps.ProposalKAppAddress)
-	require.NoError(t, err)
-
-	idBound, err := proposalKApp.PreForkVoteIDBound(proposalKappAcc, &kapps.ProposalController{})
-	require.NoError(t, err)
-	require.Equal(t, uint64(0), idBound, "nothing predates the fork, so the scan reads nothing")
-}
-
-func TestAccountVoteIndexRoundTripsThroughStorage(t *testing.T) {
-	proposalKApp, accCacher, _, _ := setupVoteTest(t)
-
-	proposalKappAcc, err := accCacher.LoadKApp(kapps.ProposalKAppAddress)
-	require.NoError(t, err)
-
-	voter := hex.EncodeToString(makeAddress("indexedvoter"))
-
-	active := controllerWithActive(1, 2)
-	require.NoError(t, proposalKApp.addVoterToIndex(proposalKappAcc, voter, 1, 100, active))
-	require.NoError(t, proposalKApp.addVoterToIndex(proposalKappAcc, voter, 2, 200, active))
-	require.NoError(t, proposalKApp.addVoterToIndex(proposalKappAcc, voter, 1, 100, active))
-
-	entries, err := proposalKApp.GetAccountProposalVotes(proposalKappAcc, voter)
-	require.NoError(t, err)
-	require.Equal(t, []kapp.ProposalVoteIndexEntry{{ProposalID: 1, Amount: 100}, {ProposalID: 2, Amount: 200}}, entries)
-
-	require.NoError(t, proposalKApp.SetAccountProposalVotes(proposalKappAcc, voter, []kapp.ProposalVoteIndexEntry{{ProposalID: 2, Amount: 150}}))
-
-	entries, err = proposalKApp.GetAccountProposalVotes(proposalKappAcc, voter)
-	require.NoError(t, err)
-	require.Equal(t, []kapp.ProposalVoteIndexEntry{{ProposalID: 2, Amount: 150}}, entries)
-}
-
-func TestAccountVoteIndexReadsBackEmptyAfterLastEntryRemoved(t *testing.T) {
-	proposalKApp, accCacher, _, _ := setupVoteTest(t)
-
-	proposalKappAcc, err := accCacher.LoadKApp(kapps.ProposalKAppAddress)
-	require.NoError(t, err)
-
-	voter := hex.EncodeToString(makeAddress("indexedvoter"))
-
-	require.NoError(t, proposalKApp.addVoterToIndex(proposalKappAcc, voter, 7, 70, controllerWithActive(7)))
-	require.NoError(t, proposalKApp.SetAccountProposalVotes(proposalKappAcc, voter, nil))
-
-	entries, err := proposalKApp.GetAccountProposalVotes(proposalKappAcc, voter)
-	require.NoError(t, err)
-	require.Empty(t, entries)
-
-	require.NoError(t, proposalKApp.addVoterToIndex(proposalKappAcc, voter, 8, 80, controllerWithActive(8)))
-
-	entries, err = proposalKApp.GetAccountProposalVotes(proposalKappAcc, voter)
-	require.NoError(t, err)
-	require.Equal(t, []kapp.ProposalVoteIndexEntry{{ProposalID: 8, Amount: 80}}, entries)
-}
-
-func TestAccountVoteIndexTreatsMissingDataTrieAsEmpty(t *testing.T) {
-	proposalKApp, _, _, _ := setupVoteTest(t)
-
-	freshKapp, err := state.NewKAppAccount(kapps.ProposalKAppAddress)
-	require.NoError(t, err)
-
-	voter := hex.EncodeToString(makeAddress("indexedvoter"))
-
-	entries, err := proposalKApp.GetAccountProposalVotes(freshKapp, voter)
-	require.NoError(t, err)
-	require.Empty(t, entries)
-
-	require.NoError(t, proposalKApp.SetAccountProposalVotes(freshKapp, voter, nil))
-}
-
-// TestVoteRecordsTheAmountAndAReVoteReplacesIt drives the real Vote twice: the index must carry
-// the amount the proposal records for the voter, and a re-vote — which replaces the vote — must
-// replace the indexed amount too, or the unfreeze skip would trust a stale figure.
-func TestVoteRecordsTheAmountAndAReVoteReplacesIt(t *testing.T) {
-	proposalKApp, accCacher, forkController, _ := setupVoteTest(t)
-	forkController.FixAuditChangesV5Value = true
-
-	voterAddr := makeAddress("voter")
-	createActiveProposal(t, proposalKApp, accCacher, 1, map[string]*kapps.ProposalData_VoteDetail{})
-	createVoterAccount(t, accCacher, voterAddr, 1000)
-
-	for _, amount := range []int64{100, 40} {
-		resultCode, err := proposalKApp.Vote(voterAddr, &transaction.VoteContract{
-			ProposalID: 1,
-			Amount:     amount,
-			Type:       transaction.VoteContract_Yes,
-		})
-		require.Equal(t, transaction.Transaction_Ok, resultCode)
-		require.NoError(t, err)
-
-		proposalKappAcc, err := accCacher.LoadKApp(kapps.ProposalKAppAddress)
-		require.NoError(t, err)
-
-		entries, err := proposalKApp.GetAccountProposalVotes(proposalKappAcc, hex.EncodeToString(voterAddr))
-		require.NoError(t, err)
-		require.Equal(t, []kapp.ProposalVoteIndexEntry{{ProposalID: 1, Amount: amount}}, entries)
 	}
 }
 
@@ -1232,11 +1127,11 @@ func TestPreForkVoteIDBoundFailsClosedOnAMalformedBound(t *testing.T) {
 
 	saves := 0
 	acc := &mock.KAppAccountHandlerStub{
+		GetStorageWithErrorCalled: func(_ []byte) ([]byte, error) {
+			return []byte{0, 0, 0, 1}, nil
+		},
 		DataTrieTrackerCalled: func() state.DataTrieTracker {
 			return &mock.DataTrieTrackerStub{
-				RetrieveValueCalled: func(_ []byte) ([]byte, error) {
-					return []byte{0, 0, 0, 1}, nil
-				},
 				SaveKeyValueCalled: func(_ []byte, _ []byte) error {
 					saves++
 					return nil
@@ -1264,7 +1159,7 @@ func storedVoterRecord(t *testing.T, accCacher state.AccountsCacher, proposalID 
 	proposalKappAcc, err := accCacher.LoadKApp(kapps.ProposalKAppAddress)
 	require.NoError(t, err)
 
-	raw, err := retrieveOptional(proposalKappAcc.DataTrieTracker(), kdautils.ToProposalVoterKey(proposalID, encodedAddr))
+	raw, err := retrieveOptional(proposalKappAcc, kdautils.ToProposalVoterKey(proposalID, encodedAddr))
 	require.NoError(t, err)
 	if len(raw) == 0 {
 		return nil

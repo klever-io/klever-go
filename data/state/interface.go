@@ -101,8 +101,6 @@ type KAppAccountHandler interface {
 	SetDataTrie(trie data.Trie)
 	DataTrie() data.Trie
 	DataTrieTracker() DataTrieTracker
-	// Deprecated: GetStorage reads a failed read as an empty value; use GetStorageWithError.
-	GetStorage(key []byte) []byte
 	GetStorageWithError(key []byte) ([]byte, error)
 	SetStorage(key []byte, value []byte) error
 	AccountHandler

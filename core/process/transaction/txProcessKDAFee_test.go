@@ -384,8 +384,10 @@ func (f *kdaFeeBlockFlow) balances() kdaFeeBalances {
 
 	poolApp, err := f.cacher.LoadKApp(kapps.KDAFeesPoolKAppAddress)
 	require.NoError(f.t, err)
+	poolRaw, err := poolApp.GetStorageWithError(f.assetID)
+	require.NoError(f.t, err)
 	pool := &kdafeespool.KDAFeesPoolData{}
-	require.NoError(f.t, (&commonMock.ProtoMarshalizerMock{}).Unmarshal(pool, poolApp.GetStorage(f.assetID)))
+	require.NoError(f.t, (&commonMock.ProtoMarshalizerMock{}).Unmarshal(pool, poolRaw))
 
 	return kdaFeeBalances{
 		ownerKLV: ownerAcc.GetBalance(kdautils.KLVIdentifier, true),

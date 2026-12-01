@@ -1643,15 +1643,10 @@ func (m *marketKapp) checkNotEscrowed(ctx kapp.KappContext, marketKapp state.KAp
 }
 
 // readEscrow reads the escrow's record of the NFT nonce of collection, nil when it holds none. A key
-// cleared earlier in the block reads back as ErrNegativeValue (pinned in trackableDataTrie_test.go),
-// and one never written on a KApp with no trie yet as ErrNilTrie: neither holds a record.
+// cleared earlier in the block, or never written on a KApp with no trie yet, reads as absent
+// (GetStorageWithError); a failed read is returned.
 func readEscrow(marketKapp state.KAppAccountHandler, collection []byte, nonce []byte) ([]byte, error) {
-	value, err := marketKapp.DataTrieTracker().RetrieveValue(kdautils.ToKDAKey(collection, nonce))
-	if errors.Is(err, common.ErrNilTrie) || errors.Is(err, common.ErrNegativeValue) {
-		return nil, nil
-	}
-
-	return value, err
+	return marketKapp.GetStorageWithError(kdautils.ToKDAKey(collection, nonce))
 }
 
 // returnEscrowedNFT moves marketOrder's escrowed record back to ownerAcc, the order owner. From

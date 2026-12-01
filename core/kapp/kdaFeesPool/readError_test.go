@@ -79,3 +79,29 @@ func TestUpdatePool_AFailedPoolReadDoesNotCreateANewPool(t *testing.T) {
 	require.ErrorIs(t, err, readErr)
 	require.Equal(t, transaction.Transaction_KAPPError, code)
 }
+
+func TestChangePoolOwner_AFailedPoolReadIsNotTakenForNoPool(t *testing.T) {
+	t.Parallel()
+
+	readErr := errors.New("trie node missing from the DB")
+	kapp, err := kdafeespool.NewKDAFeesPoolKApp(createMockArgsKDAFeesPool())
+	require.NoError(t, err)
+
+	kappAcc := &mock.KAppAccountHandlerStub{
+		GetStorageWithErrorCalled: func(_ []byte) ([]byte, error) { return nil, readErr },
+		SetStorageCalled: func(key []byte, _ []byte) error {
+			t.Errorf("pool written after a failed read, key %q", key)
+			return nil
+		},
+	}
+	require.NoError(t, kapp.SetAccountsCacher(&mock.AccountsCacherStub{
+		LoadKAppCalled: func(_ []byte) (state.KAppAccountHandler, error) { return kappAcc, nil },
+	}))
+	controller := &mock.KappsControllerMock{}
+	controller.SetCurrentKAppContext(&mock.KAppContextStub{ReceiptsValue: &mock.ReceiptsContextStub{}})
+	require.NoError(t, kapp.SetKAppController(controller))
+
+	code, err := kapp.ChangePoolOwner([]byte("asset-id"), []byte("sender"), []byte("new-owner"))
+	require.ErrorIs(t, err, readErr)
+	require.Equal(t, transaction.Transaction_KAPPError, code)
+}
