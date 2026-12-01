@@ -54,20 +54,18 @@ func bytesAt(base *byte, memLen uint32, off uint32, n uint32) []byte {
 
 // Grow the memory by a number of pages (65kb each).
 func (memory *Wasmer2Memory) Grow(numberOfPages uint32) error {
-	var growResult = cWasmerMemoryGrow(memory.cgoInstance, cUint32T(numberOfPages))
+	return callExecutorWith(
+		func() cWasmerResultT {
+			return cWasmerMemoryGrow(memory.cgoInstance, cUint32T(numberOfPages))
+		},
+		growError,
+	)
+}
 
-	if growResult != cWasmerOk {
-		var lastError, err = GetLastError()
-		var errorMessage = "Failed to grow the memory:\n    %s"
-
-		if err != nil {
-			errorMessage = fmt.Sprintf(errorMessage, "(unknown details)")
-		} else {
-			errorMessage = fmt.Sprintf(errorMessage, lastError)
-		}
-
-		return fmt.Errorf("memory grow error: %s", errorMessage)
+func growError(detail string, readErr error) error {
+	if readErr != nil {
+		detail = "(unknown details)"
 	}
 
-	return nil
+	return fmt.Errorf("memory grow error: Failed to grow the memory:\n    %s", detail)
 }
