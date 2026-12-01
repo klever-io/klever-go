@@ -290,6 +290,7 @@ type Bootstrapper interface {
 	GetNodeState() core.NodeState
 	LoadStorage()
 	LoadSyncUntil(syncUntil uint32)
+	ReachedSyncUntil(header data.HeaderHandler) bool
 	LoadStopNodeChannel(chanStopNodeProcess chan endProcess.ArgEndProcess)
 	StartSyncingBlocks()
 	SetStatusHandler(handler core.AppStatusHandler) error

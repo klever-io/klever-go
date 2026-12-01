@@ -601,6 +601,12 @@ func (boot *baseBootstrap) requestHeadersFromNonceIfMissing(fromNonce uint64) {
 	boot.requestHeaders(fromNonce, toNonce)
 }
 
+// ReachedSyncUntil returns true when the header belongs to the --sync-until epoch or a later one.
+// Such a header must not be processed or committed.
+func (boot *baseBootstrap) ReachedSyncUntil(header data.HeaderHandler) bool {
+	return boot.syncUntil != 0 && !check.IfNil(header) && header.GetEpoch() >= boot.syncUntil
+}
+
 // syncBlocks method calls repeatedly synchronization method SyncBlock
 func (boot *baseBootstrap) syncBlocks(ctx context.Context) {
 	for {
@@ -830,7 +836,7 @@ func (boot *baseBootstrap) syncBlock() error {
 
 	go boot.requestHeadersFromNonceIfMissing(header.GetNonce() + 1)
 
-	if boot.syncUntil != 0 && header.GetEpoch() >= boot.syncUntil {
+	if boot.ReachedSyncUntil(header) {
 		// send signal to stop sync and close node
 		log.Debug("current epoch is equal to epoch to end, close the node.", "current epoch", header.GetEpoch())
 		boot.epochToEndFinished = true

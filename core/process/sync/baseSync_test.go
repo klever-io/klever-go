@@ -2,6 +2,7 @@ package sync
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -18,6 +19,7 @@ import (
 	"github.com/klever-io/klever-go/core/process/block/bootstrapStorage"
 	"github.com/klever-io/klever-go/data"
 	"github.com/klever-io/klever-go/data/block"
+	"github.com/klever-io/klever-go/data/endProcess"
 	"github.com/klever-io/klever-go/data/retriever"
 	"github.com/klever-io/klever-go/statusHandler"
 	"github.com/klever-io/klever-go/storage"
@@ -1846,4 +1848,105 @@ func TestComputeNodeState_LagUsesSnapshottedSlot(t *testing.T) {
 	boot.computeNodeState()
 	require.Equal(t, int64(31), boot.slotIndex)
 	require.Equal(t, 1, spawns)
+}
+
+type syncStarterFunc func() error
+
+func (f syncStarterFunc) SyncBlock() error { return f() }
+
+func TestReachedSyncUntil(t *testing.T) {
+	t.Parallel()
+
+	headerInEpoch := func(epoch uint32) data.HeaderHandler {
+		return &block.Block{Header: &block.BlockHeader{Epoch: epoch}}
+	}
+
+	tests := []struct {
+		name      string
+		syncUntil uint32
+		header    data.HeaderHandler
+		expected  bool
+	}{
+		{name: "not set", syncUntil: 0, header: headerInEpoch(9), expected: false},
+		{name: "nil header", syncUntil: 5, header: nil, expected: false},
+		{name: "epoch before the target", syncUntil: 5, header: headerInEpoch(4), expected: false},
+		{name: "first block of the target epoch", syncUntil: 5, header: headerInEpoch(5), expected: true},
+		{name: "epoch after the target", syncUntil: 5, header: headerInEpoch(6), expected: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			boot := &baseBootstrap{syncUntil: tt.syncUntil}
+
+			require.Equal(t, tt.expected, boot.ReachedSyncUntil(tt.header))
+			require.False(t, boot.epochToEndFinished, "only the sync path stops the node")
+		})
+	}
+}
+
+// KLC-2612: at the live tip consensus refuses the first block of the target
+// epoch, so the node falls one block behind and the sync path stops it.
+// Not parallel: log observer.
+func TestSyncBlocks_SyncUntilBlockRefusedByConsensusShouldStopNode(t *testing.T) {
+	const syncUntil = uint32(5)
+
+	sim, boot := newSyncSim(t)
+	sim.queued.Header.Epoch = syncUntil
+
+	// at the tip: the network has not yet finalized the block queued in the pool
+	var probableHighestNonce atomic.Uint64
+	probableHighestNonce.Store(sim.current.GetNonce())
+	forkDetector, ok := boot.forkDetector.(*mock.ForkDetectorMock)
+	require.True(t, ok)
+	forkDetector.ProbableHighestNonceCalled = probableHighestNonce.Load
+
+	boot.networkWatcher = &mock.MessengerStub{
+		IsConnectedToTheNetworkCalled: func() bool { return true },
+	}
+	boot.syncStarter = syncStarterFunc(boot.syncBlock)
+	boot.syncUntil = syncUntil
+	boot.chanStopNodeProcess = make(chan endProcess.ArgEndProcess, 1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	boot.cancelFunc = cancel
+
+	finishSync := observeWarn(t, "finish sync")
+
+	done := make(chan struct{})
+	go func() {
+		boot.syncBlocks(ctx)
+		close(done)
+	}()
+
+	require.Eventually(t, func() bool {
+		return boot.GetNodeState() == core.NsSynchronized
+	}, 5*time.Second, time.Millisecond)
+
+	select {
+	case <-boot.chanStopNodeProcess:
+		require.Fail(t, "node stopped before the target epoch was final")
+	case <-time.After(10 * sleepTime):
+	}
+
+	// the network finalizes the block this node refused on the consensus path
+	probableHighestNonce.Store(sim.queued.GetNonce())
+	sim.setSlot(sim.index() + 1)
+
+	select {
+	case stop := <-boot.chanStopNodeProcess:
+		require.Equal(t, "EndSyncUntil", stop.Reason)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "node did not stop")
+	}
+
+	<-done
+	require.NotEmpty(t, finishSync.loggedMessages())
+
+	sim.mut.Lock()
+	defer sim.mut.Unlock()
+	require.Zero(t, sim.numProcessBlock, "no block of the target epoch may be processed")
+	require.Zero(t, sim.numSetCurrentBlock, "no block of the target epoch may be committed")
 }
