@@ -3,7 +3,6 @@ package proposal
 import (
 	"encoding/binary"
 	"encoding/hex"
-	"errors"
 	"strconv"
 	"unicode/utf8"
 
@@ -391,7 +390,7 @@ func (p *proposalKapp) GetVoter(
 		return proposal.Voters[encodedAddr], nil
 	}
 
-	raw, err := retrieveOptional(proposalKapp.DataTrieTracker(), kdautils.ToProposalVoterKey(proposalID, encodedAddr))
+	raw, err := retrieveOptional(proposalKapp, kdautils.ToProposalVoterKey(proposalID, encodedAddr))
 	if err != nil {
 		return nil, err
 	}
@@ -605,7 +604,7 @@ func (p *proposalKapp) PreForkVoteIDBound(
 	proposalKapp state.KAppAccountHandler,
 	controller *kapps.ProposalController,
 ) (uint64, error) {
-	raw, err := retrieveOptional(proposalKapp.DataTrieTracker(), kdautils.ProposalPreForkVotesKey)
+	raw, err := retrieveOptional(proposalKapp, kdautils.ProposalPreForkVotesKey)
 	if err != nil {
 		return 0, err
 	}
@@ -632,27 +631,16 @@ func (p *proposalKapp) PreForkVoteIDBound(
 	return idBound, nil
 }
 
-// retrieveOptional reads a key that may legitimately be absent. A missing data trie means
-// nothing was ever written; ErrNegativeValue is how an empty value written earlier in the same
-// block reads back from the dirty cache, and an empty value is the delete on this trie. Both are
-// "absent", not failures; anything else is.
-func retrieveOptional(tracker state.DataTrieTracker, key []byte) ([]byte, error) {
-	raw, err := tracker.RetrieveValue(key)
-	if err != nil {
-		if errors.Is(err, common.ErrNilTrie) || errors.Is(err, common.ErrNegativeValue) {
-			return nil, nil
-		}
-
-		return nil, err
-	}
-
-	return raw, nil
+// retrieveOptional reads a key that may legitimately be absent: nil when nothing was ever written
+// or the value was cleared earlier in the block (GetStorageWithError), the error when the read failed.
+func retrieveOptional(proposalKapp state.KAppAccountHandler, key []byte) ([]byte, error) {
+	return proposalKapp.GetStorageWithError(key)
 }
 
 // GetAccountProposalVotes returns the account's vote index: each active proposal it has voted on
 // since FixAuditChangesV5 with the amount currently voted.
 func (p *proposalKapp) GetAccountProposalVotes(proposalKapp state.KAppAccountHandler, encodedAddr string) ([]kapp.ProposalVoteIndexEntry, error) {
-	raw, err := retrieveOptional(proposalKapp.DataTrieTracker(), kdautils.ToAccountProposalVotesKey(encodedAddr))
+	raw, err := retrieveOptional(proposalKapp, kdautils.ToAccountProposalVotesKey(encodedAddr))
 	if err != nil {
 		return nil, err
 	}

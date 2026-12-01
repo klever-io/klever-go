@@ -249,7 +249,10 @@ func (m *marketKapp) GetMarketEscrowTotal() (int64, error) {
 // orderEscrowAmount returns the KLV escrowed by one stored order: RoyaltiesFixedDeposit plus
 // CurrentBid when priced in KLV; zero for empty, claimed, or negative-value entries.
 func (m *marketKapp) orderEscrowAmount(app state.KAppAccountHandler, key []byte) (int64, error) {
-	raw := app.GetStorage(key) // trims the trie tail, unlike the raw leaf value
+	raw, err := app.GetStorageWithError(key) // trims the trie tail, unlike the raw leaf value
+	if err != nil {
+		return 0, err
+	}
 	if len(raw) == 0 {
 		return 0, nil
 	}
@@ -1640,15 +1643,10 @@ func (m *marketKapp) checkNotEscrowed(ctx kapp.KappContext, marketKapp state.KAp
 }
 
 // readEscrow reads the escrow's record of the NFT nonce of collection, nil when it holds none. A key
-// cleared earlier in the block reads back as ErrNegativeValue (pinned in trackableDataTrie_test.go),
-// and one never written on a KApp with no trie yet as ErrNilTrie: neither holds a record.
+// cleared earlier in the block, or never written on a KApp with no trie yet, reads as absent
+// (GetStorageWithError); a failed read is returned.
 func readEscrow(marketKapp state.KAppAccountHandler, collection []byte, nonce []byte) ([]byte, error) {
-	value, err := marketKapp.DataTrieTracker().RetrieveValue(kdautils.ToKDAKey(collection, nonce))
-	if errors.Is(err, common.ErrNilTrie) || errors.Is(err, common.ErrNegativeValue) {
-		return nil, nil
-	}
-
-	return value, err
+	return marketKapp.GetStorageWithError(kdautils.ToKDAKey(collection, nonce))
 }
 
 // returnEscrowedNFT moves marketOrder's escrowed record back to ownerAcc, the order owner. From

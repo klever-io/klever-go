@@ -57,8 +57,8 @@ func BenchmarkKAppStorageRead(b *testing.B) {
 			if errLoad != nil {
 				b.Fatal(errLoad)
 			}
-			if v := kapp.GetStorage(key); len(v) == 0 {
-				b.Fatal("missing value")
+			if v, errRead := kapp.GetStorageWithError(key); errRead != nil || len(v) == 0 {
+				b.Fatal("missing value", errRead)
 			}
 		}
 	})
@@ -69,8 +69,8 @@ func BenchmarkKAppStorageRead(b *testing.B) {
 			if errLoad != nil {
 				b.Fatal(errLoad)
 			}
-			if v := kapp.GetStorage(key); len(v) == 0 {
-				b.Fatal("missing value")
+			if v, errRead := kapp.GetStorageWithError(key); errRead != nil || len(v) == 0 {
+				b.Fatal("missing value", errRead)
 			}
 		}
 	})

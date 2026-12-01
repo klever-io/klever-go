@@ -449,6 +449,20 @@ func TestNode_computeEconomics_paths(t *testing.T) {
 		require.Error(t, err)
 	})
 
+	t.Run("fees pool read error propagates", func(t *testing.T) {
+		t.Parallel()
+		n, apps := newFullEconomicsNode(t)
+		readErr := errors.New("trie node missing from the DB")
+		apps[string(kapps.KDAFeesPoolKAppAddress)] = &mock.KAppAccountHandlerStub{
+			DataTrieCalled:            func() data.Trie { return trieWithKeys("KLV") },
+			GetRootHashCalled:         func() []byte { return []byte("root") },
+			GetStorageWithErrorCalled: func(_ []byte) ([]byte, error) { return nil, readErr },
+		}
+		// A value that reached accumulate would fail to decode with a different error.
+		_, err := n.computeEconomics()
+		require.ErrorIs(t, err, readErr)
+	})
+
 	t.Run("system account error propagates", func(t *testing.T) {
 		t.Parallel()
 		n, apps := newFullEconomicsNode(t)

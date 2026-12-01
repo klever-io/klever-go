@@ -2166,6 +2166,18 @@ func TestMarketKApp_GetMarketEscrowTotal_ErrorPaths(t *testing.T) {
 		require.Zero(t, total)
 	})
 
+	t.Run("failed order read is not reported as a total", func(t *testing.T) {
+		t.Parallel()
+		mk := newEscrowKApp(t)
+		expectedErr := errors.New("trie node missing from the DB")
+		app := appWithOrders(map[string][]byte{orderKey("o1"): nil})
+		app.GetStorageWithErrorCalled = func(_ []byte) ([]byte, error) { return nil, expectedErr }
+		setApp(t, mk, app)
+		total, err := mk.GetMarketEscrowTotal()
+		require.ErrorIs(t, err, expectedErr)
+		require.Zero(t, total)
+	})
+
 	t.Run("GetAllLeavesOnChannel error propagates", func(t *testing.T) {
 		t.Parallel()
 		mk := newEscrowKApp(t)

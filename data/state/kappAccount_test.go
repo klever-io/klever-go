@@ -17,6 +17,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// getStorage reads key through GetStorageWithError and fails the test on a read error.
+func getStorage(t *testing.T, acc state.KAppAccountHandler, key []byte) []byte {
+	t.Helper()
+
+	value, err := acc.GetStorageWithError(key)
+	require.NoError(t, err)
+	return value
+}
+
 func TestNewKAppAccount_NilAddress(t *testing.T) {
 	t.Parallel()
 
@@ -115,7 +124,7 @@ func TestKAppAccount_GetStorage_RetrieveError(t *testing.T) {
 
 	// Test the error path by using a nil trie which will cause ErrNilTrie
 	acc.SetDataTrie(nil)
-	result := acc.GetStorage([]byte("key"))
+	result := getStorage(t, acc, []byte("key"))
 	assert.Nil(t, result)
 }
 
@@ -133,7 +142,7 @@ func TestKAppAccount_GetStorage_Success(t *testing.T) {
 	require.Nil(t, err)
 
 	// Retrieve
-	result := acc.GetStorage(key)
+	result := getStorage(t, acc, key)
 	assert.Equal(t, value, result)
 }
 
@@ -144,8 +153,60 @@ func TestKAppAccount_GetStorage_NotFound(t *testing.T) {
 	acc, _ := state.NewKAppAccount(address)
 
 	// Try to get a key that doesn't exist
-	result := acc.GetStorage([]byte("non-existent-key"))
+	result := getStorage(t, acc, []byte("non-existent-key"))
 	assert.Nil(t, result)
+}
+
+func TestKAppAccount_GetStorageWithError_NoDataTrieReadsEveryKeyAsEmpty(t *testing.T) {
+	t.Parallel()
+
+	acc, _ := state.NewKAppAccount([]byte("kapp-address"))
+	acc.SetDataTrie(nil)
+
+	for _, key := range [][]byte{[]byte("key"), []byte("other-key"), {}} {
+		value, err := acc.GetStorageWithError(key)
+		require.NoError(t, err)
+		assert.Nil(t, value)
+	}
+}
+
+func TestKAppAccount_GetStorageWithError_ReturnsAFailedTrieRead(t *testing.T) {
+	t.Parallel()
+
+	expectedErr := errors.New("trie node missing from the DB")
+	acc, _ := state.NewKAppAccount([]byte("kapp-address"))
+	acc.SetDataTrie(&mock.TrieStub{
+		GetCalled: func(_ []byte) ([]byte, error) { return nil, expectedErr },
+	})
+
+	value, err := acc.GetStorageWithError([]byte("key"))
+	require.ErrorIs(t, err, expectedErr)
+	assert.Nil(t, value)
+}
+
+func TestKAppAccount_GetStorageWithError_ClearedInTheSameBlockReadsAsEmpty(t *testing.T) {
+	t.Parallel()
+
+	acc, _ := state.NewKAppAccount([]byte("kapp-address"))
+	key := []byte("key")
+	require.NoError(t, acc.SetStorage(key, []byte("value")))
+	require.NoError(t, acc.SetStorage(key, []byte{}))
+
+	value, err := acc.GetStorageWithError(key)
+	require.NoError(t, err)
+	assert.Nil(t, value)
+}
+
+func TestKAppAccount_GetStorageWithError_Success(t *testing.T) {
+	t.Parallel()
+
+	acc, _ := state.NewKAppAccount([]byte("kapp-address"))
+	key := []byte("key")
+	require.NoError(t, acc.SetStorage(key, []byte("value")))
+
+	value, err := acc.GetStorageWithError(key)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("value"), value)
 }
 
 func TestKAppAccount_SetStorage_Success(t *testing.T) {
@@ -161,7 +222,7 @@ func TestKAppAccount_SetStorage_Success(t *testing.T) {
 	assert.Nil(t, err)
 
 	// Verify it was saved
-	retrieved := acc.GetStorage(key)
+	retrieved := getStorage(t, acc, key)
 	assert.Equal(t, value, retrieved)
 }
 
@@ -181,7 +242,7 @@ func TestKAppAccount_SetStorage_OverwriteValue(t *testing.T) {
 	err = acc.SetStorage(key, value2)
 	require.Nil(t, err)
 
-	retrieved := acc.GetStorage(key)
+	retrieved := getStorage(t, acc, key)
 	assert.Equal(t, value2, retrieved)
 }
 
@@ -214,7 +275,7 @@ func TestKAppAccount_StartProposalsKApp_NewProposal(t *testing.T) {
 	assert.True(t, len(activeParams) > 0)
 
 	// Verify the controller was saved to storage
-	storedData := acc.GetStorage(kdautils.ProposalControllerKey)
+	storedData := getStorage(t, acc, kdautils.ProposalControllerKey)
 	assert.NotNil(t, storedData)
 }
 
@@ -1184,11 +1245,11 @@ func TestKAppAccount_StorageOperations(t *testing.T) {
 		err := acc.SetStorage(key, value)
 		require.NoError(t, err)
 
-		retrieved := acc.GetStorage(key)
+		retrieved := getStorage(t, acc, key)
 		assert.Equal(t, value, retrieved)
 	})
 
-	t.Run("GetStorage with retrieval error returns nil", func(t *testing.T) {
+	t.Run("GetStorageWithError returns a retrieval error", func(t *testing.T) {
 		t.Parallel()
 
 		acc, _ := state.NewKAppAccount([]byte("kapp-address"))
@@ -1202,7 +1263,8 @@ func TestKAppAccount_StorageOperations(t *testing.T) {
 		}
 		acc.SetDataTrie(mockTrie)
 
-		retrieved := acc.GetStorage(key)
+		retrieved, err := acc.GetStorageWithError(key)
+		require.ErrorIs(t, err, expectedErr)
 		assert.Nil(t, retrieved)
 	})
 
@@ -1215,7 +1277,7 @@ func TestKAppAccount_StorageOperations(t *testing.T) {
 		// Set nil trie
 		acc.SetDataTrie(nil)
 
-		retrieved := acc.GetStorage(key)
+		retrieved := getStorage(t, acc, key)
 		assert.Nil(t, retrieved)
 	})
 }

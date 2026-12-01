@@ -333,8 +333,8 @@ func setupProductionBenchmark(b *testing.B, numValidators, bucketsPerValidator, 
 	accCacher.ResetAll(true)
 	verifyKapp, _ := accCacher.LoadKApp(kapps.ValidatorsKAppAddress)
 	testKey := []byte(VALIDATOR_BUCKETS + kapps.Sp + string(validatorInfos[0].OwnerAddress))
-	testData := verifyKapp.GetStorage(testKey)
-	if len(testData) == 0 {
+	testData, errRead := verifyKapp.GetStorageWithError(testKey)
+	if errRead != nil || len(testData) == 0 {
 		b.Fatalf("VERIFICATION FAILED: Cannot retrieve bucket data after reset (key length: %d)", len(testKey))
 	}
 	testPeerData := &PeerData{}

@@ -1041,40 +1041,36 @@ func TestPreForkVoteIDBoundIsRecordedOnceAndNotExtendedByLaterProposals(t *testi
 
 var errScanEndUnavailable = errors.New("scan end unavailable")
 
-func TestPreForkVoteIDBoundRecomputesOnAToleratedReadError(t *testing.T) {
+// TestPreForkVoteIDBoundRecomputesWhenNoBoundIsStored runs on a real KApp account, so both
+// "absent" reads that GetStorageWithError tolerates are covered end to end: no data trie yet
+// (ErrNilTrie) and a bound cleared earlier in the block (ErrNegativeValue from the dirty cache).
+func TestPreForkVoteIDBoundRecomputesWhenNoBoundIsStored(t *testing.T) {
 	tests := []struct {
-		name        string
-		retrieveErr error
+		name  string
+		setup func(t *testing.T, acc state.KAppAccountHandler)
 	}{
-		{name: "data trie is missing", retrieveErr: common.ErrNilTrie},
-		{name: "stored entry was emptied", retrieveErr: common.ErrNegativeValue},
+		{name: "data trie is missing", setup: func(_ *testing.T, _ state.KAppAccountHandler) {}},
+		{name: "stored entry was emptied", setup: func(t *testing.T, acc state.KAppAccountHandler) {
+			require.NoError(t, acc.DataTrieTracker().SaveKeyValue(kdautils.ProposalPreForkVotesKey, []byte{}))
+		}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			proposalKApp, _, _, _ := setupVoteTest(t)
 
-			var saved []byte
-			acc := &mock.KAppAccountHandlerStub{
-				DataTrieTrackerCalled: func() state.DataTrieTracker {
-					return &mock.DataTrieTrackerStub{
-						RetrieveValueCalled: func(_ []byte) ([]byte, error) {
-							return nil, tt.retrieveErr
-						},
-						SaveKeyValueCalled: func(_ []byte, value []byte) error {
-							saved = value
-
-							return nil
-						},
-					}
-				},
-			}
+			acc, err := state.NewKAppAccount(kapps.ProposalKAppAddress)
+			require.NoError(t, err)
+			tt.setup(t, acc)
 
 			controller := &kapps.ProposalController{ProposalCount: 77}
 
 			idBound, err := proposalKApp.PreForkVoteIDBound(acc, controller)
 			require.NoError(t, err)
 			require.Equal(t, uint64(77), idBound)
+
+			saved, err := acc.GetStorageWithError(kdautils.ProposalPreForkVotesKey)
+			require.NoError(t, err)
 			require.Equal(t, uint64(77), binary.BigEndian.Uint64(saved))
 		})
 	}
@@ -1082,14 +1078,14 @@ func TestPreForkVoteIDBoundRecomputesOnAToleratedReadError(t *testing.T) {
 
 func TestPreForkVoteIDBoundPropagatesStorageErrors(t *testing.T) {
 	tests := []struct {
-		name    string
-		tracker func() state.DataTrieTracker
+		name string
+		acc  func() *mock.KAppAccountHandlerStub
 	}{
 		{
 			name: "the stored bound cannot be read",
-			tracker: func() state.DataTrieTracker {
-				return &mock.DataTrieTrackerStub{
-					RetrieveValueCalled: func(_ []byte) ([]byte, error) {
+			acc: func() *mock.KAppAccountHandlerStub {
+				return &mock.KAppAccountHandlerStub{
+					GetStorageWithErrorCalled: func(_ []byte) ([]byte, error) {
 						return nil, errScanEndUnavailable
 					},
 				}
@@ -1097,13 +1093,15 @@ func TestPreForkVoteIDBoundPropagatesStorageErrors(t *testing.T) {
 		},
 		{
 			name: "the computed bound cannot be written",
-			tracker: func() state.DataTrieTracker {
-				return &mock.DataTrieTrackerStub{
-					RetrieveValueCalled: func(_ []byte) ([]byte, error) {
-						return nil, common.ErrNilTrie
-					},
-					SaveKeyValueCalled: func(_ []byte, _ []byte) error {
-						return errScanEndUnavailable
+			acc: func() *mock.KAppAccountHandlerStub {
+				return &mock.KAppAccountHandlerStub{
+					GetStorageWithErrorCalled: func(_ []byte) ([]byte, error) { return nil, nil },
+					DataTrieTrackerCalled: func() state.DataTrieTracker {
+						return &mock.DataTrieTrackerStub{
+							SaveKeyValueCalled: func(_ []byte, _ []byte) error {
+								return errScanEndUnavailable
+							},
+						}
 					},
 				}
 			},
@@ -1114,9 +1112,7 @@ func TestPreForkVoteIDBoundPropagatesStorageErrors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			proposalKApp, _, _, _ := setupVoteTest(t)
 
-			acc := &mock.KAppAccountHandlerStub{DataTrieTrackerCalled: tt.tracker}
-
-			idBound, err := proposalKApp.PreForkVoteIDBound(acc, &kapps.ProposalController{})
+			idBound, err := proposalKApp.PreForkVoteIDBound(tt.acc(), &kapps.ProposalController{})
 			require.ErrorIs(t, err, errScanEndUnavailable)
 			require.Equal(t, uint64(0), idBound)
 		})
@@ -1232,11 +1228,11 @@ func TestPreForkVoteIDBoundFailsClosedOnAMalformedBound(t *testing.T) {
 
 	saves := 0
 	acc := &mock.KAppAccountHandlerStub{
+		GetStorageWithErrorCalled: func(_ []byte) ([]byte, error) {
+			return []byte{0, 0, 0, 1}, nil
+		},
 		DataTrieTrackerCalled: func() state.DataTrieTracker {
 			return &mock.DataTrieTrackerStub{
-				RetrieveValueCalled: func(_ []byte) ([]byte, error) {
-					return []byte{0, 0, 0, 1}, nil
-				},
 				SaveKeyValueCalled: func(_ []byte, _ []byte) error {
 					saves++
 					return nil
@@ -1264,7 +1260,7 @@ func storedVoterRecord(t *testing.T, accCacher state.AccountsCacher, proposalID 
 	proposalKappAcc, err := accCacher.LoadKApp(kapps.ProposalKAppAddress)
 	require.NoError(t, err)
 
-	raw, err := retrieveOptional(proposalKappAcc.DataTrieTracker(), kdautils.ToProposalVoterKey(proposalID, encodedAddr))
+	raw, err := retrieveOptional(proposalKappAcc, kdautils.ToProposalVoterKey(proposalID, encodedAddr))
 	require.NoError(t, err)
 	if len(raw) == 0 {
 		return nil

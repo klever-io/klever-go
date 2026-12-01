@@ -241,14 +241,17 @@ func (v *validatorsKApp) GetValidatorsInfo(validators [][]byte) ([]kapp.Validato
 func (v *validatorsKApp) getValidator(app state.KAppAccountHandler, sender []byte) (*ValidatorData, error) {
 	// Check if account already registered as validator
 	vKey := v.validatorKey(sender)
-	data := app.GetStorage(vKey)
+	data, err := app.GetStorageWithError(vKey)
+	if err != nil {
+		return nil, err
+	}
 	if len(data) == 0 {
 		return nil, common.ErrValidatorNotFound
 	}
 
 	val := &ValidatorData{}
 
-	err := v.marshalizer.Unmarshal(val, data)
+	err = v.marshalizer.Unmarshal(val, data)
 	if err != nil {
 		return nil, err
 	}
@@ -282,7 +285,10 @@ func (v *validatorsKApp) Register(sender []byte, tc *transaction.CreateValidator
 
 	// Check if account already registered as validator
 	vKey := v.validatorKey(tc.GetOwnerAddress())
-	data := app.GetStorage(vKey)
+	data, err := app.GetStorageWithError(vKey)
+	if err != nil {
+		return transaction.Transaction_KAPPError, err
+	}
 	if len(data) > 0 {
 		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldValidatorAlreadySet, common.ErrAccountValidatorSet.Error())
 		return transaction.Transaction_AccountError, common.ErrAccountValidatorSet
@@ -1021,12 +1027,15 @@ func (v *validatorsKApp) getValidatorBuckets(app state.KAppAccountHandler, addre
 
 	// Check if account already registered as validator
 	vKey := v.validatorBucketsKey(address)
-	data := app.GetStorage(vKey)
+	data, err := app.GetStorageWithError(vKey)
+	if err != nil {
+		return nil, err
+	}
 	if len(data) == 0 {
 		return peerData, nil
 	}
 
-	err := v.marshalizer.Unmarshal(peerData, data)
+	err = v.marshalizer.Unmarshal(peerData, data)
 	if err != nil {
 		return nil, err
 	}
@@ -1297,7 +1306,10 @@ func (v *validatorsKApp) pendingRewardsKey(address []byte) []byte {
 // getPendingRewards retrieves pending rewards for a user from the KApp data trie
 func (v *validatorsKApp) getPendingRewards(app state.KAppAccountHandler, address []byte) (int64, error) {
 	key := v.pendingRewardsKey(address)
-	data := app.GetStorage(key)
+	data, err := app.GetStorageWithError(key)
+	if err != nil {
+		return 0, err
+	}
 	if len(data) == 0 {
 		return 0, nil
 	}

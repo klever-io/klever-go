@@ -65,12 +65,19 @@ func (a *kappAccount) GetNonce() uint64 {
 func (a *kappAccount) IncreaseNonce(_ uint64) {
 }
 
-func (a *kappAccount) GetStorage(key []byte) []byte {
+// GetStorageWithError returns the value stored under key, nil with no error when the key is absent,
+// and the error when the read failed. A missing data trie means the account never wrote storage, and
+// ErrNegativeValue is how a value cleared earlier in the same block reads back from the dirty cache:
+// both are "absent". Anything else (a trie node missing from the DB, a decode error) is a failure.
+func (a *kappAccount) GetStorageWithError(key []byte) ([]byte, error) {
 	data, err := a.dataTrieTracker.RetrieveValue(key)
 	if err != nil {
-		return nil
+		if errors.Is(err, common.ErrNilTrie) || errors.Is(err, common.ErrNegativeValue) {
+			return nil, nil
+		}
+		return nil, err
 	}
-	return data
+	return data, nil
 }
 
 // SetStorage saves the key value storage under the address
