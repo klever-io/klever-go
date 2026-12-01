@@ -730,6 +730,7 @@ type TransactionLogProcessor interface {
 	SaveLog(txHash []byte, acntSender []byte, tc data.SmartContractHandler, contractID int, vmLogs []*vmcommon.LogEntry) error
 	SaveLogsToStorage() error
 	RemoveLog(txHash []byte)
+	RemoveStoredLogs(txHashes [][]byte, epoch uint32) error
 	Clean()
 	IsInterfaceNil() bool
 }

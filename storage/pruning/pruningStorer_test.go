@@ -420,6 +420,74 @@ func TestPruningStorer_RemoveFromAllActivePersistersRacingGet(t *testing.T) {
 	}
 }
 
+// A rollback across an epoch boundary can leave the epoch a key was written in outside the
+// active window; RemoveFromEpoch still deletes it there, so it does not come back later.
+func TestPruningStorer_RemoveFromEpochOutsideTheActiveWindow(t *testing.T) {
+	t.Parallel()
+
+	newStorer := func(t *testing.T, numOfActivePersisters uint32) *pruning.PruningStorer {
+		// reopening a path returns the same db, as with a real one on disk
+		persistersByPath := make(map[string]storage.Persister)
+		args := getDefaultArgs()
+		args.DbPath = "Epoch_0"
+		args.PersisterFactory = &mock.PersisterFactoryStub{
+			CreateCalled: func(path string) (storage.Persister, error) {
+				if p, ok := persistersByPath[path]; ok {
+					return p, nil
+				}
+				p := memorydb.New()
+				persistersByPath[path] = p
+				return p, nil
+			},
+		}
+		args.NumOfActivePersisters = numOfActivePersisters
+		args.NumOfEpochsToKeep = 3
+
+		ps, err := pruning.NewPruningStorer(args)
+		require.Nil(t, err)
+		return ps
+	}
+	key, val := []byte("tx_hash"), []byte("log")
+
+	t.Run("epoch dropped from the window by a rollback", func(t *testing.T) {
+		t.Parallel()
+
+		ps := newStorer(t, 2)
+		require.Nil(t, ps.ChangeEpochSimple(1))
+		ps.SetEpochForPutOperation(1)
+		require.Nil(t, ps.Put(key, val))
+
+		// rolled back to an epoch-0 epoch-start block
+		require.Nil(t, ps.ChangeEpochWithExisting(0))
+		require.Equal(t, []uint32{0}, ps.GetActivePersistersEpochs())
+
+		require.Nil(t, ps.RemoveFromEpoch(key, 1))
+
+		require.Nil(t, ps.ChangeEpochSimple(1))
+		require.Equal(t, []uint32{1, 0}, ps.GetActivePersistersEpochs())
+		_, err := ps.SearchFirst(key)
+		require.ErrorIs(t, err, storage.ErrKeyNotFound)
+	})
+
+	t.Run("closed epoch persister", func(t *testing.T) {
+		t.Parallel()
+
+		ps := newStorer(t, 1)
+		require.Nil(t, ps.Put(key, val))
+		require.Nil(t, ps.ChangeEpochSimple(1))
+		require.Equal(t, []uint32{1}, ps.GetActivePersistersEpochs())
+		ps.ClearCache()
+		stored, err := ps.GetFromEpoch(key, 0)
+		require.Nil(t, err)
+		require.Equal(t, val, stored)
+
+		require.Nil(t, ps.RemoveFromEpoch(key, 0))
+
+		_, err = ps.GetFromEpoch(key, 0)
+		require.NotNil(t, err)
+	})
+}
+
 func TestPruningStorer_DestroyUnitShouldWork(t *testing.T) {
 	t.Parallel()
 

@@ -10,6 +10,8 @@ import (
 	"github.com/klever-io/klever-go/core/process"
 	"github.com/klever-io/klever-go/core/process/transactionLog"
 	"github.com/klever-io/klever-go/data/transaction"
+	"github.com/klever-io/klever-go/storage/memorydb"
+	"github.com/klever-io/klever-go/storage/storageUnit"
 	"github.com/klever-io/klever-go/vmcommon"
 
 	"github.com/stretchr/testify/assert"
@@ -617,4 +619,84 @@ func TestTxLogProcessor_SaveLogsToStorageRemovesFromAllEpochs(t *testing.T) {
 
 	require.Nil(t, tlp.SaveLogsToStorage())
 	require.Equal(t, []string{"tx1"}, removedFromAll)
+}
+
+func newMemTxLogProcessor(t *testing.T) process.TransactionLogProcessor {
+	cache, err := storageUnit.NewCache(storageUnit.CacheConfig{Type: storageUnit.LRUCache, Capacity: 10, Shards: 1})
+	require.Nil(t, err)
+	unit, err := storageUnit.NewStorageUnit(cache, memorydb.New())
+	require.Nil(t, err)
+
+	tlp, err := transactionLog.NewTxLogProcessor(transactionLog.ArgTxLogProcessor{
+		Storer:               unit,
+		Marshalizer:          &mock.MarshalizerMock{},
+		SaveInStorageEnabled: true,
+	})
+	require.Nil(t, err)
+
+	return tlp
+}
+
+// KLC-2978: rolling back a block deletes its stored logs; on the new chain a tx replayed with
+// logs stores them again, and one that fails or is absent leaves none behind.
+func TestTxLogProcessor_RemoveStoredLogsOnRollback(t *testing.T) {
+	t.Parallel()
+
+	tlp := newMemTxLogProcessor(t)
+	saveLogFor(t, tlp, "replayed", "old")
+	saveLogFor(t, tlp, "dropped", "old")
+	require.Nil(t, tlp.SaveLogsToStorage())
+
+	// rollback, then the new chain's block
+	require.Nil(t, tlp.RemoveStoredLogs([][]byte{[]byte("replayed"), []byte("dropped")}, 0))
+	tlp.Clean()
+	saveLogFor(t, tlp, "replayed", "new")
+	require.Nil(t, tlp.SaveLogsToStorage())
+	tlp.Clean()
+
+	requireLogAddress(t, tlp, "replayed", "new")
+	_, err := tlp.GetLog([]byte("dropped"))
+	require.Equal(t, process.ErrLogNotFound, err)
+}
+
+type epochStorerStub struct {
+	*mock.StorerStub
+	removeFromEpochCalled func(key []byte, epoch uint32) error
+}
+
+func (s *epochStorerStub) RemoveFromEpoch(key []byte, epoch uint32) error {
+	return s.removeFromEpochCalled(key, epoch)
+}
+
+// An epoch-pruned storer gets the block's epoch for every tx, even after a failed remove.
+func TestTxLogProcessor_RemoveStoredLogsUsesTheBlockEpoch(t *testing.T) {
+	t.Parallel()
+
+	errRemove := errors.New("remove failed")
+	removed := make([]string, 0)
+	tlp, err := transactionLog.NewTxLogProcessor(transactionLog.ArgTxLogProcessor{
+		Storer: &epochStorerStub{
+			StorerStub: &mock.StorerStub{
+				RemoveCalled: func(key []byte) error {
+					require.Fail(t, "single-epoch Remove must not be used")
+					return nil
+				},
+			},
+			removeFromEpochCalled: func(key []byte, epoch uint32) error {
+				require.Equal(t, uint32(7), epoch)
+				removed = append(removed, string(key))
+				if string(key) == "tx1" {
+					return errRemove
+				}
+				return nil
+			},
+		},
+		Marshalizer:          &mock.MarshalizerMock{},
+		SaveInStorageEnabled: true,
+	})
+	require.Nil(t, err)
+
+	err = tlp.RemoveStoredLogs([][]byte{[]byte("tx1"), []byte("tx2")}, 7)
+	require.Equal(t, errRemove, err)
+	require.Equal(t, []string{"tx1", "tx2"}, removed)
 }

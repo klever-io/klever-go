@@ -173,6 +173,13 @@ func (tc *transactionCoordinator) RestoreBlockDataFromStorage(block *block.Block
 
 	}
 
+	// the rolled-back block's logs go with it, whatever the tx restore returned. Not
+	// critical: a stale log costs an API detail, never state.
+	errNotCritical := tc.transactionsLogProcessor.RemoveStoredLogs(block.GetTxHashes(), block.GetEpoch())
+	if errNotCritical != nil {
+		log.Debug("RemoveStoredLogs", "error", errNotCritical.Error())
+	}
+
 	return restoredTxs, err
 }
 
