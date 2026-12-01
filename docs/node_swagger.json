@@ -620,6 +620,63 @@
                 }
             }
         },
+        "/block/epoch-start/{epoch}": {
+            "get": {
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Block"
+                ],
+                "summary": "returns the header hashes of an epoch start block and of the previous one, for --start-in-epoch-checkpoint",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "epoch",
+                        "name": "epoch",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "ok",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/shared.GenericAPIResponse"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "type": "object",
+                                            "properties": {
+                                                "epochStart": {
+                                                    "$ref": "#/definitions/api.EpochStartCheckpoint"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "some error",
+                        "schema": {
+                            "$ref": "#/definitions/shared.GenericAPIResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "internal error",
+                        "schema": {
+                            "$ref": "#/definitions/shared.GenericAPIResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/marketplace/{id}": {
             "get": {
                 "produces": [
@@ -2200,6 +2257,26 @@
                     "items": {
                         "$ref": "#/definitions/api.Transaction"
                     }
+                }
+            }
+        },
+        "api.EpochStartCheckpoint": {
+            "type": "object",
+            "properties": {
+                "checkpoint": {
+                    "type": "string"
+                },
+                "epoch": {
+                    "type": "integer"
+                },
+                "hash": {
+                    "type": "string"
+                },
+                "nonce": {
+                    "type": "integer"
+                },
+                "prevHash": {
+                    "type": "string"
                 }
             }
         },

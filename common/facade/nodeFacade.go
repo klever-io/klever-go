@@ -478,6 +478,11 @@ func (nf *nodeFacade) GetBlockByNonce(nonce uint64, withTxs bool) (*dataAPI.Bloc
 	return nf.node.GetBlockByNonce(nonce, withTxs)
 }
 
+// GetEpochStartCheckpoint returns the start in epoch checkpoint of the given epoch
+func (nf *nodeFacade) GetEpochStartCheckpoint(epoch uint32) (*dataAPI.EpochStartCheckpoint, error) {
+	return nf.node.GetEpochStartCheckpoint(epoch)
+}
+
 /****************
  *  Transaction
  ****************/

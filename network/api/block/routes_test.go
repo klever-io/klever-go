@@ -258,6 +258,48 @@ func TestGetBlockByHash_ShouldWork(t *testing.T) {
 	assert.Equal(t, expectedBlock.Clone(), response.Data.Block.Clone())
 }
 
+func TestGetEpochStart(t *testing.T) {
+	t.Parallel()
+
+	expected := &api.EpochStartCheckpoint{Epoch: 7, Nonce: 70, Hash: "aa", PrevHash: "bb", Checkpoint: "7:aa:bb"}
+	facade := mock.Facade{
+		GetEpochStartCheckpointCalled: func(epoch uint32) (*api.EpochStartCheckpoint, error) {
+			if epoch != 7 {
+				return nil, errors.New("not found")
+			}
+			return expected, nil
+		},
+	}
+	ws := startNodeServer(&facade)
+
+	get := func(path string) (*httptest.ResponseRecorder, string, *api.EpochStartCheckpoint) {
+		resp := httptest.NewRecorder()
+		req, _ := http.NewRequest("GET", path, nil)
+		ws.ServeHTTP(resp, req)
+
+		response := struct {
+			Data struct {
+				EpochStart *api.EpochStartCheckpoint `json:"epochStart"`
+			} `json:"data"`
+			Error string `json:"error"`
+		}{}
+		loadResponse(resp.Body, &response)
+		return resp, response.Error, response.Data.EpochStart
+	}
+
+	resp, _, checkpoint := get("/block/epoch-start/7")
+	assert.Equal(t, http.StatusOK, resp.Code)
+	assert.Equal(t, expected, checkpoint)
+
+	resp, errMsg, _ := get("/block/epoch-start/4294967296")
+	assert.Equal(t, http.StatusBadRequest, resp.Code)
+	assert.Contains(t, errMsg, apiErrors.ErrInvalidEpoch.Error())
+
+	resp, errMsg, _ = get("/block/epoch-start/8")
+	assert.Equal(t, http.StatusInternalServerError, resp.Code)
+	assert.Contains(t, errMsg, "not found")
+}
+
 func startNodeServer(handler block.BlockService) *gin.Engine {
 	ws := gin.New()
 	ws.Use(cors.Default())
@@ -277,6 +319,7 @@ func getRoutesConfig() config.APIRoutesConfig {
 				Routes: []config.RouteConfig{
 					{Name: "/by-nonce/:nonce", Open: true},
 					{Name: "/by-hash/:hash", Open: true},
+					{Name: "/epoch-start/:epoch", Open: true},
 				},
 			},
 		},

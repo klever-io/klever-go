@@ -306,6 +306,14 @@ VERSION:
 			"Should be enabled if data is not available in local disk.",
 	}
 
+	// startInEpochCheckpoint pins the epoch start blocks a start in epoch bootstrap accepts
+	startInEpochCheckpoint = cli.StringFlag{
+		Name: "start-in-epoch-checkpoint",
+		Usage: "Starts in epoch like --start-in-epoch, but accepts the epoch start block of the given epoch and the one " +
+			"before it only when their header hashes match. Format <epoch>:<hash>:<prevHash>, hex hashes, as returned by " +
+			"/block/epoch-start/{epoch} on trusted nodes. Start before epoch <epoch>+2 begins, when peers drop that state.",
+	}
+
 	syncUntil = cli.Uint64Flag{
 		Name:  "sync-until",
 		Usage: "This flag specifies to run until stopping the node. If 0 the node runs normally. for backtest reasons only",
@@ -387,6 +395,7 @@ func main() {
 		keepOldEpochsData,
 		redundancyLevel,
 		startInEpoch,
+		startInEpochCheckpoint,
 		swaggerUrl,
 		importDbDirectory,
 		importDbNoSigCheck,

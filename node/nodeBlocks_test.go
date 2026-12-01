@@ -6,13 +6,16 @@ import (
 	"testing"
 
 	"github.com/klever-io/klever-go/common/mock"
+	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/data/api"
 	"github.com/klever-io/klever-go/data/block"
 	"github.com/klever-io/klever-go/data/retriever"
 	"github.com/klever-io/klever-go/node"
 	"github.com/klever-io/klever-go/node/blockAPI"
 	"github.com/klever-io/klever-go/storage"
+	"github.com/klever-io/klever-go/tools"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestGetBlockByHash_InvalidShardShouldErr(t *testing.T) {
@@ -181,4 +184,47 @@ func TestGetBlockByHashFromHistoryNode_StatusReverted(t *testing.T) {
 	blk, err := n.GetBlockByHash(hex.EncodeToString(headerHash), false)
 	assert.Nil(t, err)
 	assert.Equal(t, expectedBlock, blk)
+}
+
+func TestGetEpochStartCheckpoint(t *testing.T) {
+	t.Parallel()
+
+	marshalizer, hasher := &mock.MarshalizerFake{}, &mock.HasherMock{}
+	blockStorer := mock.NewStorerMock("", 0)
+	n, _ := node.NewNode(
+		node.WithInternalMarshalizer(marshalizer),
+		node.WithHasher(hasher),
+		node.WithDataStore(&mock.ChainStorerMock{
+			GetStorerCalled: func(unitType retriever.UnitType) storage.Storer {
+				return blockStorer
+			},
+		}),
+	)
+
+	headerHashes := make(map[uint32]string)
+	for epoch := uint32(0); epoch <= 7; epoch++ {
+		epochStartBlock := &block.Block{Header: &block.BlockHeader{Epoch: epoch, Nonce: uint64(epoch) * 10, IsEpochStart: true}}
+		buff, _ := marshalizer.Marshal(epochStartBlock)
+		_ = blockStorer.Put([]byte(core.EpochStartIdentifier(epoch)), buff)
+
+		hash, _ := tools.CalculateHash(marshalizer, hasher, epochStartBlock.Header)
+		headerHashes[epoch] = hex.EncodeToString(hash)
+	}
+
+	checkpoint, err := n.GetEpochStartCheckpoint(7)
+	require.NoError(t, err)
+	require.Equal(t, &api.EpochStartCheckpoint{
+		Epoch:      7,
+		Nonce:      70,
+		Hash:       headerHashes[7],
+		PrevHash:   headerHashes[6],
+		Checkpoint: "7:" + headerHashes[7] + ":" + headerHashes[6],
+	}, checkpoint)
+
+	genesis, err := n.GetEpochStartCheckpoint(0)
+	require.NoError(t, err)
+	require.Equal(t, headerHashes[0], genesis.PrevHash, "epoch 0 is its own previous epoch start")
+
+	_, err = n.GetEpochStartCheckpoint(8)
+	require.Error(t, err)
 }

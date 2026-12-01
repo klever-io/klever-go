@@ -49,6 +49,8 @@ apiPackages:
         open: true
       - name: /by-hash/:hash
         open: true
+      - name: /epoch-start/:epoch
+        open: true
   transaction:
     routes:
       - name: /broadcast

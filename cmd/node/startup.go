@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"math"
@@ -9,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -460,7 +462,10 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		return err
 	}
 
-	cfg.StartInEpoch = ctx.GlobalBool(startInEpoch.Name)
+	err = applyStartInEpochFlags(ctx, &cfg, coreComponents.Hasher.Size())
+	if err != nil {
+		return err
+	}
 
 	latestStorageDataProvider, err := factory.CreateLatestStorageDataProvider(
 		bootstrapDataProvider,
@@ -1189,6 +1194,54 @@ func applyStoragePruningFlags(ctx *cli.Context, cfg *config.Config, log logger.L
 
 	cfg.StoragePruning.CleanOldEpochsData = false
 	log.Info("old epochs data will be kept via --keep-old-epochs-data flag")
+}
+
+// applyStartInEpochFlags sets the start in epoch mode from --start-in-epoch and
+// --start-in-epoch-checkpoint. A checkpoint implies start in epoch.
+func applyStartInEpochFlags(ctx *cli.Context, cfg *config.Config, hashSize int) error {
+	cfg.StartInEpoch = ctx.GlobalBool(startInEpoch.Name)
+
+	value := ctx.GlobalString(startInEpochCheckpoint.Name)
+	if value == "" {
+		return nil
+	}
+
+	checkpoint, err := parseEpochStartCheckpoint(value, hashSize)
+	if err != nil {
+		return err
+	}
+
+	cfg.StartInEpoch = true
+	cfg.StartInEpochCheckpoint = checkpoint
+	return nil
+}
+
+// parseEpochStartCheckpoint parses <epoch>:<hash>:<prevHash>, with hex hashes of hashSize bytes
+func parseEpochStartCheckpoint(value string, hashSize int) (*config.EpochStartCheckpoint, error) {
+	parts := strings.Split(value, ":")
+	if len(parts) != 3 {
+		return nil, common.ErrInvalidEpochStartCheckpoint
+	}
+
+	epoch, err := strconv.ParseUint(parts[0], 10, 32)
+	if err != nil {
+		return nil, fmt.Errorf("%w: epoch %q", common.ErrInvalidEpochStartCheckpoint, parts[0])
+	}
+
+	hashes := make([][]byte, 0, 2)
+	for _, part := range parts[1:] {
+		hash, errDecode := hex.DecodeString(part)
+		if errDecode != nil || len(hash) != hashSize {
+			return nil, fmt.Errorf("%w: hash %q is not %d hex encoded bytes", common.ErrInvalidEpochStartCheckpoint, part, hashSize)
+		}
+		hashes = append(hashes, hash)
+	}
+
+	return &config.EpochStartCheckpoint{
+		Epoch:    tools.SafeU64ToU32(epoch),
+		Hash:     hashes[0],
+		PrevHash: hashes[1],
+	}, nil
 }
 
 func closeAllComponents(

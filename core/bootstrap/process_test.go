@@ -11,11 +11,13 @@ import (
 	consensusMock "github.com/klever-io/klever-go/core/consensus/mock"
 	cryptoMock "github.com/klever-io/klever-go/crypto/mock"
 	"github.com/klever-io/klever-go/data"
+	"github.com/klever-io/klever-go/data/block"
 	"github.com/klever-io/klever-go/data/epochStart"
 	"github.com/klever-io/klever-go/data/retriever"
 	"github.com/klever-io/klever-go/data/trie"
 	"github.com/klever-io/klever-go/sharding"
 	"github.com/klever-io/klever-go/storage"
+	"github.com/klever-io/klever-go/tools"
 	"github.com/klever-io/klever-go/tools/check"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -886,5 +888,72 @@ func TestSyncAccountsState_CanonicalEmptyTrieIsRejected(t *testing.T) {
 		err := epochStartProvider.syncKappAccountsState(emptyRootHash)
 		assert.Equal(t, common.ErrEmptyStateTrieRootHash, err)
 		assert.Nil(t, epochStartProvider.kappAccountTries[string(emptyRootHash)])
+	})
+}
+
+func TestSyncEpochStartMeta_FetchesTheLatestWithoutACheckpoint(t *testing.T) {
+	t.Parallel()
+
+	syncer := &prevEpochSyncerStub{}
+	e := &epochStartBootstrap{epochStartMetaBlockSyncer: syncer}
+
+	_, err := e.syncEpochStartMeta()
+
+	require.Error(t, err, "the stub fails the latest epoch fetch")
+	require.False(t, syncer.requested)
+}
+
+func TestSyncEpochStartMeta_FetchesTheCheckpointEpoch(t *testing.T) {
+	t.Parallel()
+
+	pinned := &block.Block{Header: &block.BlockHeader{Epoch: 7, IsEpochStart: true}}
+	syncer := &prevEpochSyncerStub{prevMeta: pinned}
+	e := &epochStartBootstrap{
+		epochStartMetaBlockSyncer: syncer,
+		generalConfig:             config.Config{StartInEpochCheckpoint: &config.EpochStartCheckpoint{Epoch: 7}},
+	}
+
+	metaBlock, err := e.syncEpochStartMeta()
+
+	require.NoError(t, err)
+	require.Same(t, pinned, metaBlock)
+	require.Equal(t, uint32(7), syncer.requestedEpoch)
+}
+
+func TestVerifyEpochStartCheckpoint(t *testing.T) {
+	t.Parallel()
+
+	marshalizer, hasher := &mock.MarshalizerMock{}, &mock.HasherMock{}
+	epochStartMeta := &block.Block{Header: &block.BlockHeader{Epoch: 7, Nonce: 70, ValidatorsTrieRoot: []byte("roots of 7")}}
+	prevEpochStartMeta := &block.Block{Header: &block.BlockHeader{Epoch: 6, Nonce: 60, ValidatorsTrieRoot: []byte("roots of 6")}}
+	hash, _ := tools.CalculateHash(marshalizer, hasher, epochStartMeta.Header)
+	prevHash, _ := tools.CalculateHash(marshalizer, hasher, prevEpochStartMeta.Header)
+
+	newBootstrap := func(checkpoint *config.EpochStartCheckpoint) *epochStartBootstrap {
+		return &epochStartBootstrap{
+			marshalizer:        marshalizer,
+			hasher:             hasher,
+			generalConfig:      config.Config{StartInEpochCheckpoint: checkpoint},
+			epochStartMeta:     epochStartMeta,
+			prevEpochStartMeta: prevEpochStartMeta,
+		}
+	}
+
+	t.Run("no checkpoint", func(t *testing.T) {
+		require.NoError(t, newBootstrap(nil).verifyEpochStartCheckpoint())
+	})
+	t.Run("matching hashes", func(t *testing.T) {
+		checkpoint := &config.EpochStartCheckpoint{Epoch: 7, Hash: hash, PrevHash: prevHash}
+		require.NoError(t, newBootstrap(checkpoint).verifyEpochStartCheckpoint())
+	})
+	t.Run("forged epoch start block", func(t *testing.T) {
+		checkpoint := &config.EpochStartCheckpoint{Epoch: 7, Hash: prevHash, PrevHash: prevHash}
+		err := newBootstrap(checkpoint).verifyEpochStartCheckpoint()
+		require.ErrorIs(t, err, common.ErrEpochStartCheckpointMismatch)
+	})
+	t.Run("forged previous epoch start block", func(t *testing.T) {
+		checkpoint := &config.EpochStartCheckpoint{Epoch: 7, Hash: hash, PrevHash: hash}
+		err := newBootstrap(checkpoint).verifyEpochStartCheckpoint()
+		require.ErrorIs(t, err, common.ErrEpochStartCheckpointMismatch)
 	})
 }

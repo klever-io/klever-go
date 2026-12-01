@@ -74,6 +74,9 @@ var ErrGetAccountTotals = errors.New("error getting account totals data")
 // ErrInvalidBlockNonce signals an invalid block nonce was provided
 var ErrInvalidBlockNonce = errors.New("invalid block nonce")
 
+// ErrInvalidEpoch signals an invalid epoch was provided
+var ErrInvalidEpoch = errors.New("invalid epoch")
+
 // ErrInvalidQueryParameter signals and invalid query parameter was provided
 var ErrInvalidQueryParameter = errors.New("invalid query parameter")
 

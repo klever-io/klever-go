@@ -387,17 +387,27 @@ func (e *epochStartBootstrap) Bootstrap() (Parameters, error) {
 		return params, err
 	}
 
+	if e.generalConfig.StartInEpochCheckpoint == nil {
+		log.Warn("start in epoch without --start-in-epoch-checkpoint: the epoch start block and state " +
+			"are trusted on a majority of the connected peers alone")
+	}
+
 	err = e.prepareComponentsToSyncFromNetwork()
 	if err != nil {
 		return Parameters{}, err
 	}
 
-	e.epochStartMeta, err = e.epochStartMetaBlockSyncer.SyncEpochStartMeta(timeToWait)
+	e.epochStartMeta, err = e.syncEpochStartMeta()
 	if err != nil {
 		return Parameters{}, err
 	}
 
 	e.prevEpochStartMeta, err = syncPrevEpochStartMeta(e.epochStartMetaBlockSyncer, e.epochStartMeta, timeToWait)
+	if err != nil {
+		return Parameters{}, err
+	}
+
+	err = e.verifyEpochStartCheckpoint()
 	if err != nil {
 		return Parameters{}, err
 	}
@@ -417,6 +427,58 @@ func (e *epochStartBootstrap) Bootstrap() (Parameters, error) {
 	}
 
 	return params, nil
+}
+
+// syncEpochStartMeta fetches the epoch start metablock to bootstrap from: the latest one, or the
+// checkpoint's epoch when the operator pinned one, so the checkpoint still matches after the network
+// has moved to a later epoch.
+func (e *epochStartBootstrap) syncEpochStartMeta() (*block.Block, error) {
+	checkpoint := e.generalConfig.StartInEpochCheckpoint
+	if checkpoint == nil {
+		return e.epochStartMetaBlockSyncer.SyncEpochStartMeta(timeToWait)
+	}
+
+	return e.epochStartMetaBlockSyncer.SyncPrevEpochStartMeta(timeToWait, checkpoint.Epoch)
+}
+
+// verifyEpochStartCheckpoint checks the two epoch start metablocks the peers agreed on against the
+// operator's checkpoint. Their headers carry every trie root the bootstrap syncs, and the synced
+// trie data is checked against those roots, so pinning the two header hashes pins the validator
+// sets and the whole state. The signatures and transaction results are outside the header hash;
+// the bootstrap does not use them.
+func (e *epochStartBootstrap) verifyEpochStartCheckpoint() error {
+	checkpoint := e.generalConfig.StartInEpochCheckpoint
+	if checkpoint == nil {
+		return nil
+	}
+
+	err := e.verifyHeaderHash(e.epochStartMeta, checkpoint.Hash)
+	if err != nil {
+		return err
+	}
+
+	err = e.verifyHeaderHash(e.prevEpochStartMeta, checkpoint.PrevHash)
+	if err != nil {
+		return err
+	}
+
+	log.Info("start in epoch bootstrap: epoch start blocks match the checkpoint",
+		"epoch", checkpoint.Epoch, "hash", checkpoint.Hash, "prev hash", checkpoint.PrevHash)
+	return nil
+}
+
+func (e *epochStartBootstrap) verifyHeaderHash(metaBlock *block.Block, expectedHash []byte) error {
+	hash, err := tools.CalculateHash(e.marshalizer, e.hasher, metaBlock.Header)
+	if err != nil {
+		return err
+	}
+
+	if !bytes.Equal(hash, expectedHash) {
+		return fmt.Errorf("%w: epoch %d, header hash %x, checkpoint hash %x",
+			common.ErrEpochStartCheckpointMismatch, metaBlock.GetEpoch(), hash, expectedHash)
+	}
+
+	return nil
 }
 
 func (e *epochStartBootstrap) computeIfCurrentEpochIsSaved() bool {
