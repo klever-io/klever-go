@@ -14,6 +14,7 @@ type BootstrapperMock struct {
 	GetNodeStateCalled              func() core.NodeState
 	StartSyncingBlocksCalled        func()
 	SetStatusHandlerCalled          func(handler core.AppStatusHandler) error
+	ReachedSyncUntilCalled          func(header data.HeaderHandler) bool
 }
 
 // CreateAndCommitEmptyBlock -
@@ -31,6 +32,15 @@ func (boot *BootstrapperMock) LoadStorage() {
 
 func (boot *BootstrapperMock) LoadSyncUntil(syncUntil uint32) {
 
+}
+
+// ReachedSyncUntil -
+func (boot *BootstrapperMock) ReachedSyncUntil(header data.HeaderHandler) bool {
+	if boot.ReachedSyncUntilCalled != nil {
+		return boot.ReachedSyncUntilCalled(header)
+	}
+
+	return false
 }
 
 func (boot *BootstrapperMock) LoadStopNodeChannel(chanStopNodeProcess chan endProcess.ArgEndProcess) {

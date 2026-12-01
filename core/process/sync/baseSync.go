@@ -601,6 +601,12 @@ func (boot *baseBootstrap) requestHeadersFromNonceIfMissing(fromNonce uint64) {
 	boot.requestHeaders(fromNonce, toNonce)
 }
 
+// ReachedSyncUntil returns true when the header belongs to the --sync-until epoch or a later one.
+// Such a header must not be processed or committed.
+func (boot *baseBootstrap) ReachedSyncUntil(header data.HeaderHandler) bool {
+	return boot.syncUntil != 0 && !check.IfNil(header) && header.GetEpoch() >= boot.syncUntil
+}
+
 // syncBlocks method calls repeatedly synchronization method SyncBlock
 func (boot *baseBootstrap) syncBlocks(ctx context.Context) {
 	for {
@@ -739,6 +745,62 @@ func (boot *baseBootstrap) incrementSyncedWithErrorsForNonce(nonce uint64) uint3
 	return numSyncedWithErrors
 }
 
+// handleDetectedFork resolves a detected fork; it returns false when the sync attempt ends here.
+func (boot *baseBootstrap) handleDetectedFork() (bool, error) {
+	if !boot.forkInfo.IsDetected {
+		return true, nil
+	}
+
+	boot.statusHandler.Increment(core.MetricNumTimesInForkChoice)
+
+	if boot.isForcedRollBackOneBlock() {
+		boot.forceRollBackOneBlock()
+		return false, nil
+	}
+
+	if boot.isForcedRollBackToNonce() {
+		log.Debug("roll back to nonce has been forced", "nonce", boot.forkInfo.Nonce)
+		boot.rollBackToNonceForced()
+		return false, nil
+	}
+
+	log.Debug("fork detected",
+		"nonce", boot.forkInfo.Nonce,
+		"slot", boot.forkInfo.Slot,
+		"hash", boot.forkInfo.Hash,
+	)
+	err := boot.rollBack(true)
+
+	return err == nil, err
+}
+
+func (boot *baseBootstrap) forceRollBackOneBlock() {
+	//Avoid multiple rollbacks if the next block is always the same to prevent stuck state
+	currHeader := boot.chainHandler.GetCurrentBlockHeader()
+	currHeaderHash := boot.chainHandler.GetCurrentBlockHeaderHash()
+
+	currNonce := uint64(0)
+	if currHeader != nil && !currHeader.IsInterfaceNil() {
+		currNonce = currHeader.GetNonce()
+	}
+	log.Debug("fork detected", "currNonce", currNonce, "currHeader", currHeaderHash, "lastRollbackHash", boot.lastRollbackHash, "lastRollbackRetry", boot.avoidingSameRollbackRetryCount)
+
+	if bytes.Equal(currHeaderHash, []byte(boot.lastRollbackHash)) {
+		boot.avoidingSameRollbackRetryCount++
+		if boot.avoidingSameRollbackRetryCount <= core.MaxRetriesAvoidingSameRollback {
+			log.Debug("avoiding roll back with same block hash", "retry", boot.avoidingSameRollbackRetryCount, "of", core.MaxRetriesAvoidingSameRollback)
+			boot.forkDetector.SoftResetFork(currNonce + 1)
+			return
+		}
+	}
+
+	boot.avoidingSameRollbackRetryCount = 0
+	boot.lastRollbackHash = currHeaderHash
+
+	log.Debug("roll back one block has been forced")
+	boot.rollBackOneBlockForced()
+}
+
 // syncBlock method actually does the synchronization. It requests the next block header from the pool
 // and if it is not found there it will be requested from the network. After the header is received,
 // it requests the block body in the same way(pool and than, if it is not found in the pool, from network).
@@ -761,52 +823,9 @@ func (boot *baseBootstrap) syncBlock() error {
 		boot.mutNodeState.Unlock()
 	}()
 
-	if boot.forkInfo.IsDetected {
-		boot.statusHandler.Increment(core.MetricNumTimesInForkChoice)
-
-		if boot.isForcedRollBackOneBlock() {
-			//Avoid multiple rollbacks if the next block is always the same to prevent stuck state
-			currHeader := boot.chainHandler.GetCurrentBlockHeader()
-			currHeaderHash := boot.chainHandler.GetCurrentBlockHeaderHash()
-
-			currNonce := uint64(0)
-			if currHeader != nil && !currHeader.IsInterfaceNil() {
-				currNonce = currHeader.GetNonce()
-			}
-			log.Debug("fork detected", "currNonce", currNonce, "currHeader", currHeaderHash, "lastRollbackHash", boot.lastRollbackHash, "lastRollbackRetry", boot.avoidingSameRollbackRetryCount)
-
-			if bytes.Equal(currHeaderHash, []byte(boot.lastRollbackHash)) {
-				boot.avoidingSameRollbackRetryCount++
-				if boot.avoidingSameRollbackRetryCount <= core.MaxRetriesAvoidingSameRollback {
-					log.Debug("avoiding roll back with same block hash", "retry", boot.avoidingSameRollbackRetryCount, "of", core.MaxRetriesAvoidingSameRollback)
-					boot.forkDetector.SoftResetFork(currNonce + 1)
-					return nil
-				}
-			}
-
-			boot.avoidingSameRollbackRetryCount = 0
-			boot.lastRollbackHash = currHeaderHash
-
-			log.Debug("roll back one block has been forced")
-			boot.rollBackOneBlockForced()
-			return nil
-		}
-
-		if boot.isForcedRollBackToNonce() {
-			log.Debug("roll back to nonce has been forced", "nonce", boot.forkInfo.Nonce)
-			boot.rollBackToNonceForced()
-			return nil
-		}
-
-		log.Debug("fork detected",
-			"nonce", boot.forkInfo.Nonce,
-			"slot", boot.forkInfo.Slot,
-			"hash", boot.forkInfo.Hash,
-		)
-		err := boot.rollBack(true)
-		if err != nil {
-			return err
-		}
+	proceed, errFork := boot.handleDetectedFork()
+	if !proceed {
+		return errFork
 	}
 
 	var header data.HeaderHandler
@@ -830,7 +849,7 @@ func (boot *baseBootstrap) syncBlock() error {
 
 	go boot.requestHeadersFromNonceIfMissing(header.GetNonce() + 1)
 
-	if boot.syncUntil != 0 && header.GetEpoch() >= boot.syncUntil {
+	if boot.ReachedSyncUntil(header) {
 		// send signal to stop sync and close node
 		log.Debug("current epoch is equal to epoch to end, close the node.", "current epoch", header.GetEpoch())
 		boot.epochToEndFinished = true

@@ -678,6 +678,108 @@ func TestSubslotBlock_DoBlockJobShouldFail(t *testing.T) {
 	assert.False(t, r)
 }
 
+func syncUntilBootstrapper(syncUntil uint32) *mock.BootstrapperMock {
+	return &mock.BootstrapperMock{
+		ReachedSyncUntilCalled: func(header data.HeaderHandler) bool {
+			return header.GetEpoch() >= syncUntil
+		},
+	}
+}
+
+// KLC-2612: a node following the live tip gets its blocks through consensus,
+// which never applied --sync-until, so it ran past the target epoch.
+func TestSubslotBlock_ReceivedBlockHeaderAtSyncUntilEpochShouldNotBeProcessed(t *testing.T) {
+	t.Parallel()
+
+	const syncUntil = uint32(5)
+
+	tests := []struct {
+		name          string
+		epoch         uint32
+		shouldProcess bool
+	}{
+		{name: "last epoch before the target", epoch: syncUntil - 1, shouldProcess: true},
+		{name: "first block of the target epoch", epoch: syncUntil, shouldProcess: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			processed := false
+			container := mock.InitConsensusCore()
+			container.SetBootStrapper(syncUntilBootstrapper(syncUntil))
+			container.SetBlockProcessor(&mock.BlockProcessorMock{
+				DecodeBlockHeaderCalled: func(dta []byte) data.HeaderHandler {
+					return &block.Block{Header: &block.BlockHeader{Epoch: tt.epoch}}
+				},
+				ProcessBlockCalled: func(header data.HeaderHandler, haveTime func() time.Duration) error {
+					processed = true
+					return nil
+				},
+			})
+
+			sr := *initSubslotBlock(nil, container)
+
+			cnsMsg := consensus.NewConsensusMessage(
+				[]byte("header hash"),
+				nil,
+				[]byte("header"),
+				[]byte(sr.ConsensusGroup()[0]),
+				[]byte("sig"),
+				int(bls.MtBlockHeader),
+				0,
+				0,
+				chainID,
+				nil,
+				nil,
+				nil,
+				currentPid,
+			)
+
+			sr.Data = nil
+			sr.Header = nil
+
+			assert.Equal(t, tt.shouldProcess, sr.ReceivedBlockHeader(cnsMsg))
+			assert.Equal(t, tt.shouldProcess, processed)
+			// the end slot commits sr.Header, so a refused header must not be stored
+			assert.Equal(t, tt.shouldProcess, sr.Header != nil)
+		})
+	}
+}
+
+func TestSubslotBlock_DoBlockJobAtSyncUntilEpochShouldNotProposeBlock(t *testing.T) {
+	t.Parallel()
+
+	const syncUntil = uint32(5)
+
+	container := mock.InitConsensusCore()
+	container.SetBootStrapper(syncUntilBootstrapper(syncUntil))
+
+	bpm := mock.InitBlockProcessorMock()
+	bpm.CreateBlockCalled = func(header data.HeaderHandler, haveTime func() bool) (data.HeaderHandler, error) {
+		return &block.Block{Header: &block.BlockHeader{Epoch: syncUntil}}, nil
+	}
+	container.SetBlockProcessor(bpm)
+
+	broadcasted := false
+	container.SetBroadcastMessenger(&mock.BroadcastMessengerMock{
+		BroadcastConsensusMessageCalled: func(message *consensus.Message) error {
+			broadcasted = true
+			return nil
+		},
+	})
+	container.SetSlotManager(&mock.SlotManagerMock{SlotIndex: 1})
+
+	sr := *initSubslotBlock(nil, container)
+	sr.SetSelfPubKey(sr.ConsensusGroup()[0])
+	sr.Header = nil
+
+	assert.False(t, sr.DoBlockJob())
+	assert.False(t, broadcasted)
+	assert.Nil(t, sr.Header)
+}
+
 // KLR-39: the consensus message path pins the envelope slot to the active slot
 // but never bound the slot carried by the decoded header to it, so a valid
 // current-slot leader could get a header dated arbitrarily far ahead processed,
