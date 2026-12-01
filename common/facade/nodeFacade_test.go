@@ -8,6 +8,7 @@ import (
 	"github.com/klever-io/klever-go/common/mock"
 	"github.com/klever-io/klever-go/config"
 	"github.com/klever-io/klever-go/core"
+	"github.com/klever-io/klever-go/data/api"
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/network/api/models"
 	"github.com/klever-io/klever-go/statusHandler"
@@ -406,4 +407,23 @@ func TestNodeFacade_ProofForwarding(t *testing.T) {
 	ok, err := nf.VerifyProof([]byte{0x03}, "addr", [][]byte{{0x04}})
 	require.NoError(t, err)
 	require.True(t, ok)
+}
+
+func TestNodeFacade_GetEpochStartCheckpoint(t *testing.T) {
+	t.Parallel()
+
+	expected := &api.EpochStartCheckpoint{Epoch: 7, Checkpoint: "7:aa:bb"}
+	args := createMockArgNodeFacade()
+	args.Node = &mock.NodeHandlerStub{
+		GetEpochStartCheckpointCalled: func(epoch uint32) (*api.EpochStartCheckpoint, error) {
+			require.Equal(t, uint32(7), epoch)
+			return expected, nil
+		},
+	}
+	nf, err := facade.NewNodeFacade(args)
+	require.NoError(t, err)
+
+	checkpoint, err := nf.GetEpochStartCheckpoint(7)
+	require.NoError(t, err)
+	require.Same(t, expected, checkpoint)
 }

@@ -298,6 +298,17 @@ func TestGetEpochStart(t *testing.T) {
 	resp, errMsg, _ = get("/block/epoch-start/8")
 	assert.Equal(t, http.StatusInternalServerError, resp.Code)
 	assert.Contains(t, errMsg, "not found")
+
+	for _, path := range []string{"/block/by-nonce/5?withTxs=maybe", "/block/by-hash/aa?withTxs=maybe"} {
+		resp, errMsg, _ = get(path)
+		assert.Equal(t, http.StatusBadRequest, resp.Code, path)
+		assert.Contains(t, errMsg, apiErrors.ErrInvalidQueryParameter.Error(), path)
+	}
+
+	resp = httptest.NewRecorder()
+	req, _ := http.NewRequest("GET", "/block/epoch-start/7", nil)
+	startNodeServer(nil).ServeHTTP(resp, req)
+	assert.Equal(t, http.StatusInternalServerError, resp.Code, "no facade")
 }
 
 func startNodeServer(handler block.BlockService) *gin.Engine {

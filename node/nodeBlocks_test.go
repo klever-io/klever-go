@@ -226,5 +226,14 @@ func TestGetEpochStartCheckpoint(t *testing.T) {
 	require.Equal(t, headerHashes[0], genesis.PrevHash, "epoch 0 is its own previous epoch start")
 
 	_, err = n.GetEpochStartCheckpoint(8)
-	require.Error(t, err)
+	require.Error(t, err, "no epoch start block of epoch 8")
+
+	nineBuff, _ := marshalizer.Marshal(&block.Block{Header: &block.BlockHeader{Epoch: 9, IsEpochStart: true}})
+	_ = blockStorer.Put([]byte(core.EpochStartIdentifier(9)), nineBuff)
+	_, err = n.GetEpochStartCheckpoint(9)
+	require.Error(t, err, "no epoch start block of epoch 8, the previous one")
+
+	_ = blockStorer.Put([]byte(core.EpochStartIdentifier(10)), []byte("not a block"))
+	_, err = n.GetEpochStartCheckpoint(10)
+	require.Error(t, err, "unreadable epoch start block")
 }

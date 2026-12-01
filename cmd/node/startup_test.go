@@ -100,3 +100,35 @@ func TestApplyStartInEpochFlags_CheckpointImpliesStartInEpoch(t *testing.T) {
 	require.True(t, cfg.StartInEpoch)
 	require.Equal(t, uint32(3), cfg.StartInEpochCheckpoint.Epoch)
 }
+
+func TestApplyStartInEpochFlags_WithoutACheckpoint(t *testing.T) {
+	t.Parallel()
+
+	for _, args := range [][]string{nil, {"--start-in-epoch"}} {
+		set := flag.NewFlagSet("node", flag.ContinueOnError)
+		startInEpoch.Apply(set)
+		startInEpochCheckpoint.Apply(set)
+		require.NoError(t, set.Parse(args))
+
+		cfg := config.Config{}
+		require.NoError(t, applyStartInEpochFlags(cli.NewContext(nil, set, nil), &cfg, 32))
+
+		require.Equal(t, len(args) > 0, cfg.StartInEpoch)
+		require.Nil(t, cfg.StartInEpochCheckpoint)
+	}
+}
+
+func TestApplyStartInEpochFlags_InvalidCheckpointFails(t *testing.T) {
+	t.Parallel()
+
+	set := flag.NewFlagSet("node", flag.ContinueOnError)
+	startInEpoch.Apply(set)
+	startInEpochCheckpoint.Apply(set)
+	require.NoError(t, set.Parse([]string{"--start-in-epoch-checkpoint", "3:abc"}))
+
+	cfg := config.Config{}
+	err := applyStartInEpochFlags(cli.NewContext(nil, set, nil), &cfg, 32)
+
+	require.ErrorIs(t, err, common.ErrInvalidEpochStartCheckpoint)
+	require.False(t, cfg.StartInEpoch)
+}

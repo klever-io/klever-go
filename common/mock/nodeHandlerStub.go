@@ -19,11 +19,12 @@ import (
 
 // NodeHandlerStub - minimal stub for NodeHandler interface
 type NodeHandlerStub struct {
-	GetEconomicsCalled     func() (*models.EconomicsResponse, error)
-	GetAccountTotalsCalled func() (*models.AccountTotalsResponse, error)
-	GetProofCalled         func(address string) (*state.MerkleProof, error)
-	GetProofForRootCalled  func(rootHash []byte, address string) (*state.MerkleProof, error)
-	VerifyProofCalled      func(rootHash []byte, address string, proof [][]byte) (bool, error)
+	GetEconomicsCalled            func() (*models.EconomicsResponse, error)
+	GetEpochStartCheckpointCalled func(epoch uint32) (*api.EpochStartCheckpoint, error)
+	GetAccountTotalsCalled        func() (*models.AccountTotalsResponse, error)
+	GetProofCalled                func(address string) (*state.MerkleProof, error)
+	GetProofForRootCalled         func(rootHash []byte, address string) (*state.MerkleProof, error)
+	VerifyProofCalled             func(rootHash []byte, address string, proof [][]byte) (bool, error)
 }
 
 func (n *NodeHandlerStub) StartConsensus() error { return nil }
@@ -120,7 +121,10 @@ func (n *NodeHandlerStub) GetBlockByHash(string, bool) (*api.Block, error) { ret
 func (n *NodeHandlerStub) GetBlockByNonce(uint64, bool) (*api.Block, error) {
 	return nil, nil
 }
-func (n *NodeHandlerStub) GetEpochStartCheckpoint(uint32) (*api.EpochStartCheckpoint, error) {
+func (n *NodeHandlerStub) GetEpochStartCheckpoint(epoch uint32) (*api.EpochStartCheckpoint, error) {
+	if n.GetEpochStartCheckpointCalled != nil {
+		return n.GetEpochStartCheckpointCalled(epoch)
+	}
 	return nil, nil
 }
 func (n *NodeHandlerStub) SetRedundancy(int64) error { return nil }

@@ -957,3 +957,70 @@ func TestVerifyEpochStartCheckpoint(t *testing.T) {
 		require.ErrorIs(t, err, common.ErrEpochStartCheckpointMismatch)
 	})
 }
+
+type epochStartMetaSyncerStub struct {
+	syncLatest  func() (*block.Block, error)
+	syncByEpoch func(epoch uint32) (*block.Block, error)
+}
+
+func (s *epochStartMetaSyncerStub) SyncEpochStartMeta(_ time.Duration) (*block.Block, error) {
+	return s.syncLatest()
+}
+
+func (s *epochStartMetaSyncerStub) SyncPrevEpochStartMeta(_ time.Duration, epoch uint32) (*block.Block, error) {
+	return s.syncByEpoch(epoch)
+}
+
+func (s *epochStartMetaSyncerStub) IsInterfaceNil() bool {
+	return s == nil
+}
+
+func TestSyncEpochStartMetas(t *testing.T) {
+	t.Parallel()
+
+	marshalizer, hasher := &mock.MarshalizerMock{}, &mock.HasherMock{}
+	metaBlocks := map[uint32]*block.Block{
+		6: {Header: &block.BlockHeader{Epoch: 6, Nonce: 60, IsEpochStart: true}},
+		7: {Header: &block.BlockHeader{Epoch: 7, Nonce: 70, IsEpochStart: true}},
+	}
+	hash := func(epoch uint32) []byte {
+		h, _ := tools.CalculateHash(marshalizer, hasher, metaBlocks[epoch].Header)
+		return h
+	}
+	errFetch := errors.New("no quorum")
+	newBootstrap := func(checkpoint *config.EpochStartCheckpoint, syncer *epochStartMetaSyncerStub) *epochStartBootstrap {
+		return &epochStartBootstrap{
+			marshalizer:               marshalizer,
+			hasher:                    hasher,
+			generalConfig:             config.Config{StartInEpochCheckpoint: checkpoint},
+			epochStartMetaBlockSyncer: syncer,
+		}
+	}
+	byEpoch := func(epoch uint32) (*block.Block, error) { return metaBlocks[epoch], nil }
+
+	t.Run("pinned epoch and the previous one match", func(t *testing.T) {
+		e := newBootstrap(&config.EpochStartCheckpoint{Epoch: 7, Hash: hash(7), PrevHash: hash(6)},
+			&epochStartMetaSyncerStub{syncByEpoch: byEpoch})
+		require.NoError(t, e.syncEpochStartMetas())
+		require.Same(t, metaBlocks[7], e.epochStartMeta)
+		require.Same(t, metaBlocks[6], e.prevEpochStartMeta)
+	})
+	t.Run("latest fetch fails", func(t *testing.T) {
+		e := newBootstrap(nil, &epochStartMetaSyncerStub{syncLatest: func() (*block.Block, error) { return nil, errFetch }})
+		require.ErrorIs(t, e.syncEpochStartMetas(), errFetch)
+	})
+	t.Run("previous fetch fails", func(t *testing.T) {
+		e := newBootstrap(nil, &epochStartMetaSyncerStub{
+			syncLatest:  func() (*block.Block, error) { return metaBlocks[7], nil },
+			syncByEpoch: func(uint32) (*block.Block, error) { return nil, errFetch },
+		})
+		require.ErrorIs(t, e.syncEpochStartMetas(), errFetch)
+	})
+	t.Run("header cannot be hashed", func(t *testing.T) {
+		errMarshal := errors.New("marshal")
+		e := newBootstrap(&config.EpochStartCheckpoint{Epoch: 7, Hash: hash(7), PrevHash: hash(6)},
+			&epochStartMetaSyncerStub{syncByEpoch: byEpoch})
+		e.marshalizer = &mock.MarshalizerStub{MarshalCalled: func(interface{}) ([]byte, error) { return nil, errMarshal }}
+		require.ErrorIs(t, e.syncEpochStartMetas(), errMarshal)
+	})
+}
