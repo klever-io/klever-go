@@ -198,13 +198,12 @@ func GetBalance(c *gin.Context) {
 
 	addr := c.Param("address")
 	if addr == "" {
-		c.JSON(
+		shared.RespondWith(
+			c,
 			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data:  &models.BalanceResponse{Balance: 0},
-				Error: errors.APIErrorString(errors.ErrGetBalance, errors.ErrEmptyAddress),
-				Code:  shared.ReturnCodeRequestError,
-			},
+			&models.BalanceResponse{Balance: 0},
+			errors.APIErrorString(errors.ErrGetBalance, errors.ErrEmptyAddress),
+			shared.ReturnCodeRequestError,
 		)
 		return
 	}
@@ -254,13 +253,12 @@ func GetKDA(c *gin.Context) {
 
 	addr := c.Param("address")
 	if addr == "" {
-		c.JSON(
+		shared.RespondWith(
+			c,
 			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data:  &models.KDAResponse{UserKDA: nil, Address: addr, Asset: asset},
-				Error: errors.APIErrorString(errors.ErrGetUserKDA, errors.ErrEmptyAddress),
-				Code:  shared.ReturnCodeRequestError,
-			},
+			&models.KDAResponse{UserKDA: nil, Address: addr, Asset: asset},
+			errors.APIErrorString(errors.ErrGetUserKDA, errors.ErrEmptyAddress),
+			shared.ReturnCodeRequestError,
 		)
 		return
 	}
@@ -314,25 +312,11 @@ func GetAvailableClaim(c *gin.Context) {
 	assetId := c.Query("asset")
 
 	if addr == "" {
-		c.JSON(
-			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data:  nil,
-				Error: errors.APIErrorString(errors.ErrGetAvailableClaim, errors.ErrEmptyAddress),
-				Code:  shared.ReturnCodeRequestError,
-			},
-		)
+		shared.RespondWithValidationError(c, errors.APIErrorString(errors.ErrGetAvailableClaim, errors.ErrEmptyAddress))
 		return
 	}
 	if assetId == "" {
-		c.JSON(
-			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data:  nil,
-				Error: errors.APIErrorString(errors.ErrGetAvailableClaim, errors.ErrEmptyAssetId),
-				Code:  shared.ReturnCodeRequestError,
-			},
-		)
+		shared.RespondWithValidationError(c, errors.APIErrorString(errors.ErrGetAvailableClaim, errors.ErrEmptyAssetId))
 		return
 	}
 
@@ -411,41 +395,20 @@ func GetAvailableClaimList(c *gin.Context) {
 	assetList := parseRequestedAssets(assets)
 
 	if addr == "" {
-		c.JSON(
-			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data:  nil,
-				Error: errors.APIErrorString(errors.ErrGetAvailableClaimList, errors.ErrEmptyAddress),
-				Code:  shared.ReturnCodeRequestError,
-			},
-		)
+		shared.RespondWithValidationError(c, errors.APIErrorString(errors.ErrGetAvailableClaimList, errors.ErrEmptyAddress))
 		return
 	}
 
 	if len(assetList) == 0 {
-		c.JSON(
-			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data:  nil,
-				Error: errors.APIErrorString(errors.ErrGetAvailableClaimList, errors.ErrEmptyAssetId),
-				Code:  shared.ReturnCodeRequestError,
-			},
-		)
+		shared.RespondWithValidationError(c, errors.APIErrorString(errors.ErrGetAvailableClaimList, errors.ErrEmptyAssetId))
 		return
 	}
 
 	if len(assetList) > maxAssetsPerClaimList {
-		c.JSON(
-			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data: nil,
-				Error: errors.APIErrorString(
-					errors.ErrGetAvailableClaimList,
-					fmt.Errorf("%w: maximum is %d", errors.ErrTooManyAssets, maxAssetsPerClaimList),
-				),
-				Code: shared.ReturnCodeRequestError,
-			},
-		)
+		shared.RespondWithValidationError(c, errors.APIErrorString(
+			errors.ErrGetAvailableClaimList,
+			fmt.Errorf("%w: maximum is %d", errors.ErrTooManyAssets, maxAssetsPerClaimList),
+		))
 		return
 	}
 
@@ -485,14 +448,7 @@ func GetAvailableClaimList(c *gin.Context) {
 	}
 
 	if len(allowanceError) > 0 {
-		c.JSON(
-			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data:  nil,
-				Error: errors.APIErrorString(errors.ErrGetAvailableClaimList, allowanceError),
-				Code:  shared.ReturnCodeRequestError,
-			},
-		)
+		shared.RespondWithValidationError(c, errors.APIErrorString(errors.ErrGetAvailableClaimList, allowanceError))
 		return
 	}
 

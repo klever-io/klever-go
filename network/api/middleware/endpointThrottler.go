@@ -100,7 +100,7 @@ func bufferRequestBody(c *gin.Context) bool {
 		if stdErrors.As(err, &maxBytesErr) {
 			status = http.StatusRequestEntityTooLarge
 		}
-		shared.RespondWith(c, status, nil, fmt.Sprintf("%s: %s", errors.ErrValidation.Error(), err.Error()), shared.ReturnCodeRequestError)
+		shared.RespondWith(c, status, nil, shared.ValidationErrorMessage(err), shared.ReturnCodeRequestError)
 		c.Abort()
 		return false
 	}
