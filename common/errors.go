@@ -389,6 +389,13 @@ var ErrEmptyStateTrieRootHash = errors.New("empty state trie root hash provided 
 // advertised by the epoch start header.
 var ErrTrieRootHashMismatch = errors.New("synced trie root hash does not match the epoch start header root hash")
 
+// ErrEpochStartCheckpointMismatch signals that an epoch start block the peers agreed on does not have
+// the header hash of the operator supplied start in epoch checkpoint.
+var ErrEpochStartCheckpointMismatch = errors.New("epoch start block does not match the start in epoch checkpoint")
+
+// ErrInvalidEpochStartCheckpoint signals a malformed --start-in-epoch-checkpoint value.
+var ErrInvalidEpochStartCheckpoint = errors.New("invalid start in epoch checkpoint, want <epoch>:<hash>:<prevHash>")
+
 // ErrMissingSyncedTrieAfterSync signals that the expected main trie is absent from the synced tries
 // after an account state sync.
 var ErrMissingSyncedTrieAfterSync = errors.New("missing synced trie after account state sync")

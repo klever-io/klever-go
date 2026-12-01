@@ -138,7 +138,8 @@ func (e *epochStartMetaSyncer) SyncEpochStartMeta(timeToWait time.Duration) (*bl
 	return mb, nil
 }
 
-// SyncPrevEpochStartMeta syncs the pre latest epoch start metablock
+// SyncPrevEpochStartMeta syncs the epoch start metablock of the given epoch: the previous one, or the
+// epoch of a start in epoch checkpoint
 func (e *epochStartMetaSyncer) SyncPrevEpochStartMeta(timeToWait time.Duration, epoch uint32) (*block.Block, error) {
 	err := e.initTopicForEpochStartMetaBlockInterceptor()
 	if err != nil {

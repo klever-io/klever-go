@@ -120,6 +120,7 @@ type NodeHandler interface {
 
 	GetBlockByHash(hash string, withTxs bool) (*api.Block, error)
 	GetBlockByNonce(nonce uint64, withTxs bool) (*api.Block, error)
+	GetEpochStartCheckpoint(epoch uint32) (*api.EpochStartCheckpoint, error)
 
 	SetRedundancy(level int64) error
 	GetRedundancy() int64

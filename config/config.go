@@ -122,6 +122,10 @@ type Config struct {
 	// StartInEpoch is enable or not
 	StartInEpoch bool `yaml:"startInEpoch"`
 
+	// StartInEpochCheckpoint, set from --start-in-epoch-checkpoint, pins the epoch start blocks the
+	// start in epoch bootstrap accepts. Nil means the bootstrap trusts the peer majority alone.
+	StartInEpochCheckpoint *EpochStartCheckpoint `yaml:"-"`
+
 	// Config for import DB Mode
 	ImportDbConfig ImportDbConfig `yaml:"importDbConfig"`
 

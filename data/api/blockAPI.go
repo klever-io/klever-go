@@ -20,6 +20,15 @@ type Block struct {
 	Transactions []*Transaction `json:"transactions,omitempty"`
 }
 
+// EpochStartCheckpoint holds the header hashes an operator passes to --start-in-epoch-checkpoint
+type EpochStartCheckpoint struct {
+	Epoch      uint32 `json:"epoch"`
+	Nonce      uint64 `json:"nonce"`
+	Hash       string `json:"hash"`
+	PrevHash   string `json:"prevHash"`
+	Checkpoint string `json:"checkpoint"`
+}
+
 // Transaction -
 type Transaction struct {
 	*transaction.Transaction

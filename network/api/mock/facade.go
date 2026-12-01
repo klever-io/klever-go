@@ -47,6 +47,7 @@ type Facade struct {
 	GetValueForKeyCalled               func(address string, key string) (string, error)
 	GetBlockByHashCalled               func(hash string, withTxs bool) (*api.Block, error)
 	GetBlockByNonceCalled              func(nonce uint64, withTxs bool) (*api.Block, error)
+	GetEpochStartCheckpointCalled      func(epoch uint32) (*api.EpochStartCheckpoint, error)
 	GetTotalStakedValueHandler         func() (int64, error)
 	GetTransactionHandler              func(hash string, withResults bool) (*api.Transaction, error)
 	CreateTransactionHandler           func(txType uint32, base *transaction.TXBaseInfo, contracts []json.RawMessage, skipValidate bool) (*transaction.Transaction, []byte, error)
@@ -300,6 +301,11 @@ func (f *Facade) GetBlockByNonce(nonce uint64, withTxs bool) (*api.Block, error)
 // GetBlockByHash -
 func (f *Facade) GetBlockByHash(hash string, withTxs bool) (*api.Block, error) {
 	return f.GetBlockByHashCalled(hash, withTxs)
+}
+
+// GetEpochStartCheckpoint -
+func (f *Facade) GetEpochStartCheckpoint(epoch uint32) (*api.EpochStartCheckpoint, error) {
+	return f.GetEpochStartCheckpointCalled(epoch)
 }
 
 // GetBlockByHash -

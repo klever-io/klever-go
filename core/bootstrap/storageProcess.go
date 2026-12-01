@@ -70,6 +70,7 @@ func (sesb *storageEpochStartBootstrap) Bootstrap() (Parameters, error) {
 	// TODO: Check if it will be needed
 	// defer sesb.closeTrieComponents()
 
+	sesb.warnCheckpointNotChecked("import-db does not fetch the epoch start blocks from peers")
 	if !sesb.generalConfig.StartInEpoch {
 		return sesb.fromLocalStorage()
 	}
