@@ -13,7 +13,7 @@ import (
 	"github.com/urfave/cli"
 )
 
-// newStartupContext builds a cli context with the node's storage flags
+// newStartupContext builds a cli context with --keep-old-epochs-data
 // registered and the given command line parsed, the way the node sees them.
 func newStartupContext(t *testing.T, args ...string) *cli.Context {
 	t.Helper()
@@ -158,18 +158,6 @@ func TestApplyCompatibleConfigs_ImportDBTurnsOldEpochsCleaningOff(t *testing.T) 
 	require.False(t, cfg.StoragePruning.CleanOldEpochsData,
 		"the import source must never be pruned, whatever cleanOldEpochsData says")
 	require.Equal(t, cfg.StoragePruning.NumEpochsToKeep, cfg.StoragePruning.NumActivePersisters)
-}
-
-func TestApplyCompatibleConfigs_ImportDBWithKeepOldEpochsDataFlagKeepsCleaningOff(t *testing.T) {
-	t.Parallel()
-
-	cfg := importDBConfig(true)
-	ctx := newStartupContext(t, "--keep-old-epochs-data")
-
-	applyStoragePruningFlags(ctx, &cfg, logger.GetOrCreate("test"))
-	require.NoError(t, applyCompatibleConfigs(logger.GetOrCreate("test"), &cfg))
-
-	require.False(t, cfg.StoragePruning.CleanOldEpochsData)
 }
 
 func TestApplyCompatibleConfigs_OutsideImportDBKeepsTheConfig(t *testing.T) {

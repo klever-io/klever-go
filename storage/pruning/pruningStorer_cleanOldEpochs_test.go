@@ -1,7 +1,6 @@
 package pruning_test
 
 import (
-	"fmt"
 	"sync"
 	"testing"
 
@@ -49,9 +48,6 @@ func newImportSourceStorerArgs(cleanOldEpochsData bool, counter *destroyCounter)
 	args.NumOfEpochsToKeep = 3
 	args.NumOfActivePersisters = 3
 	args.EnabledDbLookupExtensions = true
-	args.PathManager = &mock.PathManagerStub{PathForEpochCalled: func(epoch uint32, identifier string) string {
-		return fmt.Sprintf("Epoch_%d/%s", epoch, identifier)
-	}}
 	args.PersisterFactory = &mock.PersisterFactoryStub{
 		CreateCalled: func(path string) (storage.Persister, error) {
 			return &countingPersister{Persister: memorydb.New(), counter: counter}, nil
@@ -73,7 +69,9 @@ func TestPruningStorer_ChangeEpochPastTheCurrentOneDestroysOldEpochsWhenCleaning
 
 	require.NoError(t, ps.ChangeEpochSimple(6))
 
-	require.Positive(t, counter.destroyed(), "with cleaning on, moving past the current epoch destroys the oldest epochs")
+	// epochs 0..6 are now known and only 3 may be kept: 3 is destroyed first, then the
+	// cleanup walks down through the shallow persisters of 2, 1 and 0.
+	require.Equal(t, 4, counter.destroyed(), "with cleaning on, moving past the current epoch destroys every epoch older than the kept ones")
 }
 
 func TestPruningStorer_ChangeEpochPastTheCurrentOneDestroysNothingWhenCleaningIsOff(t *testing.T) {
