@@ -1410,6 +1410,12 @@ func processConfigImportDBMode(log logger.Logger, configs *config.Config) error 
 	generalConfigs.Antiflood.Enabled = false
 
 	generalConfigs.StoragePruning.NumActivePersisters = generalConfigs.StoragePruning.NumEpochsToKeep
+	// The import source in ImportDBWorkingDir is opened with this same config and
+	// the storage resolvers push its pruning storers past the current epoch, so
+	// with cleaning on they would destroy the oldest Epoch_* directories of the
+	// database being imported. The source is the input of the import and is
+	// never pruned, whatever cleanOldEpochsData says.
+	generalConfigs.StoragePruning.CleanOldEpochsData = false
 	generalConfigs.StateTriesConfig.CheckpointSlotsModulus = math.MaxUint32
 	generalConfigs.TrieStorageManagerConfig.MaxSnapshots = math.MaxUint32
 
@@ -1435,7 +1441,8 @@ func processConfigImportDBMode(log logger.Logger, configs *config.Config) error 
 		"GeneralSettings.StartInEpochEnabled", generalConfigs.StartInEpoch,
 		// "StateTriesConfig.CheckpointsEnabled", generalConfigs.StateTriesConfig.CheckpointsEnabled,
 		"StateTriesConfig.CheckpointRoundsModulus", generalConfigs.StateTriesConfig.CheckpointSlotsModulus,
-		"StoragePruning.NumActivePersisters", generalConfigs.StoragePruning.NumEpochsToKeep,
+		"StoragePruning.NumActivePersisters", generalConfigs.StoragePruning.NumActivePersisters,
+		"StoragePruning.CleanOldEpochsData", generalConfigs.StoragePruning.CleanOldEpochsData,
 		// "TrieStorageManagerConfig.KeepSnapshots", generalConfigs.TrieStorageManagerConfig.KeepSnapshots,
 		"p2p.ThresholdMinConnectedPeers", p2pConfigs.Node.ThresholdMinConnectedPeers,
 		"no sig check", importDbFlags.ImportDbNoSigCheckFlag,

@@ -132,3 +132,56 @@ func TestApplyStartInEpochFlags_InvalidCheckpointFails(t *testing.T) {
 	require.ErrorIs(t, err, common.ErrInvalidEpochStartCheckpoint)
 	require.False(t, cfg.StartInEpoch)
 }
+
+func importDBConfig(cleanOldEpochsData bool) config.Config {
+	return config.Config{
+		ImportDbConfig: config.ImportDbConfig{
+			IsImportDBMode:     true,
+			ImportDBWorkingDir: "import-source",
+		},
+		StoragePruning: config.StoragePruningConfig{
+			Enabled:             true,
+			CleanOldEpochsData:  cleanOldEpochsData,
+			NumEpochsToKeep:     4,
+			NumActivePersisters: 2,
+		},
+	}
+}
+
+func TestApplyCompatibleConfigs_ImportDBTurnsOldEpochsCleaningOff(t *testing.T) {
+	t.Parallel()
+
+	cfg := importDBConfig(true)
+
+	require.NoError(t, applyCompatibleConfigs(logger.GetOrCreate("test"), &cfg))
+
+	require.False(t, cfg.StoragePruning.CleanOldEpochsData,
+		"the import source must never be pruned, whatever cleanOldEpochsData says")
+	require.Equal(t, cfg.StoragePruning.NumEpochsToKeep, cfg.StoragePruning.NumActivePersisters)
+}
+
+func TestApplyCompatibleConfigs_ImportDBWithKeepOldEpochsDataFlagKeepsCleaningOff(t *testing.T) {
+	t.Parallel()
+
+	cfg := importDBConfig(true)
+	ctx := newStartupContext(t, "--keep-old-epochs-data")
+
+	applyStoragePruningFlags(ctx, &cfg, logger.GetOrCreate("test"))
+	require.NoError(t, applyCompatibleConfigs(logger.GetOrCreate("test"), &cfg))
+
+	require.False(t, cfg.StoragePruning.CleanOldEpochsData)
+}
+
+func TestApplyCompatibleConfigs_OutsideImportDBKeepsTheConfig(t *testing.T) {
+	t.Parallel()
+
+	for _, cleanOldEpochsData := range []bool{true, false} {
+		cfg := importDBConfig(cleanOldEpochsData)
+		cfg.ImportDbConfig = config.ImportDbConfig{}
+
+		require.NoError(t, applyCompatibleConfigs(logger.GetOrCreate("test"), &cfg))
+
+		require.Equal(t, cleanOldEpochsData, cfg.StoragePruning.CleanOldEpochsData)
+		require.Equal(t, uint64(2), cfg.StoragePruning.NumActivePersisters)
+	}
+}
