@@ -19,6 +19,7 @@ import (
 	"github.com/klever-io/klever-go/data/retriever/factory/storageResolversContainers"
 	"github.com/klever-io/klever-go/data/retriever/requestHandlers"
 	"github.com/klever-io/klever-go/factory"
+	storageFactory "github.com/klever-io/klever-go/storage/factory"
 	"github.com/klever-io/klever-go/storage/pathmanager"
 	"github.com/klever-io/klever-go/storage/timecache"
 )
@@ -266,11 +267,17 @@ func (sesb *storageEpochStartBootstrap) createStoreForStorageResolvers(mesn Manu
 		return nil, err
 	}
 
-	return sesb.createStorageService(
+	storageServiceCreator, err := storageFactory.NewImportSourceStorageServiceFactory(
+		&sesb.generalConfig,
 		pathManager,
 		mesn,
 		sesb.importDbConfig.ImportDBStartInEpoch,
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	return storageServiceCreator.CreateForMeta()
 }
 
 func (sesb *storageEpochStartBootstrap) requestAndProcessFromStorage() (Parameters, error) {
