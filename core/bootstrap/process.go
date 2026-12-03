@@ -1095,24 +1095,6 @@ func (e *epochStartBootstrap) PeerAccountToValidatorInfo(peer state.PeerAccountH
 	}
 }
 
-func (e *epochStartBootstrap) createStorageService(
-	pathManager storage.PathManagerHandler,
-	epochStartNotifier storage.EpochStartNotifier,
-	startEpoch uint32,
-) (retriever.StorageService, error) {
-	storageServiceCreator, err := storageFactory.NewStorageServiceFactory(
-		&e.generalConfig,
-		pathManager,
-		epochStartNotifier,
-		startEpoch,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	return storageServiceCreator.CreateForMeta()
-}
-
 // IsInterfaceNil returns true if there is no value under the interface
 func (e *epochStartBootstrap) IsInterfaceNil() bool {
 	return e == nil

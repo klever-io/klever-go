@@ -148,16 +148,20 @@ func importDBConfig(cleanOldEpochsData bool) config.Config {
 	}
 }
 
-func TestApplyCompatibleConfigs_ImportDBTurnsOldEpochsCleaningOff(t *testing.T) {
+// The import source is opened with cleaning off by its own storage service
+// factory, so the node's StoragePruning stays as configured and its own
+// database keeps pruning during the import.
+func TestApplyCompatibleConfigs_ImportDBLeavesOldEpochsCleaningAsConfigured(t *testing.T) {
 	t.Parallel()
 
-	cfg := importDBConfig(true)
+	for _, cleanOldEpochsData := range []bool{true, false} {
+		cfg := importDBConfig(cleanOldEpochsData)
 
-	require.NoError(t, applyCompatibleConfigs(logger.GetOrCreate("test"), &cfg))
+		require.NoError(t, applyCompatibleConfigs(logger.GetOrCreate("test"), &cfg))
 
-	require.False(t, cfg.StoragePruning.CleanOldEpochsData,
-		"the import source must never be pruned, whatever cleanOldEpochsData says")
-	require.Equal(t, cfg.StoragePruning.NumEpochsToKeep, cfg.StoragePruning.NumActivePersisters)
+		require.Equal(t, cleanOldEpochsData, cfg.StoragePruning.CleanOldEpochsData)
+		require.Equal(t, cfg.StoragePruning.NumEpochsToKeep, cfg.StoragePruning.NumActivePersisters)
+	}
 }
 
 func TestApplyCompatibleConfigs_OutsideImportDBKeepsTheConfig(t *testing.T) {
