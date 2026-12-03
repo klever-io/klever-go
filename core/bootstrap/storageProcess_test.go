@@ -129,3 +129,27 @@ func TestStorageEpochStartBootstrap_CreateStoreForStorageResolversNeverPrunesThe
 	require.NoError(t, err)
 	require.Equal(t, oldestKept, oldest, "the import source is never pruned")
 }
+
+func TestStorageEpochStartBootstrap_CreateStoreForStorageResolversRejectsAConfigTheNodeWouldReject(t *testing.T) {
+	t.Parallel()
+
+	args := createMockStorageEpochStartBootstrapArgs()
+	args.GeneralConfig = mock.GetGeneralConfig()
+	args.GeneralConfig.StoragePruning = config.StoragePruningConfig{
+		Enabled:             true,
+		CleanOldEpochsData:  true,
+		NumEpochsToKeep:     1,
+		NumActivePersisters: 1,
+	}
+	args.ImportDbConfig = config.ImportDbConfig{
+		IsImportDBMode:       true,
+		ImportDBWorkingDir:   t.TempDir(),
+		ImportDBStartInEpoch: 5,
+	}
+	sesb, err := NewStorageEpochStartBootstrap(args)
+	require.NoError(t, err)
+
+	store, err := sesb.createStoreForStorageResolvers(notifier.NewManualEpochStartNotifier())
+	require.Nil(t, store)
+	require.Equal(t, common.ErrInvalidNumberOfEpochsToSave, err)
+}

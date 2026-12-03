@@ -6,6 +6,7 @@ import (
 	"github.com/klever-io/klever-go/core/process"
 	"github.com/klever-io/klever-go/core/process/smartContract/warmup"
 	"github.com/klever-io/klever-go/crypto/hashing"
+	"github.com/klever-io/klever-go/data/endProcess"
 	"github.com/klever-io/klever-go/data/retriever"
 	"github.com/klever-io/klever-go/data/state"
 )
@@ -51,4 +52,15 @@ func (ncf *networkComponentsFactory) SetListenAddress(address string) {
 // LiveSCProcessor returns the block-processing SC processor for testing reasons
 func (p *Process) LiveSCProcessor() process.SmartContractProcessor {
 	return p.liveSCProcessor
+}
+
+// NewStorageResolverForTest calls newStorageResolver, the import-db resolver factory
+func NewStorageResolverForTest(
+	coreData *CoreComponents,
+	network *NetworkComponents,
+	config *config.Config,
+	currentEpoch uint32,
+	chanGracefullyClose chan endProcess.ArgEndProcess,
+) (retriever.ResolversContainerFactory, error) {
+	return newStorageResolver(coreData, network, config, currentEpoch, chanGracefullyClose)
 }
