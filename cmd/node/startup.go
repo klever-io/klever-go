@@ -174,6 +174,10 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 	// cleaner read StoragePruning when they are built.
 	applyStoragePruningFlags(ctx, &cfg, log)
 
+	// Before applyCompatibleConfigs, so a passed --start-in-epoch beats
+	// config.yaml and the import-db rule still has the last word.
+	applyStartInEpochFlag(ctx, &cfg)
+
 	err = applyCompatibleConfigs(log, &cfg)
 	if err != nil {
 		return err
@@ -462,7 +466,7 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		return err
 	}
 
-	err = applyStartInEpochFlags(ctx, &cfg, coreComponents.Hasher.Size())
+	err = applyStartInEpochCheckpoint(ctx, &cfg, coreComponents.Hasher.Size())
 	if err != nil {
 		return err
 	}
@@ -1196,14 +1200,33 @@ func applyStoragePruningFlags(ctx *cli.Context, cfg *config.Config, log logger.L
 	log.Info("old epochs data will be kept via --keep-old-epochs-data flag")
 }
 
-// applyStartInEpochFlags sets the start in epoch mode from --start-in-epoch and
-// --start-in-epoch-checkpoint. A checkpoint implies start in epoch.
-func applyStartInEpochFlags(ctx *cli.Context, cfg *config.Config, hashSize int) error {
-	cfg.StartInEpoch = ctx.GlobalBool(startInEpoch.Name)
+// applyStartInEpochFlag folds --start-in-epoch and --start-in-epoch-checkpoint
+// into cfg.StartInEpoch. A passed --start-in-epoch, true or false, overrides
+// startInEpoch from config.yaml, and a checkpoint implies start in epoch;
+// with neither flag the config value stays. It must run before
+// applyCompatibleConfigs, whose import-db rule can still turn it off.
+func applyStartInEpochFlag(ctx *cli.Context, cfg *config.Config) {
+	if ctx.IsSet(startInEpoch.Name) {
+		cfg.StartInEpoch = ctx.GlobalBool(startInEpoch.Name)
+	}
 
+	if ctx.GlobalString(startInEpochCheckpoint.Name) != "" {
+		cfg.StartInEpoch = true
+	}
+}
+
+// applyStartInEpochCheckpoint parses --start-in-epoch-checkpoint into
+// cfg.StartInEpochCheckpoint. It runs once the hash size is known, after
+// applyStartInEpochFlag and applyCompatibleConfigs, and refuses a checkpoint
+// those turned start in epoch off for, since it would never be checked.
+func applyStartInEpochCheckpoint(ctx *cli.Context, cfg *config.Config, hashSize int) error {
 	value := ctx.GlobalString(startInEpochCheckpoint.Name)
 	if value == "" {
 		return nil
+	}
+
+	if !cfg.StartInEpoch {
+		return common.ErrEpochStartCheckpointWithoutStartInEpoch
 	}
 
 	checkpoint, err := parseEpochStartCheckpoint(value, hashSize)
@@ -1211,7 +1234,6 @@ func applyStartInEpochFlags(ctx *cli.Context, cfg *config.Config, hashSize int) 
 		return err
 	}
 
-	cfg.StartInEpoch = true
 	cfg.StartInEpochCheckpoint = checkpoint
 	return nil
 }
@@ -1400,8 +1422,10 @@ func processConfigImportDBMode(log logger.Logger, configs *config.Config) error 
 	generalConfigs := configs
 	p2pConfigs := &configs.P2P
 
-	if importDbFlags.ImportDBStartInEpoch == 0 {
+	if importDbFlags.ImportDBStartInEpoch == 0 && generalConfigs.StartInEpoch {
 		generalConfigs.StartInEpoch = false
+		log.Warn("start in epoch is turned off: import-db from epoch 0 loads from local storage, " +
+			"whatever --start-in-epoch or startInEpoch in config.yaml say")
 	}
 
 	generalConfigs.Preferences.StatusPollingIntervalSec = 60
