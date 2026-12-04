@@ -204,7 +204,7 @@ func (sesb *storageEpochStartBootstrap) createStorageRequestHandler() error {
 	return err
 }
 
-func (sesb *storageEpochStartBootstrap) createStorageResolvers() error {
+func (sesb *storageEpochStartBootstrap) createStorageResolvers() (err error) {
 	dataPacker, err := partitioning.NewSimpleDataPacker(sesb.marshalizer)
 	if err != nil {
 		return err
@@ -216,6 +216,13 @@ func (sesb *storageEpochStartBootstrap) createStorageResolvers() error {
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if err != nil {
+			// the resolvers were never built: release the import source's files and locks
+			log.LogIfError(sesb.store.CloseAll())
+			sesb.store = nil
+		}
+	}()
 
 	resolversContainerFactoryArgs := storageResolversContainers.FactoryArgs{
 		GeneralConfig:            sesb.generalConfig,
