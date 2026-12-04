@@ -106,3 +106,6 @@ var ErrInvalidDatabasePath = errors.New("invalid database path")
 
 // ErrDBIsClosed is raised when the DB is closed
 var ErrDBIsClosed = errors.New("DB is closed")
+
+// ErrReadOnlyPersister signals a write or a destroy refused by a persister opened read-only
+var ErrReadOnlyPersister = errors.New("the persister is read-only")
