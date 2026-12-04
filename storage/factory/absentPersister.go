@@ -53,6 +53,7 @@ func (ap *absentPersister) DestroyClosed() error {
 
 // RangeKeys visits nothing
 func (ap *absentPersister) RangeKeys(_ func(key []byte, val []byte) bool) {
+	// the database does not exist on disk, so there is no key to visit
 }
 
 // IsInterfaceNil returns true if there is no value under the interface
