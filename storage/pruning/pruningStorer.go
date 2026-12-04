@@ -154,6 +154,7 @@ func initPruningStorer(
 	if args.BloomFilterConf.Size != 0 { // if size is 0, that means an empty config was used so bloom filter will be nil
 		bf, err = storageUnit.NewBloomFilter(args.BloomFilterConf)
 		if err != nil {
+			closeOpenPersisters(persisters, persistersMapByEpoch, identifier)
 			return nil, err
 		}
 
@@ -215,6 +216,7 @@ func initPersistersInEpoch(
 		log.Debug("initPersistersInEpoch(): createPersisterDataForEpoch", "identifier", args.Identifier, "epoch", epoch, "shardID", shardIDStr)
 		p, err := createPersisterDataForEpoch(args, uint32(epoch), shardIDStr) // #nosec G115
 		if err != nil {
+			closeOpenPersisters(persisters, persistersMapByEpoch, args.Identifier)
 			return nil, nil, err
 		}
 
@@ -971,6 +973,32 @@ func (ps *PruningStorer) RangeKeys(_ func(key []byte, val []byte) bool) {
 // IsInterfaceNil returns true if there is no value under the interface
 func (ps *PruningStorer) IsInterfaceNil() bool {
 	return ps == nil
+}
+
+// closeOpenPersisters closes the persisters opened before a later step of
+// building the storer failed, so a storer that is never built holds no
+// database open. With pruning off the single persister is only in the active
+// list, so both the list and the map are walked. It closes, and never
+// destroys: the databases stay on disk as they were.
+func closeOpenPersisters(activePersisters []*persisterData, persistersMapByEpoch map[uint32]*persisterData, identifier string) {
+	closeOne := func(pd *persisterData) {
+		if pd.getIsClosed() {
+			return
+		}
+
+		err := pd.persister.Close()
+		if err != nil {
+			log.Debug("persister.Close() after a failed open", "identifier", identifier, "epoch", pd.epoch, "error", err.Error())
+		}
+		pd.setIsClosed(true)
+	}
+
+	for _, pd := range activePersisters {
+		closeOne(pd)
+	}
+	for _, pd := range persistersMapByEpoch {
+		closeOne(pd)
+	}
 }
 
 func createShallowPersisterDataForEpoch(args *StorerArgs, epoch uint32, shard string) *persisterData {
