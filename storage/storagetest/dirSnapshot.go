@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -17,33 +16,29 @@ const directoryMarker = "<dir>"
 
 // SnapshotDir returns every directory and file under root, keyed by its path
 // relative to root (with forward slashes), with the SHA-256 of each file's
-// content. Two snapshots of a tree nobody wrote to are equal.
+// content. Two snapshots of a tree nobody wrote to are equal. The tree is read
+// through an fs.FS rooted at root, so no path outside it is ever opened.
 func SnapshotDir(t testing.TB, root string) map[string]string {
 	t.Helper()
 
+	tree := os.DirFS(root)
 	snapshot := make(map[string]string)
-	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+	err := fs.WalkDir(tree, ".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-
-		relative, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		relative = filepath.ToSlash(relative)
 
 		if entry.IsDir() {
-			snapshot[relative] = directoryMarker
+			snapshot[path] = directoryMarker
 			return nil
 		}
 
-		content, err := os.ReadFile(path)
+		content, err := fs.ReadFile(tree, path)
 		if err != nil {
 			return err
 		}
 		sum := sha256.Sum256(content)
-		snapshot[relative] = hex.EncodeToString(sum[:])
+		snapshot[path] = hex.EncodeToString(sum[:])
 
 		return nil
 	})

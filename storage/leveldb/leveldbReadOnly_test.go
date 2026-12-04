@@ -150,3 +150,35 @@ func TestReadOnlyDB_CorruptedDatabaseFailsWithoutRecovering(t *testing.T) {
 
 	storagetest.RequireDirUnchanged(t, before, dir, "the read-only open recovered the database")
 }
+
+func TestReadOnlyDB_ReadsAfterCloseReportTheError(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeSourceDB(t, dir, map[string]string{"key": "val"})
+
+	db, err := leveldb.NewReadOnlyDB(dir, 10)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	_, err = db.Get([]byte("key"))
+	require.Error(t, err)
+	require.NotErrorIs(t, err, storage.ErrKeyNotFound, "a closed database is not reported as a missing key")
+	err = db.Has([]byte("key"))
+	require.Error(t, err)
+	require.NotErrorIs(t, err, storage.ErrKeyNotFound, "a closed database is not reported as a missing key")
+}
+
+func TestReadOnlyDB_IsInterfaceNil(t *testing.T) {
+	t.Parallel()
+
+	var db *leveldb.ReadOnlyDB
+	require.True(t, db.IsInterfaceNil())
+
+	dir := t.TempDir()
+	writeSourceDB(t, dir, map[string]string{"key": "val"})
+	db, err := leveldb.NewReadOnlyDB(dir, 10)
+	require.NoError(t, err)
+	require.False(t, db.IsInterfaceNil())
+	require.NoError(t, db.Close())
+}
