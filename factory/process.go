@@ -581,12 +581,6 @@ func newStorageResolver(
 	chanGracefullyClose chan endProcess.ArgEndProcess,
 ) (retriever.ResolversContainerFactory, error) {
 	manualEpochStartNotifier := notifier.NewManualEpochStartNotifier()
-	defer func() {
-		// we need to call this after we wired all the notified components
-		if config.ImportDbConfig.IsImportDBMode {
-			manualEpochStartNotifier.NewEpoch(currentEpoch + 1)
-		}
-	}()
 
 	store, err := createImportSourceStore(
 		config,
@@ -599,15 +593,24 @@ func newStorageResolver(
 		return nil, err
 	}
 
+	// The import source is opened read-only: this push only opens the epoch
+	// past the current one if the source has it, and creates nothing otherwise.
 	manualEpochStartNotifier.NewEpoch(currentEpoch + 1)
 
-	return createStorageResolversForMeta(
+	resolversContainerFactory, err := createStorageResolversForMeta(
 		coreData,
 		network,
 		store,
 		manualEpochStartNotifier,
 		chanGracefullyClose,
 	)
+	if err != nil {
+		// the resolvers were never built: release the import source's files and locks
+		log.LogIfError(store.CloseAll())
+		return nil, err
+	}
+
+	return resolversContainerFactory, nil
 }
 
 func newMetaResolverContainerFactory(
