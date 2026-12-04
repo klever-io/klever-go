@@ -13,13 +13,15 @@ import (
 	"github.com/urfave/cli"
 )
 
-// newStartupContext builds a cli context with --keep-old-epochs-data
+// newStartupContext builds a cli context with the startup flags under test
 // registered and the given command line parsed, the way the node sees them.
 func newStartupContext(t *testing.T, args ...string) *cli.Context {
 	t.Helper()
 
 	set := flag.NewFlagSet("node", flag.ContinueOnError)
 	keepOldEpochsData.Apply(set)
+	startInEpoch.Apply(set)
+	startInEpochCheckpoint.Apply(set)
 	require.NoError(t, set.Parse(args))
 
 	return cli.NewContext(nil, set, nil)
@@ -85,52 +87,153 @@ func TestParseEpochStartCheckpoint(t *testing.T) {
 	}
 }
 
-func TestApplyStartInEpochFlags_CheckpointImpliesStartInEpoch(t *testing.T) {
+func testCheckpointValue() string {
+	return "3:" + strings.Repeat("ab", 32) + ":" + strings.Repeat("cd", 32)
+}
+
+func TestApplyStartInEpochFlag_WithoutTheFlagKeepsTheConfig(t *testing.T) {
 	t.Parallel()
 
-	set := flag.NewFlagSet("node", flag.ContinueOnError)
-	startInEpoch.Apply(set)
-	startInEpochCheckpoint.Apply(set)
-	checkpointValue := "3:" + strings.Repeat("ab", 32) + ":" + strings.Repeat("cd", 32)
-	require.NoError(t, set.Parse([]string{"--start-in-epoch-checkpoint", checkpointValue}))
+	for _, fromConfig := range []bool{true, false} {
+		cfg := config.Config{StartInEpoch: fromConfig}
 
-	cfg := config.Config{}
-	require.NoError(t, applyStartInEpochFlags(cli.NewContext(nil, set, nil), &cfg, 32))
+		applyStartInEpochFlag(newStartupContext(t), &cfg)
+
+		require.Equal(t, fromConfig, cfg.StartInEpoch)
+	}
+}
+
+func TestApplyStartInEpochFlag_PassedFlagOverridesTheConfig(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		arg        string
+		fromConfig bool
+		want       bool
+	}{
+		{arg: "--start-in-epoch", fromConfig: false, want: true},
+		{arg: "--start-in-epoch=true", fromConfig: false, want: true},
+		{arg: "--start-in-epoch=false", fromConfig: true, want: false},
+	} {
+		cfg := config.Config{StartInEpoch: tc.fromConfig}
+
+		applyStartInEpochFlag(newStartupContext(t, tc.arg), &cfg)
+
+		require.Equal(t, tc.want, cfg.StartInEpoch, tc.arg)
+	}
+}
+
+func TestApplyStartInEpochFlag_CheckpointImpliesStartInEpoch(t *testing.T) {
+	t.Parallel()
+
+	for _, args := range [][]string{
+		{"--start-in-epoch-checkpoint", testCheckpointValue()},
+		{"--start-in-epoch=false", "--start-in-epoch-checkpoint", testCheckpointValue()},
+	} {
+		cfg := config.Config{}
+
+		applyStartInEpochFlag(newStartupContext(t, args...), &cfg)
+
+		require.True(t, cfg.StartInEpoch, args)
+	}
+}
+
+func TestApplyStartInEpochCheckpoint_ParsesTheCheckpoint(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Config{StartInEpoch: true}
+	ctx := newStartupContext(t, "--start-in-epoch-checkpoint", testCheckpointValue())
+
+	require.NoError(t, applyStartInEpochCheckpoint(ctx, &cfg, 32))
 
 	require.True(t, cfg.StartInEpoch)
 	require.Equal(t, uint32(3), cfg.StartInEpochCheckpoint.Epoch)
 }
 
-func TestApplyStartInEpochFlags_WithoutACheckpoint(t *testing.T) {
+func TestApplyStartInEpochCheckpoint_WithoutACheckpoint(t *testing.T) {
 	t.Parallel()
 
-	for _, args := range [][]string{nil, {"--start-in-epoch"}} {
-		set := flag.NewFlagSet("node", flag.ContinueOnError)
-		startInEpoch.Apply(set)
-		startInEpochCheckpoint.Apply(set)
-		require.NoError(t, set.Parse(args))
+	for _, fromFlag := range []bool{true, false} {
+		cfg := config.Config{StartInEpoch: fromFlag}
 
-		cfg := config.Config{}
-		require.NoError(t, applyStartInEpochFlags(cli.NewContext(nil, set, nil), &cfg, 32))
+		require.NoError(t, applyStartInEpochCheckpoint(newStartupContext(t), &cfg, 32))
 
-		require.Equal(t, len(args) > 0, cfg.StartInEpoch)
+		require.Equal(t, fromFlag, cfg.StartInEpoch)
 		require.Nil(t, cfg.StartInEpochCheckpoint)
 	}
 }
 
-func TestApplyStartInEpochFlags_InvalidCheckpointFails(t *testing.T) {
+func TestApplyStartInEpochCheckpoint_InvalidCheckpointFails(t *testing.T) {
 	t.Parallel()
 
-	set := flag.NewFlagSet("node", flag.ContinueOnError)
-	startInEpoch.Apply(set)
-	startInEpochCheckpoint.Apply(set)
-	require.NoError(t, set.Parse([]string{"--start-in-epoch-checkpoint", "3:abc"}))
+	cfg := config.Config{StartInEpoch: true}
+	ctx := newStartupContext(t, "--start-in-epoch-checkpoint", "3:abc")
 
-	cfg := config.Config{}
-	err := applyStartInEpochFlags(cli.NewContext(nil, set, nil), &cfg, 32)
+	err := applyStartInEpochCheckpoint(ctx, &cfg, 32)
 
 	require.ErrorIs(t, err, common.ErrInvalidEpochStartCheckpoint)
-	require.False(t, cfg.StartInEpoch)
+	require.Nil(t, cfg.StartInEpochCheckpoint)
+}
+
+func TestApplyStartInEpochCheckpoint_RefusedWhenStartInEpochIsOff(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Config{StartInEpoch: false}
+	ctx := newStartupContext(t, "--start-in-epoch-checkpoint", testCheckpointValue())
+
+	err := applyStartInEpochCheckpoint(ctx, &cfg, 32)
+
+	require.ErrorIs(t, err, common.ErrEpochStartCheckpointWithoutStartInEpoch)
+	require.Nil(t, cfg.StartInEpochCheckpoint)
+}
+
+// resolveStartInEpoch runs the start-in-epoch steps in the order the node's
+// startUp runs them: the flag, then applyCompatibleConfigs, then the checkpoint.
+func resolveStartInEpoch(t *testing.T, cfg *config.Config, args ...string) error {
+	t.Helper()
+
+	ctx := newStartupContext(t, args...)
+	applyStartInEpochFlag(ctx, cfg)
+	require.NoError(t, applyCompatibleConfigs(logger.GetOrCreate("test"), cfg))
+
+	return applyStartInEpochCheckpoint(ctx, cfg, 32)
+}
+
+func TestStartInEpoch_ImportDBRuleHasTheLastWord(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		importDB    bool
+		importEpoch uint32
+		fromConfig  bool
+		args        []string
+		want        bool
+		wantErr     error
+	}{
+		{name: "import-db from epoch 0 ignores --start-in-epoch", importDB: true, args: []string{"--start-in-epoch"}},
+		{name: "import-db from epoch 0 ignores config.yaml", importDB: true, fromConfig: true},
+		{
+			name: "import-db from epoch 0 refuses a checkpoint", importDB: true,
+			args:    []string{"--start-in-epoch-checkpoint", testCheckpointValue()},
+			wantErr: common.ErrEpochStartCheckpointWithoutStartInEpoch,
+		},
+		{name: "import-db from a later epoch keeps --start-in-epoch", importDB: true, importEpoch: 5, args: []string{"--start-in-epoch"}, want: true},
+		{name: "import-db from a later epoch keeps config.yaml", importDB: true, importEpoch: 5, fromConfig: true, want: true},
+		{name: "import-db from a later epoch takes --start-in-epoch=false", importDB: true, importEpoch: 5, fromConfig: true, args: []string{"--start-in-epoch=false"}},
+		{name: "normal mode takes --start-in-epoch", args: []string{"--start-in-epoch"}, want: true},
+		{name: "normal mode keeps config.yaml", fromConfig: true, want: true},
+	} {
+		cfg := importDBConfig(true)
+		cfg.ImportDbConfig.IsImportDBMode = tc.importDB
+		cfg.ImportDbConfig.ImportDBStartInEpoch = tc.importEpoch
+		cfg.StartInEpoch = tc.fromConfig
+
+		err := resolveStartInEpoch(t, &cfg, tc.args...)
+
+		require.ErrorIs(t, err, tc.wantErr, tc.name)
+		require.Equal(t, tc.want, cfg.StartInEpoch, tc.name)
+	}
 }
 
 func importDBConfig(cleanOldEpochsData bool) config.Config {
