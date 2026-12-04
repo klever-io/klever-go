@@ -396,6 +396,11 @@ var ErrEpochStartCheckpointMismatch = errors.New("epoch start block does not mat
 // ErrInvalidEpochStartCheckpoint signals a malformed --start-in-epoch-checkpoint value.
 var ErrInvalidEpochStartCheckpoint = errors.New("invalid start in epoch checkpoint, want <epoch>:<hash>:<prevHash>")
 
+// ErrEpochStartCheckpointWithoutStartInEpoch signals a --start-in-epoch-checkpoint given to a node
+// that does not start in epoch, as import-db from epoch 0 does, so the checkpoint would never be checked.
+var ErrEpochStartCheckpointWithoutStartInEpoch = errors.New("start in epoch checkpoint given, but start in epoch is off " +
+	"(import-db from epoch 0 always loads from local storage)")
+
 // ErrMissingSyncedTrieAfterSync signals that the expected main trie is absent from the synced tries
 // after an account state sync.
 var ErrMissingSyncedTrieAfterSync = errors.New("missing synced trie after account state sync")
