@@ -169,16 +169,7 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		log.Info("state pruning disabled via --disable-state-pruning flag")
 	}
 
-	// Must run before the epoch-start bootstrapper and the data components
-	// receive their copies of cfg: the pruning storers and the old-database
-	// cleaner read StoragePruning when they are built.
-	applyStoragePruningFlags(ctx, &cfg, log)
-
-	// Before applyCompatibleConfigs, so a passed --start-in-epoch beats
-	// config.yaml and the import-db rule still has the last word.
-	applyStartInEpochFlag(ctx, &cfg)
-
-	err = applyCompatibleConfigs(log, &cfg)
+	err = applyStartupFlags(ctx, &cfg, log)
 	if err != nil {
 		return err
 	}
@@ -1187,6 +1178,34 @@ func applyPreferencesConfigs(ctx *cli.Context, cfg *config.Config) {
 	}
 }
 
+// applyStartupFlags folds the command-line flags that the compatibility rules
+// can override into cfg, then applies those rules, in that order. It must run
+// before the epoch-start bootstrapper and the data components receive their
+// copies of cfg: the pruning storers and the old-database cleaner read
+// StoragePruning when they are built.
+//
+// --start-in-epoch is applied before applyCompatibleConfigs, so a passed flag
+// beats config.yaml and the import-db rule still has the last word. A
+// --start-in-epoch-checkpoint for a node that rule keeps from starting in
+// epoch is refused here, before any component is built, since it would never
+// be checked; the checkpoint itself is parsed later, once the hash size is
+// known, by applyStartInEpochCheckpoint.
+func applyStartupFlags(ctx *cli.Context, cfg *config.Config, log logger.Logger) error {
+	applyStoragePruningFlags(ctx, cfg, log)
+	applyStartInEpochFlag(ctx, cfg, log)
+
+	err := applyCompatibleConfigs(log, cfg)
+	if err != nil {
+		return err
+	}
+
+	if ctx.GlobalString(startInEpochCheckpoint.Name) != "" && !cfg.StartInEpoch {
+		return common.ErrEpochStartCheckpointWithoutStartInEpoch
+	}
+
+	return nil
+}
+
 // applyStoragePruningFlags folds the storage-pruning command-line flags into
 // cfg. --keep-old-epochs-data only ever turns the old-epoch cleaning off, so
 // a node started with it never deletes an epoch database whatever
@@ -1202,31 +1221,32 @@ func applyStoragePruningFlags(ctx *cli.Context, cfg *config.Config, log logger.L
 
 // applyStartInEpochFlag folds --start-in-epoch and --start-in-epoch-checkpoint
 // into cfg.StartInEpoch. A passed --start-in-epoch, true or false, overrides
-// startInEpoch from config.yaml, and a checkpoint implies start in epoch;
-// with neither flag the config value stays. It must run before
-// applyCompatibleConfigs, whose import-db rule can still turn it off.
-func applyStartInEpochFlag(ctx *cli.Context, cfg *config.Config) {
-	if ctx.IsSet(startInEpoch.Name) {
+// startInEpoch from config.yaml, and a checkpoint implies start in epoch, even
+// over --start-in-epoch=false; with neither flag the config value stays.
+func applyStartInEpochFlag(ctx *cli.Context, cfg *config.Config, log logger.Logger) {
+	isSet := ctx.IsSet(startInEpoch.Name)
+	if isSet {
 		cfg.StartInEpoch = ctx.GlobalBool(startInEpoch.Name)
 	}
 
-	if ctx.GlobalString(startInEpochCheckpoint.Name) != "" {
-		cfg.StartInEpoch = true
+	if ctx.GlobalString(startInEpochCheckpoint.Name) == "" {
+		return
 	}
+
+	if isSet && !cfg.StartInEpoch {
+		log.Warn("--start-in-epoch=false is ignored: --start-in-epoch-checkpoint implies start in epoch")
+	}
+	cfg.StartInEpoch = true
 }
 
 // applyStartInEpochCheckpoint parses --start-in-epoch-checkpoint into
 // cfg.StartInEpochCheckpoint. It runs once the hash size is known, after
-// applyStartInEpochFlag and applyCompatibleConfigs, and refuses a checkpoint
-// those turned start in epoch off for, since it would never be checked.
+// applyStartupFlags, which already refused a checkpoint for a node that does
+// not start in epoch.
 func applyStartInEpochCheckpoint(ctx *cli.Context, cfg *config.Config, hashSize int) error {
 	value := ctx.GlobalString(startInEpochCheckpoint.Name)
 	if value == "" {
 		return nil
-	}
-
-	if !cfg.StartInEpoch {
-		return common.ErrEpochStartCheckpointWithoutStartInEpoch
 	}
 
 	checkpoint, err := parseEpochStartCheckpoint(value, hashSize)

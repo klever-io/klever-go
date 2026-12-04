@@ -97,7 +97,7 @@ func TestApplyStartInEpochFlag_WithoutTheFlagKeepsTheConfig(t *testing.T) {
 	for _, fromConfig := range []bool{true, false} {
 		cfg := config.Config{StartInEpoch: fromConfig}
 
-		applyStartInEpochFlag(newStartupContext(t), &cfg)
+		applyStartInEpochFlag(newStartupContext(t), &cfg, logger.GetOrCreate("test"))
 
 		require.Equal(t, fromConfig, cfg.StartInEpoch)
 	}
@@ -117,7 +117,7 @@ func TestApplyStartInEpochFlag_PassedFlagOverridesTheConfig(t *testing.T) {
 	} {
 		cfg := config.Config{StartInEpoch: tc.fromConfig}
 
-		applyStartInEpochFlag(newStartupContext(t, tc.arg), &cfg)
+		applyStartInEpochFlag(newStartupContext(t, tc.arg), &cfg, logger.GetOrCreate("test"))
 
 		require.Equal(t, tc.want, cfg.StartInEpoch, tc.arg)
 	}
@@ -132,7 +132,7 @@ func TestApplyStartInEpochFlag_CheckpointImpliesStartInEpoch(t *testing.T) {
 	} {
 		cfg := config.Config{}
 
-		applyStartInEpochFlag(newStartupContext(t, args...), &cfg)
+		applyStartInEpochFlag(newStartupContext(t, args...), &cfg, logger.GetOrCreate("test"))
 
 		require.True(t, cfg.StartInEpoch, args)
 	}
@@ -153,12 +153,12 @@ func TestApplyStartInEpochCheckpoint_ParsesTheCheckpoint(t *testing.T) {
 func TestApplyStartInEpochCheckpoint_WithoutACheckpoint(t *testing.T) {
 	t.Parallel()
 
-	for _, fromFlag := range []bool{true, false} {
-		cfg := config.Config{StartInEpoch: fromFlag}
+	for _, fromConfig := range []bool{true, false} {
+		cfg := config.Config{StartInEpoch: fromConfig}
 
 		require.NoError(t, applyStartInEpochCheckpoint(newStartupContext(t), &cfg, 32))
 
-		require.Equal(t, fromFlag, cfg.StartInEpoch)
+		require.Equal(t, fromConfig, cfg.StartInEpoch)
 		require.Nil(t, cfg.StartInEpochCheckpoint)
 	}
 }
@@ -175,26 +175,18 @@ func TestApplyStartInEpochCheckpoint_InvalidCheckpointFails(t *testing.T) {
 	require.Nil(t, cfg.StartInEpochCheckpoint)
 }
 
-func TestApplyStartInEpochCheckpoint_RefusedWhenStartInEpochIsOff(t *testing.T) {
-	t.Parallel()
-
-	cfg := config.Config{StartInEpoch: false}
-	ctx := newStartupContext(t, "--start-in-epoch-checkpoint", testCheckpointValue())
-
-	err := applyStartInEpochCheckpoint(ctx, &cfg, 32)
-
-	require.ErrorIs(t, err, common.ErrEpochStartCheckpointWithoutStartInEpoch)
-	require.Nil(t, cfg.StartInEpochCheckpoint)
-}
-
-// resolveStartInEpoch runs the start-in-epoch steps in the order the node's
-// startUp runs them: the flag, then applyCompatibleConfigs, then the checkpoint.
+// resolveStartInEpoch runs the start-in-epoch steps the way startNode does:
+// applyStartupFlags, then the checkpoint parse once the hash size is known.
+// Going through applyStartupFlags, a reorder of the flag and the import-db
+// rule inside it fails the import-db cases below.
 func resolveStartInEpoch(t *testing.T, cfg *config.Config, args ...string) error {
 	t.Helper()
 
 	ctx := newStartupContext(t, args...)
-	applyStartInEpochFlag(ctx, cfg)
-	require.NoError(t, applyCompatibleConfigs(logger.GetOrCreate("test"), cfg))
+	err := applyStartupFlags(ctx, cfg, logger.GetOrCreate("test"))
+	if err != nil {
+		return err
+	}
 
 	return applyStartInEpochCheckpoint(ctx, cfg, 32)
 }
