@@ -135,7 +135,7 @@ func (s *ReadOnlyDB) Get(key []byte) ([]byte, error) {
 // readFailure marks a read that failed on an open source database, for example on a table the
 // manifest names but that is missing, so the import stops as failed instead of treating it as a miss
 func (s *ReadOnlyDB) readFailure(err error) error {
-	return fmt.Errorf("%w: %s: %w", storage.ErrImportSourceUnreadable, s.path, err)
+	return fmt.Errorf("%w: read from %s failed after it opened: %w", storage.ErrImportSourceUnreadable, s.path, err)
 }
 
 // Has returns nil if the given key is present in the database

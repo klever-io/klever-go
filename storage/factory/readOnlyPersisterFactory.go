@@ -53,12 +53,12 @@ func openReadOnlyLevelDB(path string, maxOpenFiles int) (storage.Persister, erro
 		return &absentPersister{}, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s: %w", storage.ErrImportSourceUnreadable, path, err)
+		return nil, fmt.Errorf("%w: check of %s failed: %w", storage.ErrImportSourceUnreadable, path, err)
 	}
 
 	db, err := leveldb.NewReadOnlyDB(path, maxOpenFiles)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s: %w", storage.ErrImportSourceUnreadable, path, err)
+		return nil, fmt.Errorf("%w: read-only open of %s failed: %w", storage.ErrImportSourceUnreadable, path, err)
 	}
 
 	return db, nil

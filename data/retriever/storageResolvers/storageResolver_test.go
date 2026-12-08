@@ -115,7 +115,7 @@ func TestStorageResolver_signalGracefullyCloseDoubleSignalShouldNotPanic(t *test
 	time.Sleep(time.Second)
 }
 
-// A lookup that failed because an import source epoch could not be opened ends the import as failed.
+// A lookup that failed because an import source epoch could not be read ends the import as failed.
 // The description names the epoch from the cause, not the current epoch, which the header resolver
 // has already pushed past the damaged one.
 func TestStorageResolver_signalGracefullyCloseWithUnreadableSourceSignalsImportFailed(t *testing.T) {

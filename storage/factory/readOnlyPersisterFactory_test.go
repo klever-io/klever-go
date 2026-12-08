@@ -89,7 +89,7 @@ func TestReadOnlyPersisterFactory_Create(t *testing.T) {
 		persister, err := NewReadOnlyPersisterFactory(config.DBConfig{Type: string(storageUnit.LvlDBSerial), MaxOpenFiles: 10}).Create(path)
 		require.Nil(t, persister)
 		require.ErrorIs(t, err, storage.ErrImportSourceUnreadable)
-		require.ErrorContains(t, err, path)
+		require.ErrorContains(t, err, "check of "+path)
 	})
 	t.Run("memory database for tests", func(t *testing.T) {
 		t.Parallel()

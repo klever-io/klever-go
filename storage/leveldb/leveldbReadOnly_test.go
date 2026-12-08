@@ -221,6 +221,7 @@ func TestReadOnlyDB_MissingTableFailsLookupsAsUnreadable(t *testing.T) {
 	_, err = db.Get([]byte("key"))
 	require.ErrorIs(t, err, storage.ErrImportSourceUnreadable)
 	require.ErrorContains(t, err, dir)
+	require.ErrorContains(t, err, "failed after it opened", "the error says the read failed, not the open")
 	require.ErrorIs(t, db.Has([]byte("key")), storage.ErrImportSourceUnreadable)
 	require.NoError(t, db.Close())
 

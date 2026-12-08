@@ -46,8 +46,9 @@ func (sr *storageResolver) sendToSelf(buffToSend []byte) error {
 	return sr.messenger.SendToConnectedPeer(sr.responseTopicName, buffToSend, sr.messenger.ID())
 }
 
-// signalGracefullyClose ends the import after a lookup failed with cause. A cause that comes
-// from an import source epoch that could not be opened ends it as failed, any other as complete.
+// signalGracefullyClose ends the import after a lookup failed with cause. A cause that reports an
+// import source database that could not be read (its path could not be checked, it could not be
+// opened, or a read failed after it opened) ends it as failed, any other as complete.
 func (sr *storageResolver) signalGracefullyClose(cause error) {
 	sr.mutSignaled.Lock()
 	defer sr.mutSignaled.Unlock()

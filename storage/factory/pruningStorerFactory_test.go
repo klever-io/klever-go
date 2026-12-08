@@ -391,6 +391,7 @@ func TestImportSourceStore_UnreadableEpochPastTheStartIsReportedByMisses(t *test
 	_, err = blockUnit.SearchFirst(blockKey(damagedEpoch))
 	require.ErrorIs(t, err, storage.ErrImportSourceUnreadable)
 	require.ErrorContains(t, err, damagedPath)
+	require.ErrorContains(t, err, "read-only open of")
 	got, err := blockUnit.SearchFirst(blockKey(lastSourceEpoch))
 	require.NoError(t, err, "an epoch after the damaged one is still read")
 	require.Equal(t, []byte("block"), got)
@@ -569,6 +570,8 @@ func TestImportSourceStore_FailedReadAfterOpenEndsTheImportAsFailed(t *testing.T
 	case argClose := <-chanClose:
 		require.Equal(t, core.ImportFailed, argClose.Reason)
 		require.Contains(t, argClose.Description, damagedPath)
+		require.Contains(t, argClose.Description, "failed after it opened", "the operator is told the read failed, not the open")
+		require.NotContains(t, argClose.Description, "open of")
 	case <-time.After(5 * time.Second):
 		require.Fail(t, "the import was not ended")
 	}
