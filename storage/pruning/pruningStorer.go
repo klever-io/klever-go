@@ -27,6 +27,9 @@ var log = logger.GetOrCreate("storage/pruning")
 // and requires data from older epochs
 const maxNumEpochsToKeepIfAShardIsStuck = 5
 
+// keyNotFoundFormat formats the error of a key missing from a unit: the key in hex, then the unit
+const keyNotFoundFormat = "key %s not found in %s"
+
 // epochForDefaultEpochPrepareHdr represents the default epoch number for the meta block which is saved on EpochPrepareAction
 // it is useful for checking if any metablock of this kind is received
 const epochForDefaultEpochPrepareHdr = math.MaxUint32 - 7
@@ -367,7 +370,7 @@ func (ps *PruningStorer) Get(key []byte) ([]byte, error) {
 		ps.lock.RUnlock()
 
 		if !found {
-			return nil, ps.withUnreadableEpochErr(fmt.Errorf("key %s not found in %s",
+			return nil, ps.withUnreadableEpochErr(fmt.Errorf(keyNotFoundFormat,
 				hex.EncodeToString(key), ps.identifier))
 		}
 	}
@@ -407,7 +410,7 @@ func (ps *PruningStorer) GetFromEpoch(key []byte, epoch uint32) ([]byte, error) 
 	pd, exists := ps.persistersMapByEpoch[epoch]
 	ps.lock.RUnlock()
 	if !exists {
-		return nil, fmt.Errorf("key %s not found in %s",
+		return nil, fmt.Errorf(keyNotFoundFormat,
 			hex.EncodeToString(key), ps.identifier)
 	}
 
@@ -428,7 +431,7 @@ func (ps *PruningStorer) GetFromEpoch(key []byte, epoch uint32) ([]byte, error) 
 		"key", key,
 		"error", err.Error())
 
-	return nil, fmt.Errorf("key %s not found in %s",
+	return nil, fmt.Errorf(keyNotFoundFormat,
 		hex.EncodeToString(key), ps.identifier)
 
 }
