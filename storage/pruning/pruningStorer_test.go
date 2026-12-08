@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -955,4 +956,76 @@ func TestDirectories(t *testing.T) {
 	}
 
 	_ = os.RemoveAll("user-directory")
+}
+
+// destroyCounter counts the DestroyClosed calls made on the persisters it wraps.
+type destroyCounter struct {
+	mut   sync.Mutex
+	count int
+}
+
+func (dc *destroyCounter) destroyed() int {
+	dc.mut.Lock()
+	defer dc.mut.Unlock()
+
+	return dc.count
+}
+
+type countingPersister struct {
+	storage.Persister
+	counter *destroyCounter
+}
+
+func (cp *countingPersister) DestroyClosed() error {
+	cp.counter.mut.Lock()
+	cp.counter.count++
+	cp.counter.mut.Unlock()
+
+	return cp.Persister.DestroyClosed()
+}
+
+// newImportSourceStorerArgs mirrors the pruning storers import-db opens over the
+// import source: numOfActivePersisters forced equal to numOfEpochsToKeep, opened
+// at an epoch that already has older epochs on disk.
+func newImportSourceStorerArgs(cleanOldEpochsData bool, counter *destroyCounter) *pruning.StorerArgs {
+	args := getDefaultArgs()
+	args.CleanOldEpochsData = cleanOldEpochsData
+	args.StartingEpoch = 5
+	args.NumOfEpochsToKeep = 3
+	args.NumOfActivePersisters = 3
+	args.PersisterFactory = &mock.PersisterFactoryStub{
+		CreateCalled: func(path string) (storage.Persister, error) {
+			return &countingPersister{Persister: memorydb.New(), counter: counter}, nil
+		},
+	}
+
+	return args
+}
+
+func TestPruningStorer_ChangeEpochPastTheCurrentOneDestroysOldEpochsWhenCleaningIsOn(t *testing.T) {
+	t.Parallel()
+
+	counter := &destroyCounter{}
+	ps, err := pruning.NewPruningStorer(newImportSourceStorerArgs(true, counter))
+	require.NoError(t, err)
+
+	// epochs 3..5 are open; each epoch pushed past the current one destroys the oldest kept epoch
+	require.NoError(t, ps.ChangeEpochSimple(6))
+	require.Equal(t, 1, counter.destroyed(), "epoch 3 is destroyed when epoch 6 opens")
+
+	require.NoError(t, ps.ChangeEpochSimple(7))
+	require.Equal(t, 2, counter.destroyed(), "epoch 4 is destroyed when epoch 7 opens")
+}
+
+func TestPruningStorer_ChangeEpochPastTheCurrentOneDestroysNothingWhenCleaningIsOff(t *testing.T) {
+	t.Parallel()
+
+	counter := &destroyCounter{}
+	ps, err := pruning.NewPruningStorer(newImportSourceStorerArgs(false, counter))
+	require.NoError(t, err)
+
+	require.NoError(t, ps.ChangeEpochSimple(6))
+	require.NoError(t, ps.ChangeEpochSimple(7))
+
+	require.Zero(t, counter.destroyed(), "with cleaning off, no epoch of the import source may be destroyed")
 }

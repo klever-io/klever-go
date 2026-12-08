@@ -13,7 +13,7 @@ import (
 	"github.com/urfave/cli"
 )
 
-// newStartupContext builds a cli context with the node's storage flags
+// newStartupContext builds a cli context with --keep-old-epochs-data
 // registered and the given command line parsed, the way the node sees them.
 func newStartupContext(t *testing.T, args ...string) *cli.Context {
 	t.Helper()
@@ -131,4 +131,49 @@ func TestApplyStartInEpochFlags_InvalidCheckpointFails(t *testing.T) {
 
 	require.ErrorIs(t, err, common.ErrInvalidEpochStartCheckpoint)
 	require.False(t, cfg.StartInEpoch)
+}
+
+func importDBConfig(cleanOldEpochsData bool) config.Config {
+	return config.Config{
+		ImportDbConfig: config.ImportDbConfig{
+			IsImportDBMode:     true,
+			ImportDBWorkingDir: "import-source",
+		},
+		StoragePruning: config.StoragePruningConfig{
+			Enabled:             true,
+			CleanOldEpochsData:  cleanOldEpochsData,
+			NumEpochsToKeep:     4,
+			NumActivePersisters: 2,
+		},
+	}
+}
+
+// The import source is opened with cleaning off by its own storage service
+// factory, so the node's StoragePruning stays as configured and its own
+// database keeps pruning during the import.
+func TestApplyCompatibleConfigs_ImportDBLeavesOldEpochsCleaningAsConfigured(t *testing.T) {
+	t.Parallel()
+
+	for _, cleanOldEpochsData := range []bool{true, false} {
+		cfg := importDBConfig(cleanOldEpochsData)
+
+		require.NoError(t, applyCompatibleConfigs(logger.GetOrCreate("test"), &cfg))
+
+		require.Equal(t, cleanOldEpochsData, cfg.StoragePruning.CleanOldEpochsData)
+		require.Equal(t, cfg.StoragePruning.NumEpochsToKeep, cfg.StoragePruning.NumActivePersisters)
+	}
+}
+
+func TestApplyCompatibleConfigs_OutsideImportDBKeepsTheConfig(t *testing.T) {
+	t.Parallel()
+
+	for _, cleanOldEpochsData := range []bool{true, false} {
+		cfg := importDBConfig(cleanOldEpochsData)
+		cfg.ImportDbConfig = config.ImportDbConfig{}
+
+		require.NoError(t, applyCompatibleConfigs(logger.GetOrCreate("test"), &cfg))
+
+		require.Equal(t, cleanOldEpochsData, cfg.StoragePruning.CleanOldEpochsData)
+		require.Equal(t, uint64(2), cfg.StoragePruning.NumActivePersisters)
+	}
 }

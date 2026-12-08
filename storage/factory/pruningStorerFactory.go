@@ -69,6 +69,33 @@ func NewStorageServiceFactory(
 	}, nil
 }
 
+// NewImportSourceStorageServiceFactory returns a storage service factory for the
+// database an import-db run reads from. The source is the input of the import,
+// so its storers are built with old-epoch cleaning off whatever the node's
+// StoragePruning says: the storage resolvers push the source's pruning storers
+// past the current epoch, and with cleaning on that would destroy the oldest
+// Epoch_* directories of the database being imported. The node's own storage
+// keeps the configured pruning, so the config is validated as configured and
+// cleaning is turned off on a copy.
+func NewImportSourceStorageServiceFactory(
+	config *config.Config,
+	pathManager storage.PathManagerHandler,
+	epochStartNotifier storage.EpochStartNotifier,
+	currentEpoch uint32,
+) (*StorageServiceFactory, error) {
+	if config == nil {
+		return nil, common.ErrNilConfig
+	}
+	if config.StoragePruning.NumEpochsToKeep < minimumNumberOfEpochsToKeep && config.StoragePruning.CleanOldEpochsData {
+		return nil, common.ErrInvalidNumberOfEpochsToSave
+	}
+
+	importSourceConfig := *config
+	importSourceConfig.StoragePruning.CleanOldEpochsData = false
+
+	return NewStorageServiceFactory(&importSourceConfig, pathManager, epochStartNotifier, currentEpoch)
+}
+
 // CreateForMeta will return the storage service which contains all storers needed for metachain
 func (psf *StorageServiceFactory) CreateForMeta() (retriever.StorageService, error) {
 	var txUnit *pruning.PruningStorer

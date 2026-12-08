@@ -580,11 +580,6 @@ func newStorageResolver(
 	currentEpoch uint32,
 	chanGracefullyClose chan endProcess.ArgEndProcess,
 ) (retriever.ResolversContainerFactory, error) {
-	pathManager, err := createPathManager(config.ImportDbConfig.ImportDBWorkingDir, string(coreData.ChainID))
-	if err != nil {
-		return nil, err
-	}
-
 	manualEpochStartNotifier := notifier.NewManualEpochStartNotifier()
 	defer func() {
 		// we need to call this after we wired all the notified components
@@ -592,19 +587,16 @@ func newStorageResolver(
 			manualEpochStartNotifier.NewEpoch(currentEpoch + 1)
 		}
 	}()
-	storageServiceCreator, err := storageFactory.NewStorageServiceFactory(
+
+	store, err := createImportSourceStore(
 		config,
-		pathManager,
+		config.ImportDbConfig.ImportDBWorkingDir,
+		string(coreData.ChainID),
 		manualEpochStartNotifier,
 		currentEpoch,
 	)
 	if err != nil {
 		return nil, err
-	}
-
-	store, errStore := storageServiceCreator.CreateForMeta()
-	if errStore != nil {
-		return nil, errStore
 	}
 
 	manualEpochStartNotifier.NewEpoch(currentEpoch + 1)
@@ -734,6 +726,34 @@ func newMetaInterceptorContainerFactory(
 	}
 
 	return interceptorContainerFactory, headerBlackList, nil
+}
+
+// createImportSourceStore opens the database an import-db run reads from, with
+// old-epoch cleaning off so the epochs the storage resolvers push never delete
+// anything from the source.
+func createImportSourceStore(
+	config *config.Config,
+	storageResolverImportPath string,
+	chainID string,
+	epochStartNotifier storage.EpochStartNotifier,
+	currentEpoch uint32,
+) (retriever.StorageService, error) {
+	pathManager, err := createPathManager(storageResolverImportPath, chainID)
+	if err != nil {
+		return nil, err
+	}
+
+	storageServiceCreator, err := storageFactory.NewImportSourceStorageServiceFactory(
+		config,
+		pathManager,
+		epochStartNotifier,
+		currentEpoch,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return storageServiceCreator.CreateForMeta()
 }
 
 func createPathManager(
