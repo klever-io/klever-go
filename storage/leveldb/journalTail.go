@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/syndtr/goleveldb/leveldb/util"
 )
@@ -23,20 +24,29 @@ const (
 	journalLastChunk   = 4
 )
 
+// journalSuffix ends the name of every journal file of a LevelDB database
+const journalSuffix = ".log"
+
 // errJournalDamaged signals a journal damaged before its last record
 var errJournalDamaged = errors.New("the journal is damaged before its last record")
 
 // journalsEndTorn checks every journal of the LevelDB database at path without writing to it. It
 // returns true when a journal ends in a record cut short, the way a crash or a power loss leaves it,
-// and an error when a journal is damaged anywhere before its last record.
+// and an error when a journal is damaged anywhere before its last record. The directory is listed
+// rather than matched with a pattern, so a path holding pattern characters such as [ is read as is.
 func journalsEndTorn(path string) (bool, error) {
-	journals, err := filepath.Glob(filepath.Join(path, "*.log"))
+	entries, err := os.ReadDir(path)
 	if err != nil {
 		return false, err
 	}
 
 	torn := false
-	for _, journal := range journals {
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), journalSuffix) {
+			continue
+		}
+
+		journal := filepath.Join(path, entry.Name())
 		data, errRead := os.ReadFile(journal) // #nosec G304 -- a journal of the database being opened
 		if errRead != nil {
 			return false, errRead
@@ -44,7 +54,7 @@ func journalsEndTorn(path string) (bool, error) {
 
 		endsTorn, errCheck := journalEndsTorn(data)
 		if errCheck != nil {
-			return false, fmt.Errorf("%w: %s", errCheck, filepath.Base(journal))
+			return false, fmt.Errorf("%w: %s", errCheck, entry.Name())
 		}
 		torn = torn || endsTorn
 	}

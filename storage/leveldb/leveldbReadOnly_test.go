@@ -1,9 +1,12 @@
 package leveldb_test
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/klever-io/klever-go/storage"
@@ -11,6 +14,7 @@ import (
 	"github.com/klever-io/klever-go/storage/storagetest"
 	"github.com/stretchr/testify/require"
 	goleveldb "github.com/syndtr/goleveldb/leveldb"
+	"github.com/syndtr/goleveldb/leveldb/journal"
 	"github.com/syndtr/goleveldb/leveldb/util"
 )
 
@@ -258,7 +262,7 @@ func TestReadOnlyDB_DamagedJournalRecordFailsTheOpen(t *testing.T) {
 
 	readOnly, err := leveldb.NewReadOnlyDB(dir, 10)
 	require.Nil(t, readOnly)
-	require.Error(t, err)
+	require.ErrorContains(t, err, journalDamagedText, "the journal check refuses it before goleveldb opens it")
 
 	storagetest.RequireDirUnchanged(t, before, dir, "a refused open changed the database files")
 }
@@ -317,6 +321,99 @@ func TestReadOnlyDB_DamagedJournalRecordWithATornTailFailsTheOpen(t *testing.T) 
 	journal = journal[:len(journal)-5]
 	journal[20] ^= 0xff
 	require.NoError(t, os.WriteFile(journalPath, journal, 0o600))
+	before := storagetest.SnapshotDir(t, dir)
+
+	db, err := leveldb.NewReadOnlyDB(dir, 10)
+	require.Nil(t, db)
+	require.Error(t, err)
+
+	storagetest.RequireDirUnchanged(t, before, dir, "a refused open changed the database files")
+}
+
+// journalDamagedText is the message of a journal damaged before its last record
+const journalDamagedText = "the journal is damaged before its last record"
+
+// rewriteJournal replaces the records of the journal at path with records, written the way goleveldb
+// writes them
+func rewriteJournal(t *testing.T, path string, records [][]byte) {
+	t.Helper()
+
+	file, err := os.Create(path) // #nosec G304 -- a journal under the test directory
+	require.NoError(t, err)
+	writer := journal.NewWriter(file)
+	for _, record := range records {
+		recordWriter, errNext := writer.Next()
+		require.NoError(t, errNext)
+		_, errWrite := recordWriter.Write(record)
+		require.NoError(t, errWrite)
+	}
+	require.NoError(t, writer.Close())
+	require.NoError(t, file.Close())
+}
+
+// readJournal returns the records of the journal at path
+func readJournal(t *testing.T, path string) [][]byte {
+	t.Helper()
+
+	file, err := os.Open(path) // #nosec G304 -- a journal under the test directory
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, file.Close())
+	}()
+
+	var records [][]byte
+	reader := journal.NewReader(file, nil, true, true)
+	for {
+		recordReader, errNext := reader.Next()
+		if errors.Is(errNext, io.EOF) {
+			return records
+		}
+		require.NoError(t, errNext)
+		record, errRead := io.ReadAll(recordReader)
+		require.NoError(t, errRead)
+		records = append(records, record)
+	}
+}
+
+// A journal record whose chunks are whole but whose batch cannot be decoded passes the journal check.
+// goleveldb refuses it only because the open is strict about the journal: otherwise the record would
+// be skipped and the source read as if it were whole.
+func TestReadOnlyDB_UndecodableJournalBatchFailsTheOpen(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	journalPath := writeJournalOnlyDB(t, dir, 10)
+	records := readJournal(t, journalPath)
+	require.Len(t, records, 10)
+	// a batch shorter than its 12-byte header
+	records[0] = []byte("bad")
+	rewriteJournal(t, journalPath, records)
+	before := storagetest.SnapshotDir(t, dir)
+
+	db, err := leveldb.NewReadOnlyDB(dir, 10)
+	require.Nil(t, db)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), journalDamagedText, "the journal chunks are whole")
+
+	storagetest.RequireDirUnchanged(t, before, dir, "a refused open changed the database files")
+}
+
+// A damaged manifest edit is refused: goleveldb would otherwise drop it and open the database with
+// an older view of its tables.
+func TestReadOnlyDB_DamagedManifestEditFailsTheOpen(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeSourceDB(t, dir, map[string]string{"key": "val"})
+	current, err := os.ReadFile(filepath.Join(dir, "CURRENT"))
+	require.NoError(t, err)
+	manifestPath := filepath.Join(dir, strings.TrimSpace(string(current)))
+	manifest, err := os.ReadFile(manifestPath) // #nosec G304 -- the manifest under the test directory
+	require.NoError(t, err)
+	// one more edit, a full chunk whose checksum does not match its payload
+	edit := []byte{0xde, 0xad, 0xbe, 0xef, 4, 0, 1, 'e', 'd', 'i', 't'}
+	require.Less(t, len(manifest)%(32*1024)+len(edit), 32*1024, "the edit fits in the last block")
+	require.NoError(t, os.WriteFile(manifestPath, append(manifest, edit...), 0o600))
 	before := storagetest.SnapshotDir(t, dir)
 
 	db, err := leveldb.NewReadOnlyDB(dir, 10)
