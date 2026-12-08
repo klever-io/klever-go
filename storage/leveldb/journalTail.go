@@ -67,29 +67,12 @@ func journalEndsTorn(data []byte) (bool, error) {
 			offset = blockEnd
 			continue
 		}
-		if allZero(data[offset:]) || offset+journalHeaderSize > size {
-			return true, nil
+		end, torn, err := checkJournalChunk(data, offset, blockEnd)
+		if torn || err != nil {
+			return torn, err
 		}
 
-		checksum := binary.LittleEndian.Uint32(data[offset : offset+4])
-		length := int(binary.LittleEndian.Uint16(data[offset+4 : offset+6]))
-		chunkType := data[offset+6]
-		end := offset + journalHeaderSize + length
-		if end > blockEnd {
-			return false, journalDamage(offset, "chunk length overflows block")
-		}
-		if end > size {
-			return true, nil
-		}
-		if checksum != util.NewCRC(data[offset+6:end]).Value() {
-			if end == size {
-				return true, nil
-			}
-			return false, journalDamage(offset, "checksum mismatch")
-		}
-
-		var err error
-		inRecord, err = nextJournalState(inRecord, chunkType)
+		inRecord, err = nextJournalState(inRecord, data[offset+6])
 		if err != nil {
 			return false, journalDamage(offset, err.Error())
 		}
@@ -97,6 +80,34 @@ func journalEndsTorn(data []byte) (bool, error) {
 	}
 
 	return inRecord, nil
+}
+
+// checkJournalChunk checks the chunk at offset, in the block that ends at blockEnd. It returns where
+// the chunk ends, true when the journal ends torn at this chunk, and an error when the chunk is
+// damaged and more data follows it.
+func checkJournalChunk(data []byte, offset int, blockEnd int) (int, bool, error) {
+	size := len(data)
+	if allZero(data[offset:]) || offset+journalHeaderSize > size {
+		return 0, true, nil
+	}
+
+	checksum := binary.LittleEndian.Uint32(data[offset : offset+4])
+	length := int(binary.LittleEndian.Uint16(data[offset+4 : offset+6]))
+	end := offset + journalHeaderSize + length
+	if end > blockEnd {
+		return 0, false, journalDamage(offset, "chunk length overflows block")
+	}
+	if end > size {
+		return 0, true, nil
+	}
+	if checksum != util.NewCRC(data[offset+6:end]).Value() {
+		if end == size {
+			return 0, true, nil
+		}
+		return 0, false, journalDamage(offset, "checksum mismatch")
+	}
+
+	return end, false, nil
 }
 
 // nextJournalState returns whether a record is still open after a chunk of chunkType

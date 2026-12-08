@@ -17,6 +17,9 @@ var _ storage.Persister = (*ReadOnlyDB)(nil)
 const (
 	currentFileName = "CURRENT"
 	lockFileName    = "LOCK"
+
+	// readOnlyPathErrFormat adds the path of the database to an error: the error, then the path
+	readOnlyPathErrFormat = "%w for read-only path %s"
 )
 
 // ReadOnlyDB is a LevelDB persister that only reads an existing database. It
@@ -57,7 +60,7 @@ func NewReadOnlyDB(path string, maxOpenFiles int) (*ReadOnlyDB, error) {
 
 	db, err := openLevelDBReadOnly(path, options)
 	if err != nil {
-		return nil, fmt.Errorf("%w for read-only path %s", err, path)
+		return nil, fmt.Errorf(readOnlyPathErrFormat, err, path)
 	}
 
 	return &ReadOnlyDB{
@@ -76,7 +79,7 @@ func readOnlyStrictness(path string) (opt.Strict, error) {
 
 	torn, err := journalsEndTorn(path)
 	if err != nil {
-		return 0, fmt.Errorf("%w for read-only path %s", err, path)
+		return 0, fmt.Errorf(readOnlyPathErrFormat, err, path)
 	}
 	if torn {
 		log.Warn("read-only open: a journal ends in a record cut short, that record is dropped", "path", path)
@@ -93,7 +96,7 @@ func readOnlyStrictness(path string) (opt.Strict, error) {
 func checkExistingLevelDB(path string) error {
 	info, err := os.Stat(path)
 	if err != nil {
-		return fmt.Errorf("%w for read-only path %s", err, path)
+		return fmt.Errorf(readOnlyPathErrFormat, err, path)
 	}
 	if !info.IsDir() {
 		return fmt.Errorf("read-only path %s is not a directory", path)
