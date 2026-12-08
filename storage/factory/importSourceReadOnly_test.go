@@ -292,3 +292,40 @@ func TestReadOnlyPersisterFactory_Create(t *testing.T) {
 		require.NotNil(t, persister)
 	})
 }
+
+// An epoch of the source past the start epoch that is on disk but cannot be opened read-only, when
+// the storage resolvers push the source to it, makes a lookup that misses report it: the import
+// stops as failed instead of ending as complete with the epochs after it never read.
+func TestImportSourceStore_UnreadableEpochPastTheStartIsReportedByMisses(t *testing.T) {
+	t.Parallel()
+
+	cfg := onDiskImportSourceConfig()
+	dbPath := t.TempDir()
+	writeImportSource(t, cfg, dbPath)
+	pathManager := newSourcePathManager(t, dbPath)
+	damagedEpoch := uint32(lastSourceEpoch - 1)
+	damagedPath := pathManager.PathForEpoch(damagedEpoch, cfg.Storages.BlocksStorage.DB.FilePath)
+	require.NoError(t, os.Remove(filepath.Join(damagedPath, "CURRENT")))
+	before := storagetest.SnapshotDir(t, dbPath)
+
+	sourceNotifier := notifier.NewManualEpochStartNotifier()
+	sourceFactory, err := NewImportSourceStorageServiceFactory(cfg, pathManager, sourceNotifier, 0)
+	require.NoError(t, err)
+	store, err := sourceFactory.CreateForMeta()
+	require.NoError(t, err, "the start epoch window is readable")
+
+	for epoch := uint32(1); epoch <= lastSourceEpoch; epoch++ {
+		sourceNotifier.NewEpoch(epoch)
+	}
+
+	blockUnit := store.GetStorer(retriever.BlockUnit)
+	_, err = blockUnit.SearchFirst(blockKey(damagedEpoch))
+	require.ErrorIs(t, err, storage.ErrImportSourceUnreadable)
+	require.ErrorContains(t, err, damagedPath)
+	got, err := blockUnit.SearchFirst(blockKey(lastSourceEpoch))
+	require.NoError(t, err, "an epoch after the damaged one is still read")
+	require.Equal(t, []byte("block"), got)
+	require.NoError(t, store.CloseAll())
+
+	storagetest.RequireDirUnchanged(t, before, dbPath, "a failed epoch open changed the import source")
+}

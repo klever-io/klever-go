@@ -9,6 +9,8 @@ import (
 	logger "github.com/klever-io/klever-go-logger"
 	"github.com/klever-io/klever-go/common"
 	"github.com/klever-io/klever-go/config"
+	"github.com/klever-io/klever-go/core"
+	"github.com/klever-io/klever-go/data/endProcess"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli"
 )
@@ -176,4 +178,15 @@ func TestApplyCompatibleConfigs_OutsideImportDBKeepsTheConfig(t *testing.T) {
 		require.Equal(t, cleanOldEpochsData, cfg.StoragePruning.CleanOldEpochsData)
 		require.Equal(t, uint64(2), cfg.StoragePruning.NumActivePersisters)
 	}
+}
+
+// A failed import makes the node return an error, so it exits non-zero; any other stop does not.
+func TestErrorForStopReason(t *testing.T) {
+	t.Parallel()
+
+	err := errorForStopReason(endProcess.ArgEndProcess{Reason: core.ImportFailed, Description: "Epoch_3 damaged"})
+	require.ErrorContains(t, err, "Epoch_3 damaged")
+
+	require.NoError(t, errorForStopReason(endProcess.ArgEndProcess{Reason: core.ImportComplete}))
+	require.NoError(t, errorForStopReason(endProcess.ArgEndProcess{}))
 }

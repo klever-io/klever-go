@@ -8,6 +8,7 @@ import (
 	"github.com/klever-io/klever-go/common/mock"
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/data/endProcess"
+	"github.com/klever-io/klever-go/storage"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -49,7 +50,7 @@ func TestStorageResolver_signalGracefullyClose(t *testing.T) {
 
 	startTime := time.Now()
 	endTime := time.Now()
-	sr.signalGracefullyClose()
+	sr.signalGracefullyClose(nil)
 	endArg := endProcess.ArgEndProcess{}
 
 	select {
@@ -83,7 +84,7 @@ func TestStorageResolver_signalGracefullyCloseCanNotWriteOnChanShouldNotPanic(t 
 		},
 	}
 
-	sr.signalGracefullyClose()
+	sr.signalGracefullyClose(nil)
 
 	time.Sleep(time.Second)
 }
@@ -108,8 +109,35 @@ func TestStorageResolver_signalGracefullyCloseDoubleSignalShouldNotPanic(t *test
 		},
 	}
 
-	sr.signalGracefullyClose()
-	sr.signalGracefullyClose()
+	sr.signalGracefullyClose(nil)
+	sr.signalGracefullyClose(nil)
 
 	time.Sleep(time.Second)
+}
+
+// A lookup that failed because an import source epoch could not be opened ends the import as failed.
+func TestStorageResolver_signalGracefullyCloseWithUnreadableSourceSignalsImportFailed(t *testing.T) {
+	t.Parallel()
+
+	chanClose := make(chan endProcess.ArgEndProcess, 1)
+	sr := &storageResolver{
+		chanGracefullyClose: chanClose,
+		manualEpochStartNotifier: &mock.ManualEpochStartNotifierStub{
+			CurrentEpochCalled: func() uint32 {
+				return 3
+			},
+		},
+	}
+
+	cause := fmt.Errorf("%w - SearchFirst: %w", storage.ErrKeyNotFound,
+		fmt.Errorf("%w: Epoch_3/BlocksStorage: damaged", storage.ErrImportSourceUnreadable))
+	sr.signalGracefullyClose(cause)
+
+	select {
+	case endArg := <-chanClose:
+		assert.Equal(t, core.ImportFailed, endArg.Reason)
+		assert.Contains(t, endArg.Description, "Epoch_3/BlocksStorage")
+	case <-time.After(timeout):
+		assert.Fail(t, "timeout. Should have written on the output chan")
+	}
 }

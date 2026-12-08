@@ -110,6 +110,9 @@ const InvalidMessageBlacklistDuration = time.Second * 3600
 // ImportComplete signals that a node restart will be done because the import did complete
 const ImportComplete = "importComplete"
 
+// ImportFailed signals that the import stopped because the import source could not be read
+const ImportFailed = "importFailed"
+
 // MaxUserNameLength represents the maximum number of bytes a UserName can have
 const MaxUserNameLength = 32
 

@@ -2,6 +2,7 @@ package pruning_test
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 
@@ -115,4 +116,65 @@ func TestPruningStorer_FailedBloomFilterClosesTheEpochsAlreadyOpened(t *testing.
 			require.False(t, persister.destroyed, "pruning enabled %v: an epoch opened before the failure is destroyed", pruningEnabled)
 		}
 	}
+}
+
+// newStorerFailingLaterOpens returns a storer whose epoch opens fail with errOpen once it is built
+func newStorerFailingLaterOpens(t *testing.T, errOpen error) *pruning.PruningStorer {
+	t.Helper()
+
+	failOpens := false
+	args := getDefaultArgs()
+	args.PersisterFactory = &mock.PersisterFactoryStub{
+		CreateCalled: func(path string) (storage.Persister, error) {
+			if failOpens {
+				return nil, errOpen
+			}
+
+			return memorydb.New(), nil
+		},
+	}
+
+	ps, err := pruning.NewPruningStorer(args)
+	require.NoError(t, err)
+	failOpens = true
+
+	return ps
+}
+
+// An import source epoch that is on disk but cannot be opened when the epoch changes is reported by
+// every later miss, so the import stops as failed instead of looking like the end of the data.
+func TestPruningStorer_UnreadableImportSourceEpochIsReportedByMisses(t *testing.T) {
+	t.Parallel()
+
+	errUnreadable := fmt.Errorf("%w: Epoch_1/id: damaged", storage.ErrImportSourceUnreadable)
+	ps := newStorerFailingLaterOpens(t, errUnreadable)
+	require.NoError(t, ps.Put([]byte("present"), []byte("value")))
+
+	require.ErrorIs(t, ps.ChangeEpochSimple(1), storage.ErrImportSourceUnreadable)
+
+	_, err := ps.SearchFirst([]byte("missing"))
+	require.ErrorIs(t, err, storage.ErrKeyNotFound)
+	require.ErrorIs(t, err, storage.ErrImportSourceUnreadable)
+	_, err = ps.Get([]byte("missing"))
+	require.ErrorIs(t, err, storage.ErrImportSourceUnreadable)
+
+	got, err := ps.SearchFirst([]byte("present"))
+	require.NoError(t, err, "a key that is found is still returned")
+	require.Equal(t, []byte("value"), got)
+	require.NoError(t, ps.Close())
+}
+
+// Any other failure to open an epoch keeps a miss a plain key-not-found.
+func TestPruningStorer_OtherEpochOpenFailureLeavesMissesUnchanged(t *testing.T) {
+	t.Parallel()
+
+	ps := newStorerFailingLaterOpens(t, errors.New("disk full"))
+	require.Error(t, ps.ChangeEpochSimple(1))
+
+	_, err := ps.SearchFirst([]byte("missing"))
+	require.ErrorIs(t, err, storage.ErrKeyNotFound)
+	require.NotErrorIs(t, err, storage.ErrImportSourceUnreadable)
+	_, err = ps.Get([]byte("missing"))
+	require.NotErrorIs(t, err, storage.ErrImportSourceUnreadable)
+	require.NoError(t, ps.Close())
 }

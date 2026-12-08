@@ -1113,6 +1113,16 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		log.LogIfError(err)
 	}
 
+	return errorForStopReason(sig)
+}
+
+// errorForStopReason turns a failed import into an error, so the node exits with a non-zero code
+// instead of looking like an import that completed
+func errorForStopReason(sig endProcess.ArgEndProcess) error {
+	if sig.Reason == core.ImportFailed {
+		return fmt.Errorf("%s: %s", sig.Reason, sig.Description)
+	}
+
 	return nil
 }
 

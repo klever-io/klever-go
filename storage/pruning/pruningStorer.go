@@ -71,6 +71,7 @@ type PruningStorer struct {
 	epochForPutOperation  uint32
 	cleanOldEpochsData    bool
 	pruningEnabled        bool
+	unreadableEpochErr    error
 }
 
 // NewPruningStorer will return a new instance of PruningStorer without sharded directories' naming scheme
@@ -366,8 +367,8 @@ func (ps *PruningStorer) Get(key []byte) ([]byte, error) {
 		ps.lock.RUnlock()
 
 		if !found {
-			return nil, fmt.Errorf("key %s not found in %s",
-				hex.EncodeToString(key), ps.identifier)
+			return nil, ps.withUnreadableEpochErr(fmt.Errorf("key %s not found in %s",
+				hex.EncodeToString(key), ps.identifier))
 		}
 	}
 
@@ -492,12 +493,41 @@ func (ps *PruningStorer) SearchFirst(key []byte) ([]byte, error) {
 		}
 	}
 
-	return nil, fmt.Errorf("%w - SearchFirst, unit = %s, key = %s, num active persisters = %d",
+	return nil, ps.withUnreadableEpochErrLocked(fmt.Errorf("%w - SearchFirst, unit = %s, key = %s, num active persisters = %d",
 		storage.ErrKeyNotFound,
 		ps.identifier,
 		hex.EncodeToString(key),
 		len(ps.activePersisters),
-	)
+	))
+}
+
+// recordUnreadableEpoch keeps the error of an import source epoch that is on disk but could not be
+// opened, so a lookup that misses reports it instead of looking like the end of the data
+func (ps *PruningStorer) recordUnreadableEpoch(err error) {
+	if !errors.Is(err, storage.ErrImportSourceUnreadable) {
+		return
+	}
+
+	ps.lock.Lock()
+	if ps.unreadableEpochErr == nil {
+		ps.unreadableEpochErr = err
+	}
+	ps.lock.Unlock()
+}
+
+func (ps *PruningStorer) withUnreadableEpochErr(err error) error {
+	ps.lock.RLock()
+	defer ps.lock.RUnlock()
+
+	return ps.withUnreadableEpochErrLocked(err)
+}
+
+func (ps *PruningStorer) withUnreadableEpochErrLocked(err error) error {
+	if ps.unreadableEpochErr == nil {
+		return err
+	}
+
+	return fmt.Errorf("%w: %w", err, ps.unreadableEpochErr)
 }
 
 // Has checks if the key is in the Unit.
@@ -754,6 +784,7 @@ func (ps *PruningStorer) changeEpoch(header data.HeaderHandler) error {
 	db, err := ps.persisterFactory.Create(filePath)
 	if err != nil {
 		log.Warn("change epoch", "persister", ps.identifier, "error", err.Error())
+		ps.recordUnreadableEpoch(err)
 		return err
 	}
 
@@ -863,6 +894,7 @@ func (ps *PruningStorer) changeEpochWithExisting(epoch uint32) error {
 		if p.getIsClosed() {
 			_, err = ps.persisterFactory.Create(p.path)
 			if err != nil {
+				ps.recordUnreadableEpoch(err)
 				return err
 			}
 		}
@@ -895,6 +927,7 @@ func (ps *PruningStorer) extendActivePersisters(from uint32, to uint32) error {
 		if p.getIsClosed() {
 			_, err := ps.persisterFactory.Create(p.path)
 			if err != nil {
+				ps.recordUnreadableEpoch(err)
 				return err
 			}
 			reOpenedPersisters = append(reOpenedPersisters, p)

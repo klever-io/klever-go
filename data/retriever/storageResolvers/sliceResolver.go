@@ -76,7 +76,7 @@ func NewSliceResolver(arg ArgSliceResolver) (*sliceResolver, error) {
 func (sliceRes *sliceResolver) RequestDataFromHash(hash []byte, _ uint32) error {
 	mb, err := sliceRes.storage.Get(hash)
 	if err != nil {
-		sliceRes.signalGracefullyClose()
+		sliceRes.signalGracefullyClose(err)
 
 		return err
 	}
@@ -126,7 +126,7 @@ func (sliceRes *sliceResolver) RequestDataFromHashArray(hashes [][]byte, _ uint3
 	if errFetch != nil {
 		errFetch = fmt.Errorf("resolveMbRequestByHashArray last error %w from %d encountered errors", errFetch, errorsFound)
 
-		sliceRes.signalGracefullyClose()
+		sliceRes.signalGracefullyClose(errFetch)
 	}
 
 	return errFetch

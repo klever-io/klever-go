@@ -56,7 +56,12 @@ func openReadOnlyLevelDB(path string, maxOpenFiles int) (storage.Persister, erro
 		return nil, fmt.Errorf("%w for read-only path %s", err, path)
 	}
 
-	return leveldb.NewReadOnlyDB(path, maxOpenFiles)
+	db, err := leveldb.NewReadOnlyDB(path, maxOpenFiles)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: %w", storage.ErrImportSourceUnreadable, path, err)
+	}
+
+	return db, nil
 }
 
 // CreateDisabled returns a new disabled persister

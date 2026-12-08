@@ -109,3 +109,6 @@ var ErrDBIsClosed = errors.New("DB is closed")
 
 // ErrReadOnlyPersister signals a write or a destroy refused by a persister opened read-only
 var ErrReadOnlyPersister = errors.New("the persister is read-only")
+
+// ErrImportSourceUnreadable signals an import source database that is on disk but cannot be opened read-only
+var ErrImportSourceUnreadable = errors.New("the import source database is on disk but cannot be opened read-only")
