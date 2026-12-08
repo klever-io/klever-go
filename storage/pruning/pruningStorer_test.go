@@ -1194,3 +1194,47 @@ func TestPruningStorer_OtherEpochOpenFailureLeavesMissesUnchanged(t *testing.T) 
 	require.NotErrorIs(t, err, storage.ErrImportSourceUnreadable)
 	require.NoError(t, ps.Close())
 }
+
+// A read that fails on an open import source database is reported by a miss in every persister,
+// so the import stops as failed; a plain error from a persister is not.
+func TestPruningStorer_FailedSourceReadIsReportedByMisses(t *testing.T) {
+	t.Parallel()
+
+	errRead := fmt.Errorf("%w: Epoch_0/id: file missing", storage.ErrImportSourceUnreadable)
+	for _, tc := range []struct {
+		name       string
+		errGet     error
+		unreadable bool
+	}{
+		{name: "failed source read", errGet: errRead, unreadable: true},
+		{name: "other error", errGet: errors.New("closed")},
+	} {
+		args := getDefaultArgs()
+		args.PersisterFactory = &mock.PersisterFactoryStub{
+			CreateCalled: func(path string) (storage.Persister, error) {
+				return &failingGetPersister{Persister: memorydb.New(), errGet: tc.errGet}, nil
+			},
+		}
+		ps, err := pruning.NewPruningStorer(args)
+		require.NoError(t, err)
+
+		_, errSearch := ps.SearchFirst([]byte("key"))
+		require.ErrorIs(t, errSearch, storage.ErrKeyNotFound, tc.name)
+		_, errGet := ps.Get([]byte("key"))
+		_, errFromEpoch := ps.GetFromEpoch([]byte("key"), 0)
+		for _, errLookup := range []error{errSearch, errGet, errFromEpoch} {
+			require.Equal(t, tc.unreadable, errors.Is(errLookup, storage.ErrImportSourceUnreadable), "%s: %v", tc.name, errLookup)
+		}
+		require.NoError(t, ps.Close())
+	}
+}
+
+// failingGetPersister fails every Get with errGet.
+type failingGetPersister struct {
+	storage.Persister
+	errGet error
+}
+
+func (fgp *failingGetPersister) Get(_ []byte) ([]byte, error) {
+	return nil, fgp.errGet
+}

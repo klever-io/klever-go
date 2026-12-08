@@ -5,11 +5,16 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/klever-io/klever-go/common"
 	"github.com/klever-io/klever-go/common/mock"
 	"github.com/klever-io/klever-go/config"
+	"github.com/klever-io/klever-go/core"
+	"github.com/klever-io/klever-go/core/partitioning"
+	"github.com/klever-io/klever-go/data/endProcess"
 	"github.com/klever-io/klever-go/data/retriever"
+	"github.com/klever-io/klever-go/data/retriever/storageResolvers"
 	"github.com/klever-io/klever-go/eventNotifier/notifier"
 	"github.com/klever-io/klever-go/storage"
 	"github.com/klever-io/klever-go/storage/leveldb"
@@ -17,6 +22,8 @@ import (
 	"github.com/klever-io/klever-go/storage/storageUnit"
 	"github.com/klever-io/klever-go/storage/storagetest"
 	"github.com/stretchr/testify/require"
+	goleveldb "github.com/syndtr/goleveldb/leveldb"
+	"github.com/syndtr/goleveldb/leveldb/util"
 )
 
 func newStorageServiceFactoryForPruning(t *testing.T, cleanOldEpochsData bool) *StorageServiceFactory {
@@ -509,4 +516,63 @@ func TestImportSourceStore_StaticUnit(t *testing.T) {
 		require.Nil(t, unit)
 		require.Error(t, err)
 	})
+}
+
+// A source epoch whose table file is missing opens, since a read-only open does not check the tables
+// the manifest names. The header lookup that needs the table then ends the import as failed, not as
+// complete, and the source stays as it was.
+func TestImportSourceStore_FailedReadAfterOpenEndsTheImportAsFailed(t *testing.T) {
+	t.Parallel()
+
+	cfg := onDiskImportSourceConfig()
+	dbPath := t.TempDir()
+	writeImportSource(t, cfg, dbPath)
+	pathManager := newSourcePathManager(t, dbPath)
+	damagedEpoch := uint32(lastSourceEpoch - 2)
+	damagedPath := pathManager.PathForEpoch(damagedEpoch, cfg.Storages.BlocksStorage.DB.FilePath)
+	compacted, err := goleveldb.OpenFile(damagedPath, nil)
+	require.NoError(t, err)
+	require.NoError(t, compacted.CompactRange(util.Range{}))
+	require.NoError(t, compacted.Close())
+	tables, err := filepath.Glob(filepath.Join(damagedPath, "*.ldb"))
+	require.NoError(t, err)
+	require.NotEmpty(t, tables)
+	for _, table := range tables {
+		require.NoError(t, os.Remove(table))
+	}
+	before := storagetest.SnapshotDir(t, dbPath)
+
+	sourceNotifier := notifier.NewManualEpochStartNotifier()
+	sourceFactory, err := NewImportSourceStorageServiceFactory(cfg, pathManager, sourceNotifier, damagedEpoch)
+	require.NoError(t, err)
+	store, err := sourceFactory.CreateForMeta()
+	require.NoError(t, err, "a missing table is not seen by the read-only open")
+
+	marshalizer := &mock.MarshalizerMock{}
+	dataPacker, err := partitioning.NewSimpleDataPacker(marshalizer)
+	require.NoError(t, err)
+	chanClose := make(chan endProcess.ArgEndProcess, 1)
+	hdrResolver, err := storageResolvers.NewHeaderResolver(storageResolvers.ArgHeaderResolver{
+		Messenger:                &mock.MessageHandlerStub{},
+		NonceConverter:           &mock.Uint64ByteSliceConverterMock{},
+		HdrStorage:               store.GetStorer(retriever.BlockUnit),
+		HeadersNoncesStorage:     store.GetStorer(retriever.HdrNonceHashDataUnit),
+		ManualEpochStartNotifier: sourceNotifier,
+		ChanGracefullyClose:      chanClose,
+		DataPacker:               dataPacker,
+	})
+	require.NoError(t, err)
+
+	err = hdrResolver.RequestDataFromHash(blockKey(damagedEpoch), damagedEpoch)
+	require.ErrorIs(t, err, storage.ErrImportSourceUnreadable)
+	select {
+	case argClose := <-chanClose:
+		require.Equal(t, core.ImportFailed, argClose.Reason)
+		require.Contains(t, argClose.Description, damagedPath)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "the import was not ended")
+	}
+	require.NoError(t, store.CloseAll())
+
+	storagetest.RequireDirUnchanged(t, before, dbPath, "a failed read changed the import source")
 }

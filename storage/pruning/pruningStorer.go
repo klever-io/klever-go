@@ -347,12 +347,14 @@ func (ps *PruningStorer) Get(key []byte) ([]byte, error) {
 		// not found in cache
 		// search it in active persisters
 		found := false
+		var errRead error
 		ps.lock.RLock()
 		// #nosec G115
 		for idx := uint32(0); (idx < ps.numOfActivePersisters) && (idx < uint32(len(ps.activePersisters))); idx++ {
 			if ps.bloomFilter == nil || ps.bloomFilter.MayContain(key) {
 				v, err = ps.activePersisters[idx].persister.Get(key)
 				if err != nil {
+					errRead = keepUnreadableSourceErr(errRead, err)
 					continue
 				}
 
@@ -370,8 +372,8 @@ func (ps *PruningStorer) Get(key []byte) ([]byte, error) {
 		ps.lock.RUnlock()
 
 		if !found {
-			return nil, ps.withUnreadableEpochErr(fmt.Errorf(keyNotFoundFormat,
-				hex.EncodeToString(key), ps.identifier))
+			return nil, ps.withUnreadableEpochErr(withCause(fmt.Errorf(keyNotFoundFormat,
+				hex.EncodeToString(key), ps.identifier), errRead))
 		}
 	}
 
@@ -431,8 +433,8 @@ func (ps *PruningStorer) GetFromEpoch(key []byte, epoch uint32) ([]byte, error) 
 		"key", key,
 		"error", err.Error())
 
-	return nil, fmt.Errorf(keyNotFoundFormat,
-		hex.EncodeToString(key), ps.identifier)
+	return nil, withCause(fmt.Errorf(keyNotFoundFormat,
+		hex.EncodeToString(key), ps.identifier), keepUnreadableSourceErr(nil, err))
 
 }
 
@@ -486,6 +488,7 @@ func (ps *PruningStorer) SearchFirst(key []byte) ([]byte, error) {
 
 	var res []byte
 	var err error
+	var errRead error
 
 	ps.lock.RLock()
 	defer ps.lock.RUnlock()
@@ -494,14 +497,34 @@ func (ps *PruningStorer) SearchFirst(key []byte) ([]byte, error) {
 		if err == nil {
 			return res, nil
 		}
+		errRead = keepUnreadableSourceErr(errRead, err)
 	}
 
-	return nil, ps.withUnreadableEpochErrLocked(fmt.Errorf("%w - SearchFirst, unit = %s, key = %s, num active persisters = %d",
+	return nil, ps.withUnreadableEpochErrLocked(withCause(fmt.Errorf("%w - SearchFirst, unit = %s, key = %s, num active persisters = %d",
 		storage.ErrKeyNotFound,
 		ps.identifier,
 		hex.EncodeToString(key),
 		len(ps.activePersisters),
-	))
+	), errRead))
+}
+
+// keepUnreadableSourceErr returns kept, or err when nothing is kept yet and err reports an import
+// source that could not be read. A miss in every persister then still reports the failed read.
+func keepUnreadableSourceErr(kept error, err error) error {
+	if kept == nil && errors.Is(err, storage.ErrImportSourceUnreadable) {
+		return err
+	}
+
+	return kept
+}
+
+// withCause adds cause to err, when there is one
+func withCause(err error, cause error) error {
+	if cause == nil {
+		return err
+	}
+
+	return fmt.Errorf("%w: %w", err, cause)
 }
 
 // recordUnreadableEpoch keeps the error of an import source epoch that is on disk but could not be
@@ -526,11 +549,7 @@ func (ps *PruningStorer) withUnreadableEpochErr(err error) error {
 }
 
 func (ps *PruningStorer) withUnreadableEpochErrLocked(err error) error {
-	if ps.unreadableEpochErr == nil {
-		return err
-	}
-
-	return fmt.Errorf("%w: %w", err, ps.unreadableEpochErr)
+	return withCause(err, ps.unreadableEpochErr)
 }
 
 // Has checks if the key is in the Unit.

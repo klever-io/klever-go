@@ -1,6 +1,7 @@
 package leveldb_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,6 +10,8 @@ import (
 	"github.com/klever-io/klever-go/storage/leveldb"
 	"github.com/klever-io/klever-go/storage/storagetest"
 	"github.com/stretchr/testify/require"
+	goleveldb "github.com/syndtr/goleveldb/leveldb"
+	"github.com/syndtr/goleveldb/leveldb/util"
 )
 
 // writeSourceDB creates a LevelDB database at dir holding the given pairs and closes it.
@@ -181,4 +184,80 @@ func TestReadOnlyDB_IsInterfaceNil(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, db.IsInterfaceNil())
 	require.NoError(t, db.Close())
+}
+
+// writeCompactedSourceDB creates a LevelDB database at dir whose pairs are in a table file, not
+// only in the journal, and closes it.
+func writeCompactedSourceDB(t *testing.T, dir string, pairs map[string]string) {
+	t.Helper()
+
+	db, err := goleveldb.OpenFile(dir, nil)
+	require.NoError(t, err)
+	for key, value := range pairs {
+		require.NoError(t, db.Put([]byte(key), []byte(value), nil))
+	}
+	require.NoError(t, db.CompactRange(util.Range{}))
+	require.NoError(t, db.Close())
+}
+
+// A table the manifest names but that is missing is not checked by a read-only open. The open
+// succeeds, and a lookup that needs the table reports the source as unreadable, not as a miss.
+func TestReadOnlyDB_MissingTableFailsLookupsAsUnreadable(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeCompactedSourceDB(t, dir, map[string]string{"key": "val"})
+	tables, err := filepath.Glob(filepath.Join(dir, "*.ldb"))
+	require.NoError(t, err)
+	require.NotEmpty(t, tables, "the pairs were written to a table file")
+	for _, table := range tables {
+		require.NoError(t, os.Remove(table))
+	}
+	before := storagetest.SnapshotDir(t, dir)
+
+	db, err := leveldb.NewReadOnlyDB(dir, 10)
+	require.NoError(t, err)
+
+	_, err = db.Get([]byte("key"))
+	require.ErrorIs(t, err, storage.ErrImportSourceUnreadable)
+	require.ErrorContains(t, err, dir)
+	require.ErrorIs(t, db.Has([]byte("key")), storage.ErrImportSourceUnreadable)
+	require.NoError(t, db.Close())
+
+	storagetest.RequireDirUnchanged(t, before, dir, "a failed read changed the database files")
+}
+
+// A damaged journal record is refused on a read-only open instead of being skipped while the journal
+// is replayed in memory, even with CURRENT and LOCK present.
+func TestReadOnlyDB_DamagedJournalRecordFailsTheOpen(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	db, err := goleveldb.OpenFile(dir, nil)
+	require.NoError(t, err)
+	for i := 0; i < 10; i++ {
+		require.NoError(t, db.Put([]byte(fmt.Sprintf("key%d", i)), []byte("val"), nil))
+	}
+	require.NoError(t, db.Close())
+
+	journals, err := filepath.Glob(filepath.Join(dir, "*.log"))
+	require.NoError(t, err)
+	require.Len(t, journals, 1, "the pairs are only in the journal")
+	journal, err := os.ReadFile(journals[0])
+	require.NoError(t, err)
+	require.Greater(t, len(journal), 40)
+	// flip a byte inside the payload of the first record, past its 7-byte chunk header
+	journal[20] ^= 0xff
+	require.NoError(t, os.WriteFile(journals[0], journal, 0o600))
+	for _, name := range []string{"CURRENT", "LOCK"} {
+		_, err = os.Stat(filepath.Join(dir, name))
+		require.NoError(t, err, "%s is present", name)
+	}
+	before := storagetest.SnapshotDir(t, dir)
+
+	readOnly, err := leveldb.NewReadOnlyDB(dir, 10)
+	require.Nil(t, readOnly)
+	require.Error(t, err)
+
+	storagetest.RequireDirUnchanged(t, before, dir, "a refused open changed the database files")
 }

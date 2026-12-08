@@ -47,6 +47,10 @@ func NewReadOnlyDB(path string, maxOpenFiles int) (*ReadOnlyDB, error) {
 		OpenFilesCacheCapacity: maxOpenFiles,
 		ReadOnly:               true,
 		ErrorIfMissing:         true,
+		// refuse a damaged journal record or manifest edit instead of skipping it
+		// while the journal is replayed in memory: skipping it would expose an
+		// incomplete source as if it were whole
+		Strict: opt.DefaultStrict | opt.StrictManifest | opt.StrictJournal,
 	}
 
 	db, err := openLevelDBReadOnly(path, options)
@@ -122,17 +126,23 @@ func (s *ReadOnlyDB) Get(key []byte) ([]byte, error) {
 		return nil, storage.ErrKeyNotFound
 	}
 	if err != nil {
-		return nil, err
+		return nil, s.readFailure(err)
 	}
 
 	return data, nil
+}
+
+// readFailure marks a read that failed on an open source database, for example on a table the
+// manifest names but that is missing, so the import stops as failed instead of treating it as a miss
+func (s *ReadOnlyDB) readFailure(err error) error {
+	return fmt.Errorf("%w: %s: %w", storage.ErrImportSourceUnreadable, s.path, err)
 }
 
 // Has returns nil if the given key is present in the database
 func (s *ReadOnlyDB) Has(key []byte) error {
 	has, err := s.db.Has(key, nil)
 	if err != nil {
-		return err
+		return s.readFailure(err)
 	}
 	if has {
 		return nil

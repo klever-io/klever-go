@@ -2,6 +2,7 @@ package storageResolvers
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/core/partitioning"
 	"github.com/klever-io/klever-go/data/endProcess"
+	"github.com/klever-io/klever-go/storage"
 	"github.com/klever-io/klever-go/tools/check"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -354,4 +356,30 @@ func TestHeaderResolver_RequestDataFromEpochShouldWork(t *testing.T) {
 	assert.Nil(t, err)
 	assert.True(t, newEpochCalled)
 	assert.True(t, sendCalled)
+}
+
+// A header lookup that fails because the import source could not be read ends the import as failed.
+func TestHeaderResolver_RequestDataFromHashUnreadableSourceSignalsImportFailed(t *testing.T) {
+	t.Parallel()
+
+	errRead := fmt.Errorf("%w - SearchFirst: %w", storage.ErrKeyNotFound,
+		fmt.Errorf("%w: Epoch_2/BlockStorage: file missing", storage.ErrImportSourceUnreadable))
+	arg := createMockHeaderResolverArg()
+	arg.HdrStorage = &mock.StorerStub{
+		SearchFirstCalled: func(key []byte) ([]byte, error) {
+			return nil, errRead
+		},
+	}
+	arg.ChanGracefullyClose = make(chan endProcess.ArgEndProcess, 1)
+	hdRes, _ := NewHeaderResolver(arg)
+
+	err := hdRes.RequestDataFromHash([]byte("hash"), 0)
+	require.ErrorIs(t, err, storage.ErrImportSourceUnreadable)
+
+	select {
+	case argClose := <-arg.ChanGracefullyClose:
+		assert.Equal(t, core.ImportFailed, argClose.Reason)
+	case <-time.After(timeout):
+		assert.Fail(t, "did not write on end chan")
+	}
 }
