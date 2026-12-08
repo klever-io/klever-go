@@ -71,7 +71,7 @@ func (sr *storageResolver) asyncCallGracefullyClose(cause error) {
 	if errors.Is(cause, storage.ErrImportSourceUnreadable) {
 		argEndProcess = endProcess.ArgEndProcess{
 			Reason:      core.ImportFailed,
-			Description: fmt.Sprintf("import stopped at epoch %d: %s", crtEpoch, cause.Error()),
+			Description: "import stopped: " + cause.Error(),
 		}
 	}
 

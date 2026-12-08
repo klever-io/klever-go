@@ -3,6 +3,7 @@ package factory
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/klever-io/klever-go/config"
@@ -73,6 +74,22 @@ func TestReadOnlyPersisterFactory_Create(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []byte("val"), got)
 		require.NoError(t, persister.Close())
+	})
+	t.Run("a path that cannot be checked is reported as unreadable", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows reports a path under a file as missing")
+		}
+
+		root := t.TempDir()
+		epochDir := filepath.Join(root, "Epoch_7")
+		require.NoError(t, os.WriteFile(epochDir, []byte("not a directory"), 0o600))
+		path := filepath.Join(epochDir, "BlockStorage")
+
+		persister, err := NewReadOnlyPersisterFactory(config.DBConfig{Type: string(storageUnit.LvlDBSerial), MaxOpenFiles: 10}).Create(path)
+		require.Nil(t, persister)
+		require.ErrorIs(t, err, storage.ErrImportSourceUnreadable)
+		require.ErrorContains(t, err, path)
 	})
 	t.Run("memory database for tests", func(t *testing.T) {
 		t.Parallel()

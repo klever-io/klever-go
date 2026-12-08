@@ -116,6 +116,8 @@ func TestStorageResolver_signalGracefullyCloseDoubleSignalShouldNotPanic(t *test
 }
 
 // A lookup that failed because an import source epoch could not be opened ends the import as failed.
+// The description names the epoch from the cause, not the current epoch, which the header resolver
+// has already pushed past the damaged one.
 func TestStorageResolver_signalGracefullyCloseWithUnreadableSourceSignalsImportFailed(t *testing.T) {
 	t.Parallel()
 
@@ -124,7 +126,7 @@ func TestStorageResolver_signalGracefullyCloseWithUnreadableSourceSignalsImportF
 		chanGracefullyClose: chanClose,
 		manualEpochStartNotifier: &mock.ManualEpochStartNotifierStub{
 			CurrentEpochCalled: func() uint32 {
-				return 3
+				return 5
 			},
 		},
 	}
@@ -137,6 +139,7 @@ func TestStorageResolver_signalGracefullyCloseWithUnreadableSourceSignalsImportF
 	case endArg := <-chanClose:
 		assert.Equal(t, core.ImportFailed, endArg.Reason)
 		assert.Contains(t, endArg.Description, "Epoch_3/BlocksStorage")
+		assert.NotContains(t, endArg.Description, "5")
 	case <-time.After(timeout):
 		assert.Fail(t, "timeout. Should have written on the output chan")
 	}
