@@ -91,6 +91,14 @@ func TestReadOnlyPersisterFactory_Create(t *testing.T) {
 		require.ErrorIs(t, err, storage.ErrImportSourceUnreadable)
 		require.ErrorContains(t, err, "check of "+path)
 	})
+	t.Run("an invalid max open files is a config error, not an unreadable source", func(t *testing.T) {
+		t.Parallel()
+
+		persister, err := NewReadOnlyPersisterFactory(config.DBConfig{Type: string(storageUnit.LvlDBSerial), MaxOpenFiles: 0}).Create(t.TempDir())
+		require.Nil(t, persister)
+		require.ErrorIs(t, err, storage.ErrInvalidNumOpenFiles)
+		require.NotErrorIs(t, err, storage.ErrImportSourceUnreadable)
+	})
 	t.Run("memory database for tests", func(t *testing.T) {
 		t.Parallel()
 

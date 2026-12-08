@@ -262,3 +262,84 @@ func TestReadOnlyDB_DamagedJournalRecordFailsTheOpen(t *testing.T) {
 
 	storagetest.RequireDirUnchanged(t, before, dir, "a refused open changed the database files")
 }
+
+// writeJournalOnlyDB creates a LevelDB database at dir with count pairs that are only in its journal,
+// closes it, and returns the path of the journal.
+func writeJournalOnlyDB(t *testing.T, dir string, count int) string {
+	t.Helper()
+
+	db, err := goleveldb.OpenFile(dir, nil)
+	require.NoError(t, err)
+	for i := 0; i < count; i++ {
+		require.NoError(t, db.Put([]byte(fmt.Sprintf("key%d", i)), []byte("val"), nil))
+	}
+	require.NoError(t, db.Close())
+
+	journals, err := filepath.Glob(filepath.Join(dir, "*.log"))
+	require.NoError(t, err)
+	require.Len(t, journals, 1, "the pairs are only in the journal")
+
+	return journals[0]
+}
+
+// A journal whose last record was cut short, as a crash of the source node leaves it, still opens:
+// every record before it is read and only the torn one is dropped, as the node itself does.
+func TestReadOnlyDB_TornLastJournalRecordIsDropped(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	journalPath := writeJournalOnlyDB(t, dir, 50)
+	journal, err := os.ReadFile(journalPath)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(journalPath, journal[:len(journal)-5], 0o600))
+	before := storagetest.SnapshotDir(t, dir)
+
+	db, err := leveldb.NewReadOnlyDB(dir, 10)
+	require.NoError(t, err)
+	got, err := db.Get([]byte("key48"))
+	require.NoError(t, err, "a record before the torn one is read")
+	require.Equal(t, []byte("val"), got)
+	_, err = db.Get([]byte("key49"))
+	require.ErrorIs(t, err, storage.ErrKeyNotFound, "the torn record is dropped")
+	require.NoError(t, db.Close())
+
+	storagetest.RequireDirUnchanged(t, before, dir, "opening a torn journal changed the database files")
+}
+
+// Damage before the last record is refused even when the journal also ends torn.
+func TestReadOnlyDB_DamagedJournalRecordWithATornTailFailsTheOpen(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	journalPath := writeJournalOnlyDB(t, dir, 50)
+	journal, err := os.ReadFile(journalPath)
+	require.NoError(t, err)
+	journal = journal[:len(journal)-5]
+	journal[20] ^= 0xff
+	require.NoError(t, os.WriteFile(journalPath, journal, 0o600))
+	before := storagetest.SnapshotDir(t, dir)
+
+	db, err := leveldb.NewReadOnlyDB(dir, 10)
+	require.Nil(t, db)
+	require.Error(t, err)
+
+	storagetest.RequireDirUnchanged(t, before, dir, "a refused open changed the database files")
+}
+
+// A database without CURRENT is refused even with LOCK present, and nothing is written to it.
+func TestReadOnlyDB_DatabaseWithoutCurrentFileFailsWithoutWriting(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeSourceDB(t, dir, map[string]string{"key": "val"})
+	require.NoError(t, os.Remove(filepath.Join(dir, "CURRENT")))
+	_, err := os.Stat(filepath.Join(dir, "LOCK"))
+	require.NoError(t, err, "LOCK is present")
+	before := storagetest.SnapshotDir(t, dir)
+
+	db, err := leveldb.NewReadOnlyDB(dir, 10)
+	require.Nil(t, db)
+	require.ErrorContains(t, err, "CURRENT")
+
+	storagetest.RequireDirUnchanged(t, before, dir, "a refused open changed the database files")
+}

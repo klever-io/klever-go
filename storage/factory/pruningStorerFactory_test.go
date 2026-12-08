@@ -312,8 +312,9 @@ func TestImportSourceStore_FailedOpenClosesTheStorersAlreadyOpened(t *testing.T)
 	writeImportSource(t, cfg, dbPath)
 	pathManager := newSourcePathManager(t, dbPath)
 
-	// TxLogs is the last pruning unit CreateForMeta opens: damage its newest epoch
-	txLogsPath := pathManager.PathForEpoch(lastSourceEpoch, cfg.LogsAndEvents.TxLogsStorage.DB.FilePath)
+	// TxLogs is the last pruning unit CreateForMeta opens: damage the second epoch it opens, so it
+	// fails part-way with its newest epoch already open
+	txLogsPath := pathManager.PathForEpoch(lastSourceEpoch-1, cfg.LogsAndEvents.TxLogsStorage.DB.FilePath)
 	require.NoError(t, os.Remove(filepath.Join(txLogsPath, "CURRENT")))
 	before := storagetest.SnapshotDir(t, dbPath)
 
@@ -330,7 +331,7 @@ func TestImportSourceStore_FailedOpenClosesTheStorersAlreadyOpened(t *testing.T)
 		pathManager.PathForStatic(cfg.Storages.HdrNonceHashStorage.DB.FilePath),
 		pathManager.PathForEpoch(lastSourceEpoch, cfg.Storages.BlocksStorage.DB.FilePath),
 		pathManager.PathForEpoch(lastSourceEpoch-1, cfg.Storages.TxStorage.DB.FilePath),
-		pathManager.PathForEpoch(lastSourceEpoch-1, cfg.LogsAndEvents.TxLogsStorage.DB.FilePath),
+		pathManager.PathForEpoch(lastSourceEpoch, cfg.LogsAndEvents.TxLogsStorage.DB.FilePath),
 	} {
 		db, errOpen := leveldb.NewSerialDB(path, 1, 1, 10)
 		require.NoError(t, errOpen, "%s is still open after the failed CreateForMeta", path)

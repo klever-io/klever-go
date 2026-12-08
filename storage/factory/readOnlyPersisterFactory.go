@@ -47,6 +47,11 @@ func (rpf *ReadOnlyPersisterFactory) Create(path string) (storage.Persister, err
 }
 
 func openReadOnlyLevelDB(path string, maxOpenFiles int) (storage.Persister, error) {
+	if maxOpenFiles < 1 {
+		// a config mistake, not a source that cannot be read
+		return nil, storage.ErrInvalidNumOpenFiles
+	}
+
 	_, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		log.Debug("read-only persister: nothing on disk, using an empty persister", "path", path)

@@ -133,7 +133,7 @@ func TestNewStorageResolver_LeavesTheImportSourceUnchanged(t *testing.T) {
 	writeImportSource(t, cfg, importDBWorkingDir, chainID, lastSourceEpoch)
 	before := storagetest.SnapshotDir(t, importDBWorkingDir)
 
-	resolversFactory, err := factory.NewStorageResolverForTest(
+	resolversFactory, store, err := factory.NewStorageResolverWithStoreForTest(
 		coreData,
 		getNetworkComponents(),
 		&cfg,
@@ -154,6 +154,8 @@ func TestNewStorageResolver_LeavesTheImportSourceUnchanged(t *testing.T) {
 		require.Error(t, headerResolver.RequestDataFromHash([]byte("missing header"), epoch))
 	}
 
+	// closed first, so anything written only when the source closes is caught too
+	require.NoError(t, store.CloseAll())
 	storagetest.RequireDirUnchanged(t, before, importDBWorkingDir, "the import-db run changed the import source")
 	for epoch := lastSourceEpoch + 1; epoch <= lastSourceEpoch+3; epoch++ {
 		_, err = os.Stat(sourceEpochDir(importDBWorkingDir, chainID, epoch))

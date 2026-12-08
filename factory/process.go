@@ -580,6 +580,20 @@ func newStorageResolver(
 	currentEpoch uint32,
 	chanGracefullyClose chan endProcess.ArgEndProcess,
 ) (retriever.ResolversContainerFactory, error) {
+	resolversContainerFactory, _, err := newStorageResolverWithStore(coreData, network, config, currentEpoch, chanGracefullyClose)
+
+	return resolversContainerFactory, err
+}
+
+// newStorageResolverWithStore is newStorageResolver that also returns the import source store the
+// resolvers read from
+func newStorageResolverWithStore(
+	coreData *CoreComponents,
+	network *NetworkComponents,
+	config *config.Config,
+	currentEpoch uint32,
+	chanGracefullyClose chan endProcess.ArgEndProcess,
+) (retriever.ResolversContainerFactory, retriever.StorageService, error) {
 	manualEpochStartNotifier := notifier.NewManualEpochStartNotifier()
 
 	store, err := createImportSourceStore(
@@ -590,7 +604,7 @@ func newStorageResolver(
 		currentEpoch,
 	)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// The import source is opened read-only: this push only opens the epoch
@@ -607,10 +621,10 @@ func newStorageResolver(
 	if err != nil {
 		// the resolvers were never built: release the import source's files and locks
 		log.LogIfError(store.CloseAll())
-		return nil, err
+		return nil, nil, err
 	}
 
-	return resolversContainerFactory, nil
+	return resolversContainerFactory, store, nil
 }
 
 func newMetaResolverContainerFactory(

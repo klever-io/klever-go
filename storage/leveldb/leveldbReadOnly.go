@@ -41,16 +41,18 @@ func NewReadOnlyDB(path string, maxOpenFiles int) (*ReadOnlyDB, error) {
 		return nil, err
 	}
 
+	strict, err := readOnlyStrictness(path)
+	if err != nil {
+		return nil, err
+	}
+
 	options := &opt.Options{
 		// disable internal cache
 		BlockCacheCapacity:     -1,
 		OpenFilesCacheCapacity: maxOpenFiles,
 		ReadOnly:               true,
 		ErrorIfMissing:         true,
-		// refuse a damaged journal record or manifest edit instead of skipping it
-		// while the journal is replayed in memory: skipping it would expose an
-		// incomplete source as if it were whole
-		Strict: opt.DefaultStrict | opt.StrictManifest | opt.StrictJournal,
+		Strict:                 strict,
 	}
 
 	db, err := openLevelDBReadOnly(path, options)
@@ -62,6 +64,26 @@ func NewReadOnlyDB(path string, maxOpenFiles int) (*ReadOnlyDB, error) {
 		baseLevelDb: &baseLevelDb{db: db},
 		path:        path,
 	}, nil
+}
+
+// readOnlyStrictness refuses a damaged journal record or manifest edit instead of letting goleveldb
+// skip it while the journal is replayed in memory: skipping it would expose an incomplete source as
+// if it were whole. A journal whose last record was cut short, as a crash of the source node leaves
+// it, is the one exception: that record is dropped, as the node itself does when it reopens the
+// database, and every record before it is still read.
+func readOnlyStrictness(path string) (opt.Strict, error) {
+	strict := opt.DefaultStrict | opt.StrictManifest | opt.StrictJournal
+
+	torn, err := journalsEndTorn(path)
+	if err != nil {
+		return 0, fmt.Errorf("%w for read-only path %s", err, path)
+	}
+	if torn {
+		log.Warn("read-only open: a journal ends in a record cut short, that record is dropped", "path", path)
+		strict &^= opt.StrictJournal
+	}
+
+	return strict, nil
 }
 
 // checkExistingLevelDB refuses a path that is not a LevelDB database already on
