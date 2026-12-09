@@ -10,6 +10,7 @@ import (
 	"github.com/klever-io/klever-go/common"
 	"github.com/klever-io/klever-go/tools/check"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const logsDirectory = "logs"
@@ -104,4 +105,106 @@ func TestFileLogging_ChangeFileLifeSpanAfterCloseShouldErr(t *testing.T) {
 
 	err = fl.ChangeFileLifeSpan(time.Second)
 	assert.True(t, errors.Is(err, common.ErrFileLoggingProcessIsClosed))
+}
+
+func createOldLogFiles(t *testing.T, logsDir string, prefix string, numFiles int) []string {
+	t.Helper()
+
+	err := os.MkdirAll(logsDir, os.ModePerm)
+	require.Nil(t, err)
+
+	names := make([]string, 0, numFiles)
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < numFiles; i++ {
+		name := prefix + "-" + start.Add(time.Duration(i)*time.Hour).Format(backupTimeFormat) + ".log"
+		err = os.WriteFile(filepath.Join(logsDir, name), []byte("log"), 0600)
+		require.Nil(t, err)
+		names = append(names, name)
+	}
+
+	return names
+}
+
+func TestFileLogging_CheckAndRemoveShouldKeepLessThanMaxBackups(t *testing.T) {
+	t.Parallel()
+
+	t.Run("as many files as max backups", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		names := createOldLogFiles(t, filepath.Join(dir, logsDirectory), "klever-go", 10)
+		fl := &fileLogging{
+			workingDir:      dir,
+			defaultLogsPath: logsDirectory,
+			logFilePrefix:   "klever-go",
+			MaxBackups:      10,
+		}
+
+		err := fl.checkAndRemove(fl.MaxBackups - 1)
+		assert.Nil(t, err)
+
+		files, _ := fl.oldLogFiles()
+		assert.Equal(t, 9, len(files))
+		_, err = os.Stat(filepath.Join(dir, logsDirectory, names[0]))
+		assert.True(t, os.IsNotExist(err), "oldest file should have been removed")
+	})
+	t.Run("more files than max backups", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		names := createOldLogFiles(t, filepath.Join(dir, logsDirectory), "klever-go", 10)
+		fl := &fileLogging{
+			workingDir:      dir,
+			defaultLogsPath: logsDirectory,
+			logFilePrefix:   "klever-go",
+			MaxBackups:      5,
+		}
+
+		err := fl.checkAndRemove(fl.MaxBackups - 1)
+		assert.Nil(t, err)
+
+		files, _ := fl.oldLogFiles()
+		assert.Equal(t, 4, len(files))
+		for _, name := range names[6:] {
+			_, err = os.Stat(filepath.Join(dir, logsDirectory, name))
+			assert.Nil(t, err, "newest files should be kept")
+		}
+	})
+}
+
+func TestFileLogging_StartupShouldPruneWithConfiguredMaxBackups(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name       string
+		onDisk     int
+		maxBackups int
+		expected   int
+	}{
+		{name: "limit above the default keeps every file", onDisk: 30, maxBackups: 100, expected: 31},
+		{name: "limit below the default prunes down to it", onDisk: 30, maxBackups: 5, expected: 5},
+		{name: "non-positive limit never prunes", onDisk: 30, maxBackups: 0, expected: 31},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			createOldLogFiles(t, filepath.Join(dir, logsDirectory), "klever-go", tc.onDisk)
+
+			fl, err := NewFileLogging(dir, logsDirectory, "klever-go")
+			require.Nil(t, err)
+			defer func() {
+				_ = fl.Close()
+			}()
+
+			err = fl.SetFileRotation(time.Hour, time.Minute, tc.maxBackups, defaultFileSize)
+			require.Nil(t, err)
+
+			files, err := fl.oldLogFiles()
+			require.Nil(t, err)
+			require.Equal(t, tc.expected, len(files))
+		})
+	}
 }

@@ -31,7 +31,7 @@ var log = logger.GetOrCreate("core/logging")
 // timestamp.
 type logInfo struct {
 	timestamp time.Time
-	os.FileInfo
+	name      string
 }
 
 // fileLogging is able to rotate the log files
@@ -77,7 +77,8 @@ func NewFileLogging(workingDir string, defaultLogsPath string, logFilePrefix str
 		MaxBackups:        defaultMaxBackups,
 		MaxFileSize:       defaultFileSize,
 	}
-	fl.recreateLogFile()
+	// maxBackups only arrives with SetFileRotation, so do not prune with the default here
+	fl.openLogFile()
 
 	//we need this function as to call file.Close() when the code panics and the defer func associated
 	//with the file pointer in the main func will never be reached
@@ -105,13 +106,18 @@ func (fl *fileLogging) createFile() (*os.File, error) {
 }
 
 func (fl *fileLogging) recreateLogFile() {
-	err := fl.checkAndRemove()
+	// leave room for the file about to be created
+	err := fl.checkAndRemove(fl.MaxBackups - 1)
 	//If ErrReadingLogFileDirectory is because it has no older logs to remove
 	if err != nil && !errors.Is(err, common.ErrReadingLogFileDirectory) {
 		log.Error("error checking and removing older file", "error", err)
 		return
 	}
 
+	fl.openLogFile()
+}
+
+func (fl *fileLogging) openLogFile() {
 	newFile, err := fl.createFile()
 	if err != nil {
 		log.Error("error creating new log file", "error", err)
@@ -144,20 +150,27 @@ func (fl *fileLogging) recreateLogFile() {
 	log.LogIfError(errNotCritical, "step", "removing old log observer")
 }
 
-func (fl *fileLogging) checkAndRemove() error {
+// checkAndRemove keeps the keep newest log files and removes the rest; a negative keep means no limit.
+// A file that cannot be removed is logged and skipped, so it never stops rotation.
+func (fl *fileLogging) checkAndRemove(keep int) error {
 	files, err := fl.oldLogFiles()
 	if err != nil {
 		return err
 	}
 
-	if len(files) == fl.MaxBackups {
-		errRemove := os.Remove(filepath.Join(fl.workingDir, fl.defaultLogsPath, files[len(files)-1].Name()))
-		if err == nil && errRemove != nil {
-			err = errRemove
+	if keep < 0 || len(files) <= keep {
+		return nil
+	}
+
+	// files are sorted newest first
+	for _, file := range files[keep:] {
+		errRemove := os.Remove(filepath.Join(fl.workingDir, fl.defaultLogsPath, file.name))
+		if errRemove != nil && !os.IsNotExist(errRemove) {
+			log.Warn("error removing old log file", "file", file.name, "error", errRemove)
 		}
 	}
 
-	return err
+	return nil
 }
 
 func (fl *fileLogging) autoRecreateFile(ctx context.Context) {
@@ -204,8 +217,7 @@ func (fl *fileLogging) oldLogFiles() ([]logInfo, error) {
 			continue
 		}
 		if t, err := fl.timeFromName(f.Name(), fl.logFilePrefix+"-", ".log"); err == nil {
-			info, _ := f.Info()
-			logFiles = append(logFiles, logInfo{t, info})
+			logFiles = append(logFiles, logInfo{timestamp: t, name: f.Name()})
 			continue
 		}
 	}
@@ -249,6 +261,13 @@ func (fl *fileLogging) SetFileRotation(lifeSpanDuration time.Duration, checkSize
 
 	fl.MaxBackups = maxBackups
 	fl.MaxFileSize = maxFileSize
+	if maxBackups > 0 {
+		// the current file already exists, so keep maxBackups in total
+		err := fl.checkAndRemove(maxBackups)
+		if err != nil && !errors.Is(err, common.ErrReadingLogFileDirectory) {
+			log.Warn("error removing older log files", "error", err)
+		}
+	}
 	fl.chLifeSpanChanged <- lifeSpanDuration
 	fl.chSizeSpanChanged <- checkSizeSpanDuration
 	return nil
