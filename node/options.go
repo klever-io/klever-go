@@ -549,6 +549,13 @@ func WithBootstrapSlotIndex(bootstrapSlotIndex uint64) Option {
 	}
 }
 
+func WithStartEpoch(startEpoch uint32) Option {
+	return func(n *Node) error {
+		n.startEpoch = startEpoch
+		return nil
+	}
+}
+
 // WithRequestedItemsHandler sets up a requested items handler for the Node
 func WithRequestedItemsHandler(requestedItemsHandler retriever.RequestedItemsHandler) Option {
 	return func(n *Node) error {

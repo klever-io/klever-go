@@ -1950,3 +1950,34 @@ func TestSyncBlocks_SyncUntilBlockRefusedByConsensusShouldStopNode(t *testing.T)
 	require.Zero(t, sim.numProcessBlock, "no block of the target epoch may be processed")
 	require.Zero(t, sim.numSetCurrentBlock, "no block of the target epoch may be committed")
 }
+
+type storageBootstrapperStub struct {
+	loadErr error
+}
+
+func (s *storageBootstrapperStub) LoadFromStorage() error { return s.loadErr }
+
+func (s *storageBootstrapperStub) GetHighestBlockNonce() uint64 { return 0 }
+
+func (s *storageBootstrapperStub) IsInterfaceNil() bool { return s == nil }
+
+func TestLoadStorage_CannotFallBackToGenesisShouldReturnError(t *testing.T) {
+	_, base := newSyncSim(t)
+
+	loadErr := fmt.Errorf("%w: %w", process.ErrCannotFallBackToGenesis, errSimStorage)
+	base.storageBootstrapper = &storageBootstrapperStub{loadErr: loadErr}
+	boot := &MetaBootstrap{baseBootstrap: base}
+
+	err := boot.LoadStorage()
+	require.ErrorIs(t, err, process.ErrCannotFallBackToGenesis)
+	require.ErrorIs(t, err, errSimStorage)
+}
+
+func TestLoadStorage_NotEnoughValidBlocksShouldReturnNil(t *testing.T) {
+	_, base := newSyncSim(t)
+
+	base.storageBootstrapper = &storageBootstrapperStub{loadErr: process.ErrNotEnoughValidBlocksInStorage}
+	boot := &MetaBootstrap{baseBootstrap: base}
+
+	require.NoError(t, boot.LoadStorage())
+}
