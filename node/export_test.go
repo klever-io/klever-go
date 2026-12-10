@@ -12,6 +12,10 @@ func (n *Node) GetNetworkDegradedCooldownSlots() uint32 {
 	return n.networkDegradedCooldownSlots
 }
 
+func (n *Node) GetStartEpoch() uint32 {
+	return n.startEpoch
+}
+
 // PublishProposalController -
 func (n *Node) PublishProposalController(controller kapps.ActiveProposalController) error {
 	return n.publishProposalController(controller)

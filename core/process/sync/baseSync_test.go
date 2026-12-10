@@ -1952,12 +1952,13 @@ func TestSyncBlocks_SyncUntilBlockRefusedByConsensusShouldStopNode(t *testing.T)
 }
 
 type storageBootstrapperStub struct {
-	loadErr error
+	loadErr      error
+	highestNonce uint64
 }
 
 func (s *storageBootstrapperStub) LoadFromStorage() error { return s.loadErr }
 
-func (s *storageBootstrapperStub) GetHighestBlockNonce() uint64 { return 0 }
+func (s *storageBootstrapperStub) GetHighestBlockNonce() uint64 { return s.highestNonce }
 
 func (s *storageBootstrapperStub) IsInterfaceNil() bool { return s == nil }
 
@@ -1980,4 +1981,24 @@ func TestLoadStorage_NotEnoughValidBlocksShouldReturnNil(t *testing.T) {
 	boot := &MetaBootstrap{baseBootstrap: base}
 
 	require.NoError(t, boot.LoadStorage())
+}
+
+func TestLoadStorage_LoadedShouldReadMetricsOfHighestBlock(t *testing.T) {
+	_, base := newSyncSim(t)
+
+	requestedKeys := make([][]byte, 0)
+	metricsStorer := &mock.StorerStub{
+		GetCalled: func(key []byte) ([]byte, error) {
+			requestedKeys = append(requestedKeys, key)
+			return nil, errSimStorage
+		},
+	}
+	base.store = &mock.ChainStorerMock{
+		GetStorerCalled: func(_ retriever.UnitType) storage.Storer { return metricsStorer },
+	}
+	base.storageBootstrapper = &storageBootstrapperStub{highestNonce: 7}
+	boot := &MetaBootstrap{baseBootstrap: base}
+
+	require.NoError(t, boot.LoadStorage())
+	require.Equal(t, [][]byte{base.uint64Converter.ToByteSlice(7)}, requestedKeys)
 }
