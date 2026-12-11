@@ -272,3 +272,18 @@ func TestStorageServiceFactory_FailedCreateForMetaKeepsTheStoredData(t *testing.
 	require.NoError(t, err)
 	require.Equal(t, []byte("blockHash"), hash)
 }
+
+func TestShippedConfig_OpensTheMetaStoreWithLookupExtensions(t *testing.T) {
+	t.Parallel()
+
+	for _, path := range []string{"../../config/node/config.yaml", "../../integrationTest/config/config.yaml"} {
+		cfg, err := config.LoadFromPath(path)
+		require.NoError(t, err, path)
+		cfg.DbLookupExtensions.Enabled = true
+
+		store, err := createOnDiskMetaStore(t, t.TempDir(), &cfg)
+		require.NoError(t, err, path)
+		require.NotNil(t, store.GetStorer(retriever.BlocksMetadataUnit), path)
+		require.NoError(t, store.CloseAll(), path)
+	}
+}
