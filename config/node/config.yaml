@@ -547,6 +547,12 @@ dbLookupExtensions:
       name: DbLookupExtensions.BlocksMetadataStorage
       capacity: 20000
       type: LRU
+    db:
+      filePath: DbLookupExtensions_BlocksMetadata
+      type: LvlDBSerial
+      batchDelaySeconds: 2
+      maxBatchSize: 20000
+      maxOpenFiles: 10
   blockHashByTxHashStorage:
     cache:
       name: DbLookupExtensions.BlockHashByTxHashStorage
