@@ -30,6 +30,7 @@ type ArgsBaseStorageBootstrapper struct {
 	Store              retriever.StorageService
 	Uint64Converter    typeConverters.Uint64ByteSliceConverter
 	BootstrapSlotIndex uint64
+	StartEpoch         uint32
 	NodesCoordinator   sharding.NodesCoordinator
 	EpochStartTrigger  process.EpochStartTriggerHandler
 	//BlockTracker       process.BlockTracker
@@ -59,6 +60,7 @@ type storageBootstrapper struct {
 	// blockTracker      process.BlockTracker
 
 	bootstrapSlotIndex   uint64
+	startEpoch           uint32
 	bootstrapper         storageBootstrapperHandler
 	headerNonceHashStore storage.Storer
 	highestNonce         uint64
@@ -144,8 +146,21 @@ func (st *storageBootstrapper) loadAndApplyBlocks(slot int64) ([]*bootstrapStora
 	return storageHeadersInfo, nil
 }
 
+func (st *storageBootstrapper) refuseGenesisFallback(cause error) error {
+	log.Error("stored blocks cannot be loaded and this node cannot resync from genesis because its start epoch is above 0 (a restart on an existing database or a start in epoch): remove the node database or restore a backup, then start again",
+		"start epoch", st.startEpoch,
+		"error", cause,
+	)
+
+	return fmt.Errorf("%w: %w", process.ErrCannotFallBackToGenesis, cause)
+}
+
 // Helper function to handle errors during block loading
 func (st *storageBootstrapper) handleBlockLoadingError(err error) error {
+	if st.startEpoch > 0 {
+		return st.refuseGenesisFallback(err)
+	}
+
 	log.Warn("bootstrapper", "error", err)
 	st.restoreBlockChainToGenesis()
 
@@ -178,17 +193,16 @@ func (st *storageBootstrapper) loadBlocks() error {
 	slot := st.bootStorer.GetHighestSlot()
 
 	if tools.SafeI64ToU64(slot) <= minSlot {
+		if st.startEpoch > 0 {
+			return st.refuseGenesisFallback(process.ErrNotEnoughValidBlocksInStorage)
+		}
+
 		return st.handleStartFromGenesis()
 	}
 
 	storageHeadersInfo, err := st.loadAndApplyBlocks(slot)
 	if err != nil {
 		return st.handleBlockLoadingError(err)
-	}
-
-	for i := 0; i < len(storageHeadersInfo)-1; i++ {
-		st.cleanupStorage(storageHeadersInfo[i].LastHeader.Clone())
-		st.bootstrapper.cleanupNotarizedStorage(storageHeadersInfo[i].LastHeader.Hash)
 	}
 
 	st.cleanupStorageAfterBlockLoad(slot, storageHeadersInfo)

@@ -130,6 +130,7 @@ type Node struct {
 	consensusType  string
 
 	bootstrapSlotIndex uint64
+	startEpoch         uint32
 
 	indexer                 process.Indexer
 	bootstrapper            process.Bootstrapper
@@ -305,7 +306,10 @@ func (n *Node) StartConsensus() error {
 		log.Debug("cannot set app status handler for shard bootstrapper")
 	}
 
-	n.bootstrapper.LoadStorage()
+	err = n.bootstrapper.LoadStorage()
+	if err != nil {
+		return err
+	}
 
 	epoch := n.currentEpoch()
 

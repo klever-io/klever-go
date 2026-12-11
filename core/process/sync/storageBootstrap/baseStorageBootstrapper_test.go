@@ -16,6 +16,7 @@ import (
 	"github.com/klever-io/klever-go/data/block"
 	"github.com/klever-io/klever-go/data/retriever"
 	"github.com/klever-io/klever-go/storage"
+	"github.com/klever-io/klever-go/tools/typeConverters/uint64ByteSlice"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -259,6 +260,22 @@ func newValidStorageBootstrapper(bootstrapData *bootstrapStorage.BootstrapData) 
 	return sb
 }
 
+func recordSavedSlots(sb *storageBootstrapper) *[]int64 {
+	savedSlots := make([]int64, 0)
+	bootStorer := sb.bootStorer
+
+	sb.bootStorer = &mock.BoostrapStorerMock{
+		GetCalled:            bootStorer.Get,
+		GetHighestSlotCalled: bootStorer.GetHighestSlot,
+		SaveLastSlotCalled: func(slot int64) error {
+			savedSlots = append(savedSlots, slot)
+			return nil
+		},
+	}
+
+	return &savedSlots
+}
+
 // Test handleBlockLoadingError
 func TestStorageBootstrapper_HandleBlockLoadingError(t *testing.T) {
 	t.Run("restores to genesis and returns error", func(t *testing.T) {
@@ -287,6 +304,35 @@ func TestStorageBootstrapper_HandleBlockLoadingError(t *testing.T) {
 		assert.True(t, headerHashCleared)
 		assert.Equal(t, int64(0), sb.bootStorer.GetHighestSlot())
 
+	})
+
+	t.Run("start epoch above zero returns error without restoring to genesis", func(t *testing.T) {
+		numSetCurrentBlock := 0
+		numReverts := 0
+
+		sb := newValidStorageBootstrapper(&bootstrapStorage.BootstrapData{LastSlot: 100})
+		sb.startEpoch = 1
+		sb.blkc.(*mock.BlockChainMock).GetGenesisHeaderCalled = func() data.HeaderHandler {
+			return &block.Block{}
+		}
+		sb.blkc.(*mock.BlockChainMock).SetCurrentBlockHeaderAndHashCalled = func(_ data.HeaderHandler, _ []byte) error {
+			numSetCurrentBlock++
+			return nil
+		}
+		sb.blkExecutor.(*consensusMock.BlockProcessorMock).RevertStateToBlockCalled = func(_ data.HeaderHandler) error {
+			numReverts++
+			return nil
+		}
+		savedSlots := recordSavedSlots(sb)
+
+		testErr := errors.New("test error")
+
+		err := sb.handleBlockLoadingError(testErr)
+		assert.ErrorIs(t, err, process.ErrCannotFallBackToGenesis)
+		assert.ErrorIs(t, err, testErr)
+		assert.Equal(t, 0, numSetCurrentBlock)
+		assert.Equal(t, 0, numReverts)
+		assert.Empty(t, *savedSlots)
 	})
 }
 
@@ -325,6 +371,112 @@ func TestStorageBootstrapper_LoadBlocks(t *testing.T) {
 
 		err := sb.loadBlocks()
 		assert.NoError(t, err)
+	})
+
+	t.Run("start epoch above zero returns error when highest slot <= min slot", func(t *testing.T) {
+		sb := newValidStorageBootstrapper(&bootstrapStorage.BootstrapData{LastSlot: 9})
+		sb.startEpoch = 1
+		sb.blkc.(*mock.BlockChainMock).GetGenesisHeaderCalled = func() data.HeaderHandler {
+			return &block.Block{Header: &block.BlockHeader{Slot: 10}}
+		}
+		savedSlots := recordSavedSlots(sb)
+
+		err := sb.loadBlocks()
+		assert.ErrorIs(t, err, process.ErrCannotFallBackToGenesis)
+		assert.ErrorIs(t, err, process.ErrNotEnoughValidBlocksInStorage)
+		assert.Empty(t, *savedSlots)
+	})
+
+	t.Run("start epoch above zero returns error on load and apply error", func(t *testing.T) {
+		numSetCurrentBlock := 0
+
+		sb := newValidStorageBootstrapper(&bootstrapStorage.BootstrapData{
+			LastSlot: 100,
+			LastHeader: &bootstrapStorage.BootstrapHeaderInfo{
+				Hash:  []byte{1, 2, 3},
+				Nonce: 100,
+			},
+			HighestFinalBlockNonce: 101,
+		})
+		sb.startEpoch = 1
+		sb.blkc.(*mock.BlockChainMock).GetGenesisHeaderCalled = func() data.HeaderHandler {
+			return &block.Block{}
+		}
+		sb.blkc.(*mock.BlockChainMock).SetCurrentBlockHeaderAndHashCalled = func(_ data.HeaderHandler, _ []byte) error {
+			numSetCurrentBlock++
+			return nil
+		}
+		savedSlots := recordSavedSlots(sb)
+
+		err := sb.loadBlocks()
+		assert.ErrorIs(t, err, process.ErrCannotFallBackToGenesis)
+		assert.ErrorIs(t, err, sync.ErrCorruptBootstrapFromStorageDb)
+		assert.Equal(t, 0, numSetCurrentBlock)
+		assert.Empty(t, *savedSlots)
+	})
+
+	t.Run("start epoch above zero handles load success", func(t *testing.T) {
+		sb := newValidStorageBootstrapper(&bootstrapStorage.BootstrapData{
+			LastSlot: 95,
+			LastHeader: &bootstrapStorage.BootstrapHeaderInfo{
+				Hash:  []byte{1, 2, 3},
+				Nonce: 95,
+			},
+			HighestFinalBlockNonce: 95,
+		})
+		sb.startEpoch = 1
+
+		err := sb.loadBlocks()
+		assert.NoError(t, err)
+	})
+
+	t.Run("cleans up each skipped record once", func(t *testing.T) {
+		sb, _, _ := newStorageBootstrapperAfterRollBack(t, true)
+		sb.uint64Converter = uint64ByteSlice.NewBigEndianConverter()
+		sb.bootstrapSlotIndex = 9
+
+		err := sb.bootStorer.Put(10, &bootstrapStorage.BootstrapData{
+			LastSlot:               9,
+			LastHeader:             &bootstrapStorage.BootstrapHeaderInfo{Nonce: 5, Hash: []byte("hash5")},
+			HighestFinalBlockNonce: 4,
+		})
+		assert.NoError(t, err)
+		err = sb.bootStorer.SaveLastSlot(10)
+		assert.NoError(t, err)
+
+		recordRemovals := func(removed *[]uint64) func(key []byte) error {
+			return func(key []byte) error {
+				nonce, errConvert := sb.uint64Converter.ToUint64(key)
+				assert.NoError(t, errConvert)
+				*removed = append(*removed, nonce)
+				return nil
+			}
+		}
+
+		cleanedNonces := make([]uint64, 0)
+		sb.headerNonceHashStore = &mock.StorerStub{RemoveCalled: recordRemovals(&cleanedNonces)}
+
+		notarizedNonces := make([]uint64, 0)
+		headersStore := sb.store
+		sb.store = &mock.ChainStorerMock{
+			GetStorerCalled: func(unitType retriever.UnitType) storage.Storer {
+				storer := headersStore.GetStorer(unitType)
+				if unitType != retriever.HdrNonceHashDataUnit {
+					return storer
+				}
+
+				return &mock.StorerStub{
+					GetCalled:    storer.Get,
+					RemoveCalled: recordRemovals(&notarizedNonces),
+				}
+			},
+		}
+
+		err = sb.loadBlocks()
+		assert.NoError(t, err)
+		assert.Equal(t, uint64(4), sb.GetHighestBlockNonce())
+		assert.Equal(t, []uint64{5}, cleanedNonces)
+		assert.Equal(t, []uint64{5}, notarizedNonces)
 	})
 }
 

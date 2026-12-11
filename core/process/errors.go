@@ -156,6 +156,9 @@ var ErrNilPubKeysBitmap = errors.New("nil public keys bitmap")
 // ErrNotEnoughValidBlocksInStorage signals that bootstrap from storage failed due to not enough valid blocks stored
 var ErrNotEnoughValidBlocksInStorage = errors.New("not enough valid blocks to start from storage")
 
+// ErrCannotFallBackToGenesis signals that stored blocks cannot be loaded and a node whose start epoch is above 0 cannot resync from genesis
+var ErrCannotFallBackToGenesis = errors.New("stored blocks cannot be loaded and a node whose start epoch is above 0 cannot fall back to genesis")
+
 // ErrNilSlotManager -
 var ErrNilSlotManager = errors.New("nil slot manager")
 

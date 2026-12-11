@@ -26,8 +26,8 @@ func (boot *BootstrapperMock) CreateAndCommitEmptyBlock() (data.HeaderHandler, e
 	return &block.Block{}, nil
 }
 
-func (boot *BootstrapperMock) LoadStorage() {
-
+func (boot *BootstrapperMock) LoadStorage() error {
+	return nil
 }
 
 func (boot *BootstrapperMock) LoadSyncUntil(syncUntil uint32) {

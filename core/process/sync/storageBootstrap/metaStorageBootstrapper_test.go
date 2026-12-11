@@ -7,6 +7,8 @@ import (
 	"github.com/klever-io/klever-go/common/mock"
 	consensusMock "github.com/klever-io/klever-go/core/consensus/mock"
 	"github.com/klever-io/klever-go/core/process"
+	"github.com/klever-io/klever-go/data"
+	"github.com/klever-io/klever-go/data/block"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -137,4 +139,40 @@ func TestNewMetaStorageBootstrapper_NilEpochStartTrigger(t *testing.T) {
 	bootstrapper, err := NewMetaStorageBootstrapper(args)
 	assert.Equal(t, common.ErrNilEpochStartTrigger, err)
 	assert.Nil(t, bootstrapper)
+}
+
+func TestMetaStorageBootstrapper_LoadFromStorageStartEpochZeroFallsBackToGenesis(t *testing.T) {
+	t.Parallel()
+
+	args := validArguments()
+	args.ChainHandler = &mock.BlockChainMock{
+		GetGenesisHeaderCalled: func() data.HeaderHandler {
+			return &block.Block{Header: &block.BlockHeader{Slot: 10}}
+		},
+	}
+
+	bootstrapper, err := NewMetaStorageBootstrapper(args)
+	assert.Nil(t, err)
+
+	err = bootstrapper.LoadFromStorage()
+	assert.Equal(t, process.ErrNotEnoughValidBlocksInStorage, err)
+}
+
+func TestMetaStorageBootstrapper_LoadFromStorageStartEpochAboveZeroRefusesGenesisFallback(t *testing.T) {
+	t.Parallel()
+
+	args := validArguments()
+	args.StartEpoch = 1
+	args.ChainHandler = &mock.BlockChainMock{
+		GetGenesisHeaderCalled: func() data.HeaderHandler {
+			return &block.Block{Header: &block.BlockHeader{Slot: 10}}
+		},
+	}
+
+	bootstrapper, err := NewMetaStorageBootstrapper(args)
+	assert.Nil(t, err)
+
+	err = bootstrapper.LoadFromStorage()
+	assert.ErrorIs(t, err, process.ErrCannotFallBackToGenesis)
+	assert.ErrorIs(t, err, process.ErrNotEnoughValidBlocksInStorage)
 }
