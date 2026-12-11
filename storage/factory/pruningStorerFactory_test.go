@@ -10,6 +10,7 @@ import (
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/data/retriever"
 	"github.com/klever-io/klever-go/eventNotifier/notifier"
+	"github.com/klever-io/klever-go/storage"
 	"github.com/klever-io/klever-go/storage/pathmanager"
 	"github.com/klever-io/klever-go/storage/storageUnit"
 	"github.com/stretchr/testify/require"
@@ -162,6 +163,11 @@ func onDiskStorageConfig(filePath string) config.StorageConfig {
 
 func onDiskMetaStorageConfig(lookupExtensions bool) *config.Config {
 	cfg := mock.GetGeneralConfig()
+	cfg.StoragePruning = config.StoragePruningConfig{
+		Enabled:             true,
+		NumEpochsToKeep:     minimumNumberOfEpochsToKeep,
+		NumActivePersisters: minimumNumberOfActivePersisters,
+	}
 	cfg.Storages.BlocksStorage = onDiskStorageConfig("Blocks")
 	cfg.DbLookupExtensions = config.DbLookupExtensionsConfig{
 		Enabled:                  lookupExtensions,
@@ -232,4 +238,37 @@ func TestStorageServiceFactory_CloseAllClosesTheBlockAndBlocksMetadataStorers(t 
 	store, err = createOnDiskMetaStore(t, dbPath, cfg)
 	require.NoError(t, err, "a storer left open keeps its database locked")
 	require.NoError(t, store.CloseAll())
+}
+
+func TestStorageServiceFactory_FailedCreateForMetaKeepsTheStoredData(t *testing.T) {
+	t.Parallel()
+
+	dbPath := t.TempDir()
+	cfg := onDiskMetaStorageConfig(false)
+	cfg.Storages.HdrNonceHashStorage = onDiskStorageConfig("HdrNonceHash")
+
+	store, err := createOnDiskMetaStore(t, dbPath, cfg)
+	require.NoError(t, err)
+	require.NoError(t, store.GetStorer(retriever.BlockUnit).Put([]byte("blockHash"), []byte("block")))
+	require.NoError(t, store.GetStorer(retriever.HdrNonceHashDataUnit).Put([]byte("nonce"), []byte("blockHash")))
+	require.NoError(t, store.CloseAll())
+
+	cfg.DbLookupExtensions.Enabled = true
+	cfg.DbLookupExtensions.BlocksMetadataStorage.DB = config.DBConfig{}
+	failedStore, err := createOnDiskMetaStore(t, dbPath, cfg)
+	require.ErrorIs(t, err, storage.ErrNotSupportedDBType)
+	require.Nil(t, failedStore)
+
+	cfg.DbLookupExtensions.Enabled = false
+	store, err = createOnDiskMetaStore(t, dbPath, cfg)
+	require.NoError(t, err, "the storers opened by the failed create are closed")
+	defer func() { _ = store.CloseAll() }()
+
+	block, err := store.GetStorer(retriever.BlockUnit).Get([]byte("blockHash"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("block"), block)
+
+	hash, err := store.GetStorer(retriever.HdrNonceHashDataUnit).Get([]byte("nonce"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("blockHash"), hash)
 }

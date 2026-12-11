@@ -111,7 +111,10 @@ func (psf *StorageServiceFactory) CreateForMeta() (retriever.StorageService, err
 		if err != nil {
 			log.Error("create meta store", "error", err.Error())
 			for _, storer := range successfullyCreatedStorers {
-				_ = storer.DestroyUnit()
+				closeErr := storer.Close()
+				if closeErr != nil {
+					log.Warn("close storer after a failed create meta store", "error", closeErr.Error())
+				}
 			}
 		}
 	}()
