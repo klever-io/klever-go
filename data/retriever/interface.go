@@ -29,6 +29,14 @@ func (ut UnitType) String() string {
 		return "BootstrapUnit"
 	case StatusMetricsUnit:
 		return "StatusMetricsUnit"
+	case TxLogsUnit:
+		return "TxLogsUnit"
+	case EpochByHashUnit:
+		return "EpochByHashUnit"
+	case BlockHashByTxHashUnit:
+		return "BlockHashByTxHashUnit"
+	case BlocksMetadataUnit:
+		return "BlocksMetadataUnit"
 	}
 
 	return fmt.Sprintf("unknown type %d", ut)
@@ -53,6 +61,7 @@ const (
 	EpochByHashUnit UnitType = 7
 	// BlockHashByTxHashUnit is the blocks hash by tx hash storage unit identifier
 	BlockHashByTxHashUnit UnitType = 8
+	BlocksMetadataUnit    UnitType = 9
 )
 
 // HeadersPool defines what a headers pool structure can perform

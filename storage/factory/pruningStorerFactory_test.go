@@ -1,13 +1,18 @@
 package factory
 
 import (
+	"path/filepath"
 	"testing"
 
 	"github.com/klever-io/klever-go/common"
 	"github.com/klever-io/klever-go/common/mock"
 	"github.com/klever-io/klever-go/config"
+	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/data/retriever"
 	"github.com/klever-io/klever-go/eventNotifier/notifier"
+	"github.com/klever-io/klever-go/storage"
+	"github.com/klever-io/klever-go/storage/pathmanager"
+	"github.com/klever-io/klever-go/storage/storageUnit"
 	"github.com/stretchr/testify/require"
 )
 
@@ -141,4 +146,144 @@ func TestNewImportSourceStorageServiceFactory_EpochPushesNeverMoveTheOldestEpoch
 
 	require.Greater(t, oldestEpochOf(t, nodeStore), oldestKept, "the node's own storers prune as configured")
 	require.Equal(t, oldestKept, oldestEpochOf(t, sourceStore), "the import source is never pruned")
+}
+
+func onDiskStorageConfig(filePath string) config.StorageConfig {
+	return config.StorageConfig{
+		Cache: config.CacheConfig{Name: filePath, Type: string(storageUnit.LRUCache), Capacity: 100, Shards: 1},
+		DB: config.DBConfig{
+			FilePath:          filePath,
+			Type:              string(storageUnit.LvlDBSerial),
+			BatchDelaySeconds: 2,
+			MaxBatchSize:      100,
+			MaxOpenFiles:      10,
+		},
+	}
+}
+
+func onDiskMetaStorageConfig(lookupExtensions bool) *config.Config {
+	cfg := mock.GetGeneralConfig()
+	cfg.StoragePruning = config.StoragePruningConfig{
+		Enabled:             true,
+		NumEpochsToKeep:     minimumNumberOfEpochsToKeep,
+		NumActivePersisters: minimumNumberOfActivePersisters,
+	}
+	cfg.Storages.BlocksStorage = onDiskStorageConfig("Blocks")
+	cfg.DbLookupExtensions = config.DbLookupExtensionsConfig{
+		Enabled:                  lookupExtensions,
+		BlocksMetadataStorage:    onDiskStorageConfig("BlocksMetadata"),
+		BlockHashByTxHashStorage: onDiskStorageConfig("BlockHashByTxHash"),
+		EpochByHashStorage:       onDiskStorageConfig("EpochByHash"),
+	}
+
+	return &cfg
+}
+
+func createOnDiskMetaStore(t *testing.T, dbPath string, cfg *config.Config) (retriever.StorageService, error) {
+	t.Helper()
+
+	pathManager, err := pathmanager.NewPathManager(
+		filepath.Join(dbPath, "Epoch_"+core.PathEpochPlaceholder, core.PathIdentifierPlaceholder),
+		filepath.Join(dbPath, "Static", core.PathIdentifierPlaceholder),
+		dbPath,
+	)
+	require.NoError(t, err)
+
+	psf, err := NewStorageServiceFactory(cfg, pathManager, &mock.EpochStartNotifierStub{}, 0)
+	require.NoError(t, err)
+
+	return psf.CreateForMeta()
+}
+
+func TestStorageServiceFactory_LookupExtensionsKeepTheBlockStorerUnderBlockUnit(t *testing.T) {
+	t.Parallel()
+
+	dbPath := t.TempDir()
+	cfg := onDiskMetaStorageConfig(true)
+
+	store, err := createOnDiskMetaStore(t, dbPath, cfg)
+	require.NoError(t, err)
+
+	blockStorer := store.GetStorer(retriever.BlockUnit)
+	blocksMetadataStorer := store.GetStorer(retriever.BlocksMetadataUnit)
+	require.NotNil(t, blockStorer)
+	require.NotNil(t, blocksMetadataStorer)
+	require.NotSame(t, blockStorer, blocksMetadataStorer)
+
+	require.NoError(t, blockStorer.Put([]byte("blockHash"), []byte("block")))
+	_, err = blocksMetadataStorer.Get([]byte("blockHash"))
+	require.Error(t, err, "the block is not written to the blocks-metadata storer")
+	require.NoError(t, store.CloseAll())
+
+	cfg.DbLookupExtensions.Enabled = false
+	store, err = createOnDiskMetaStore(t, dbPath, cfg)
+	require.NoError(t, err)
+	defer func() { _ = store.CloseAll() }()
+
+	block, err := store.GetStorer(retriever.BlockUnit).Get([]byte("blockHash"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("block"), block)
+}
+
+func TestStorageServiceFactory_CloseAllClosesTheBlockAndBlocksMetadataStorers(t *testing.T) {
+	t.Parallel()
+
+	dbPath := t.TempDir()
+	cfg := onDiskMetaStorageConfig(true)
+
+	store, err := createOnDiskMetaStore(t, dbPath, cfg)
+	require.NoError(t, err)
+	require.NoError(t, store.CloseAll())
+
+	store, err = createOnDiskMetaStore(t, dbPath, cfg)
+	require.NoError(t, err, "a storer left open keeps its database locked")
+	require.NoError(t, store.CloseAll())
+}
+
+func TestStorageServiceFactory_FailedCreateForMetaKeepsTheStoredData(t *testing.T) {
+	t.Parallel()
+
+	dbPath := t.TempDir()
+	cfg := onDiskMetaStorageConfig(false)
+	cfg.Storages.HdrNonceHashStorage = onDiskStorageConfig("HdrNonceHash")
+
+	store, err := createOnDiskMetaStore(t, dbPath, cfg)
+	require.NoError(t, err)
+	require.NoError(t, store.GetStorer(retriever.BlockUnit).Put([]byte("blockHash"), []byte("block")))
+	require.NoError(t, store.GetStorer(retriever.HdrNonceHashDataUnit).Put([]byte("nonce"), []byte("blockHash")))
+	require.NoError(t, store.CloseAll())
+
+	cfg.DbLookupExtensions.Enabled = true
+	cfg.DbLookupExtensions.BlocksMetadataStorage.DB = config.DBConfig{}
+	failedStore, err := createOnDiskMetaStore(t, dbPath, cfg)
+	require.ErrorIs(t, err, storage.ErrNotSupportedDBType)
+	require.Nil(t, failedStore)
+
+	cfg.DbLookupExtensions.Enabled = false
+	store, err = createOnDiskMetaStore(t, dbPath, cfg)
+	require.NoError(t, err, "the storers opened by the failed create are closed")
+	defer func() { _ = store.CloseAll() }()
+
+	block, err := store.GetStorer(retriever.BlockUnit).Get([]byte("blockHash"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("block"), block)
+
+	hash, err := store.GetStorer(retriever.HdrNonceHashDataUnit).Get([]byte("nonce"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("blockHash"), hash)
+}
+
+func TestShippedConfig_OpensTheMetaStoreWithLookupExtensions(t *testing.T) {
+	t.Parallel()
+
+	for _, path := range []string{"../../config/node/config.yaml", "../../integrationTest/config/config.yaml"} {
+		cfg, err := config.LoadFromPath(path)
+		require.NoError(t, err, path)
+		cfg.DbLookupExtensions.Enabled = true
+
+		store, err := createOnDiskMetaStore(t, t.TempDir(), &cfg)
+		require.NoError(t, err, path)
+		require.NotNil(t, store.GetStorer(retriever.BlocksMetadataUnit), path)
+		require.NoError(t, store.CloseAll(), path)
+	}
 }

@@ -111,7 +111,10 @@ func (psf *StorageServiceFactory) CreateForMeta() (retriever.StorageService, err
 		if err != nil {
 			log.Error("create meta store", "error", err.Error())
 			for _, storer := range successfullyCreatedStorers {
-				_ = storer.DestroyUnit()
+				closeErr := storer.Close()
+				if closeErr != nil {
+					log.Warn("close storer after a failed create meta store", "error", closeErr.Error())
+				}
 			}
 		}
 	}()
@@ -217,7 +220,7 @@ func (psf *StorageServiceFactory) setupDbLookupExtensions(chainStorer *retriever
 	}
 
 	*createdStorers = append(*createdStorers, blocksMetadataPruningStorer)
-	chainStorer.AddStorer(retriever.BlockUnit, blocksMetadataPruningStorer)
+	chainStorer.AddStorer(retriever.BlocksMetadataUnit, blocksMetadataPruningStorer)
 
 	// Create the blocksHashByTxHash (STATIC) storer
 	blockHashByTxHashConfig := psf.generalConfig.DbLookupExtensions.BlockHashByTxHashStorage
