@@ -416,13 +416,7 @@ func TestImportSourceStore_LookupExtensionsCreateNothing(t *testing.T) {
 	t.Parallel()
 
 	cfg := onDiskImportSourceConfig()
-	// With lookup extensions on, the blocks-metadata storer replaces the block
-	// storer under BlockUnit, so CloseAll never closes the block storer
-	// (KLC-3120) and its LOCK stays open. t.TempDir's cleanup fails on that on
-	// Windows, so the directory is removed best-effort instead.
-	dbPath, err := os.MkdirTemp("", "import-source-lookup")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.RemoveAll(dbPath) })
+	dbPath := t.TempDir()
 	writeImportSource(t, cfg, dbPath)
 	before := storagetest.SnapshotDir(t, dbPath)
 
@@ -579,4 +573,91 @@ func TestImportSourceStore_FailedReadAfterOpenEndsTheImportAsFailed(t *testing.T
 	require.NoError(t, store.CloseAll())
 
 	storagetest.RequireDirUnchanged(t, before, dbPath, "a failed read changed the import source")
+}
+
+func onDiskStorageConfig(filePath string) config.StorageConfig {
+	return config.StorageConfig{
+		Cache: config.CacheConfig{Name: filePath, Type: string(storageUnit.LRUCache), Capacity: 100, Shards: 1},
+		DB: config.DBConfig{
+			FilePath:          filePath,
+			Type:              string(storageUnit.LvlDBSerial),
+			BatchDelaySeconds: 2,
+			MaxBatchSize:      100,
+			MaxOpenFiles:      10,
+		},
+	}
+}
+
+func onDiskMetaStorageConfig(lookupExtensions bool) *config.Config {
+	cfg := mock.GetGeneralConfig()
+	cfg.Storages.BlocksStorage = onDiskStorageConfig("Blocks")
+	cfg.DbLookupExtensions = config.DbLookupExtensionsConfig{
+		Enabled:                  lookupExtensions,
+		BlocksMetadataStorage:    onDiskStorageConfig("BlocksMetadata"),
+		BlockHashByTxHashStorage: onDiskStorageConfig("BlockHashByTxHash"),
+		EpochByHashStorage:       onDiskStorageConfig("EpochByHash"),
+	}
+
+	return &cfg
+}
+
+func createOnDiskMetaStore(t *testing.T, dbPath string, cfg *config.Config) (retriever.StorageService, error) {
+	t.Helper()
+
+	pathManager, err := pathmanager.NewPathManager(
+		filepath.Join(dbPath, "Epoch_"+core.PathEpochPlaceholder, core.PathIdentifierPlaceholder),
+		filepath.Join(dbPath, "Static", core.PathIdentifierPlaceholder),
+		dbPath,
+	)
+	require.NoError(t, err)
+
+	psf, err := NewStorageServiceFactory(cfg, pathManager, &mock.EpochStartNotifierStub{}, 0)
+	require.NoError(t, err)
+
+	return psf.CreateForMeta()
+}
+
+func TestStorageServiceFactory_LookupExtensionsKeepTheBlockStorerUnderBlockUnit(t *testing.T) {
+	t.Parallel()
+
+	dbPath := t.TempDir()
+	cfg := onDiskMetaStorageConfig(true)
+
+	store, err := createOnDiskMetaStore(t, dbPath, cfg)
+	require.NoError(t, err)
+
+	blockStorer := store.GetStorer(retriever.BlockUnit)
+	blocksMetadataStorer := store.GetStorer(retriever.BlocksMetadataUnit)
+	require.NotNil(t, blockStorer)
+	require.NotNil(t, blocksMetadataStorer)
+	require.NotSame(t, blockStorer, blocksMetadataStorer)
+
+	require.NoError(t, blockStorer.Put([]byte("blockHash"), []byte("block")))
+	_, err = blocksMetadataStorer.Get([]byte("blockHash"))
+	require.Error(t, err, "the block is not written to the blocks-metadata storer")
+	require.NoError(t, store.CloseAll())
+
+	cfg.DbLookupExtensions.Enabled = false
+	store, err = createOnDiskMetaStore(t, dbPath, cfg)
+	require.NoError(t, err)
+	defer func() { _ = store.CloseAll() }()
+
+	block, err := store.GetStorer(retriever.BlockUnit).Get([]byte("blockHash"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("block"), block)
+}
+
+func TestStorageServiceFactory_CloseAllClosesTheBlockAndBlocksMetadataStorers(t *testing.T) {
+	t.Parallel()
+
+	dbPath := t.TempDir()
+	cfg := onDiskMetaStorageConfig(true)
+
+	store, err := createOnDiskMetaStore(t, dbPath, cfg)
+	require.NoError(t, err)
+	require.NoError(t, store.CloseAll())
+
+	store, err = createOnDiskMetaStore(t, dbPath, cfg)
+	require.NoError(t, err, "a storer left open keeps its database locked")
+	require.NoError(t, store.CloseAll())
 }
