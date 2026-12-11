@@ -217,7 +217,7 @@ func (psf *StorageServiceFactory) setupDbLookupExtensions(chainStorer *retriever
 	}
 
 	*createdStorers = append(*createdStorers, blocksMetadataPruningStorer)
-	chainStorer.AddStorer(retriever.BlockUnit, blocksMetadataPruningStorer)
+	chainStorer.AddStorer(retriever.BlocksMetadataUnit, blocksMetadataPruningStorer)
 
 	// Create the blocksHashByTxHash (STATIC) storer
 	blockHashByTxHashConfig := psf.generalConfig.DbLookupExtensions.BlockHashByTxHashStorage
