@@ -147,7 +147,7 @@ func (st *storageBootstrapper) loadAndApplyBlocks(slot int64) ([]*bootstrapStora
 }
 
 func (st *storageBootstrapper) refuseGenesisFallback(cause error) error {
-	log.Error("stored blocks cannot be loaded and this node cannot resync from genesis because it started in a later epoch: remove the node database or restore a backup, then start again",
+	log.Error("stored blocks cannot be loaded and this node cannot resync from genesis because its start epoch is above 0 (a restart on an existing database or a start in epoch): remove the node database or restore a backup, then start again",
 		"start epoch", st.startEpoch,
 		"error", cause,
 	)

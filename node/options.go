@@ -549,6 +549,7 @@ func WithBootstrapSlotIndex(bootstrapSlotIndex uint64) Option {
 	}
 }
 
+// WithStartEpoch sets up the epoch the Node started in
 func WithStartEpoch(startEpoch uint32) Option {
 	return func(n *Node) error {
 		n.startEpoch = startEpoch
