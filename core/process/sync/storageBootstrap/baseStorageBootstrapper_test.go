@@ -16,6 +16,7 @@ import (
 	"github.com/klever-io/klever-go/data/block"
 	"github.com/klever-io/klever-go/data/retriever"
 	"github.com/klever-io/klever-go/storage"
+	"github.com/klever-io/klever-go/tools/typeConverters/uint64ByteSlice"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -427,6 +428,55 @@ func TestStorageBootstrapper_LoadBlocks(t *testing.T) {
 
 		err := sb.loadBlocks()
 		assert.NoError(t, err)
+	})
+
+	t.Run("cleans up each skipped record once", func(t *testing.T) {
+		sb, _, _ := newStorageBootstrapperAfterRollBack(t, true)
+		sb.uint64Converter = uint64ByteSlice.NewBigEndianConverter()
+		sb.bootstrapSlotIndex = 9
+
+		err := sb.bootStorer.Put(10, &bootstrapStorage.BootstrapData{
+			LastSlot:               9,
+			LastHeader:             &bootstrapStorage.BootstrapHeaderInfo{Nonce: 5, Hash: []byte("hash5")},
+			HighestFinalBlockNonce: 4,
+		})
+		assert.NoError(t, err)
+		err = sb.bootStorer.SaveLastSlot(10)
+		assert.NoError(t, err)
+
+		recordRemovals := func(removed *[]uint64) func(key []byte) error {
+			return func(key []byte) error {
+				nonce, errConvert := sb.uint64Converter.ToUint64(key)
+				assert.NoError(t, errConvert)
+				*removed = append(*removed, nonce)
+				return nil
+			}
+		}
+
+		cleanedNonces := make([]uint64, 0)
+		sb.headerNonceHashStore = &mock.StorerStub{RemoveCalled: recordRemovals(&cleanedNonces)}
+
+		notarizedNonces := make([]uint64, 0)
+		headersStore := sb.store
+		sb.store = &mock.ChainStorerMock{
+			GetStorerCalled: func(unitType retriever.UnitType) storage.Storer {
+				storer := headersStore.GetStorer(unitType)
+				if unitType != retriever.HdrNonceHashDataUnit {
+					return storer
+				}
+
+				return &mock.StorerStub{
+					GetCalled:    storer.Get,
+					RemoveCalled: recordRemovals(&notarizedNonces),
+				}
+			},
+		}
+
+		err = sb.loadBlocks()
+		assert.NoError(t, err)
+		assert.Equal(t, uint64(4), sb.GetHighestBlockNonce())
+		assert.Equal(t, []uint64{5}, cleanedNonces)
+		assert.Equal(t, []uint64{5}, notarizedNonces)
 	})
 }
 

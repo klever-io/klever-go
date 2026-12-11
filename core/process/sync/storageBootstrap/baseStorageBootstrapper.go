@@ -205,11 +205,6 @@ func (st *storageBootstrapper) loadBlocks() error {
 		return st.handleBlockLoadingError(err)
 	}
 
-	for i := 0; i < len(storageHeadersInfo)-1; i++ {
-		st.cleanupStorage(storageHeadersInfo[i].LastHeader.Clone())
-		st.bootstrapper.cleanupNotarizedStorage(storageHeadersInfo[i].LastHeader.Hash)
-	}
-
 	st.cleanupStorageAfterBlockLoad(slot, storageHeadersInfo)
 
 	return nil
