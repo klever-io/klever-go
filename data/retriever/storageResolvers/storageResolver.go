@@ -1,6 +1,7 @@
 package storageResolvers
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/klever-io/klever-go/data/endProcess"
 	"github.com/klever-io/klever-go/data/retriever"
 	"github.com/klever-io/klever-go/network/p2p"
+	"github.com/klever-io/klever-go/storage"
 )
 
 type storageResolver struct {
@@ -44,7 +46,10 @@ func (sr *storageResolver) sendToSelf(buffToSend []byte) error {
 	return sr.messenger.SendToConnectedPeer(sr.responseTopicName, buffToSend, sr.messenger.ID())
 }
 
-func (sr *storageResolver) signalGracefullyClose() {
+// signalGracefullyClose ends the import after a lookup failed with cause. A cause that reports an
+// import source database that could not be read (its path could not be checked, it could not be
+// opened, or a read failed after it opened) ends it as failed, any other as complete.
+func (sr *storageResolver) signalGracefullyClose(cause error) {
 	sr.mutSignaled.Lock()
 	defer sr.mutSignaled.Unlock()
 
@@ -53,16 +58,22 @@ func (sr *storageResolver) signalGracefullyClose() {
 	}
 
 	sr.signaled = true
-	go sr.asyncCallGracefullyClose()
+	go sr.asyncCallGracefullyClose(cause)
 }
 
-func (sr *storageResolver) asyncCallGracefullyClose() {
+func (sr *storageResolver) asyncCallGracefullyClose(cause error) {
 	crtEpoch := sr.manualEpochStartNotifier.CurrentEpoch()
 
 	argEndProcess := endProcess.ArgEndProcess{
 		Reason: core.ImportComplete,
 		Description: fmt.Sprintf("import ended because data from epochs %d or %d does not exist",
 			crtEpoch-1, crtEpoch),
+	}
+	if errors.Is(cause, storage.ErrImportSourceUnreadable) {
+		argEndProcess = endProcess.ArgEndProcess{
+			Reason:      core.ImportFailed,
+			Description: "import stopped: " + cause.Error(),
+		}
 	}
 
 	time.Sleep(sr.delayBeforeGracefulClose)

@@ -106,3 +106,11 @@ var ErrInvalidDatabasePath = errors.New("invalid database path")
 
 // ErrDBIsClosed is raised when the DB is closed
 var ErrDBIsClosed = errors.New("DB is closed")
+
+// ErrReadOnlyPersister signals a write or a destroy refused by a persister opened read-only
+var ErrReadOnlyPersister = errors.New("the persister is read-only")
+
+// ErrImportSourceUnreadable signals an import source database that is on disk but cannot be read: its
+// path cannot be checked, it cannot be opened read-only, or a read fails after it opened. The error
+// it wraps says which.
+var ErrImportSourceUnreadable = errors.New("the import source database cannot be read")
