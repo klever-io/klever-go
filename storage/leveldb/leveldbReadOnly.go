@@ -10,6 +10,7 @@ import (
 	"github.com/klever-io/klever-go/storage"
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/opt"
+	lvlstorage "github.com/syndtr/goleveldb/leveldb/storage"
 )
 
 var _ storage.Persister = (*ReadOnlyDB)(nil)
@@ -20,6 +21,12 @@ const (
 
 	// readOnlyPathErrFormat adds the path of the database to an error: the error, then the path
 	readOnlyPathErrFormat = "%w for read-only path %s"
+
+	// readOnlyStrict refuses a damaged journal record or manifest edit instead of letting goleveldb
+	// skip it while the journal is replayed in memory: skipping it would expose an incomplete source
+	// as if it were whole. A torn last journal record is removed before goleveldb replays the journal
+	// (see tornJournalStorage), so the replay stays strict about every record before it.
+	readOnlyStrict = opt.DefaultStrict | opt.StrictManifest | opt.StrictJournal
 )
 
 // ReadOnlyDB is a LevelDB persister that only reads an existing database. It
@@ -30,6 +37,7 @@ const (
 type ReadOnlyDB struct {
 	*baseLevelDb
 	path string
+	stor lvlstorage.Storage
 }
 
 // NewReadOnlyDB opens the LevelDB database at path read-only. The directory and
@@ -44,21 +52,16 @@ func NewReadOnlyDB(path string, maxOpenFiles int) (*ReadOnlyDB, error) {
 		return nil, err
 	}
 
-	strict, err := readOnlyStrictness(path)
-	if err != nil {
-		return nil, err
-	}
-
 	options := &opt.Options{
 		// disable internal cache
 		BlockCacheCapacity:     -1,
 		OpenFilesCacheCapacity: maxOpenFiles,
 		ReadOnly:               true,
 		ErrorIfMissing:         true,
-		Strict:                 strict,
+		Strict:                 readOnlyStrict,
 	}
 
-	db, err := openLevelDBReadOnly(path, options)
+	db, stor, err := openLevelDBReadOnly(path, options)
 	if err != nil {
 		return nil, fmt.Errorf(readOnlyPathErrFormat, err, path)
 	}
@@ -66,27 +69,8 @@ func NewReadOnlyDB(path string, maxOpenFiles int) (*ReadOnlyDB, error) {
 	return &ReadOnlyDB{
 		baseLevelDb: &baseLevelDb{db: db},
 		path:        path,
+		stor:        stor,
 	}, nil
-}
-
-// readOnlyStrictness refuses a damaged journal record or manifest edit instead of letting goleveldb
-// skip it while the journal is replayed in memory: skipping it would expose an incomplete source as
-// if it were whole. A journal whose last record was cut short, as a crash of the source node leaves
-// it, is the one exception: that record is dropped, as the node itself does when it reopens the
-// database, and every record before it is still read.
-func readOnlyStrictness(path string) (opt.Strict, error) {
-	strict := opt.DefaultStrict | opt.StrictManifest | opt.StrictJournal
-
-	torn, err := journalsEndTorn(path)
-	if err != nil {
-		return 0, fmt.Errorf(readOnlyPathErrFormat, err, path)
-	}
-	if torn {
-		log.Warn("read-only open: a journal ends in a record cut short, that record is dropped", "path", path)
-		strict &^= opt.StrictJournal
-	}
-
-	return strict, nil
 }
 
 // checkExistingLevelDB refuses a path that is not a LevelDB database already on
@@ -113,16 +97,17 @@ func checkExistingLevelDB(path string) error {
 }
 
 // openLevelDBReadOnly retries a busy database like openLevelDB does, but never
-// falls back to leveldb.RecoverFile: a recovery rewrites the MANIFEST.
-func openLevelDBReadOnly(path string, options *opt.Options) (*leveldb.DB, error) {
+// falls back to leveldb.RecoverFile: a recovery rewrites the MANIFEST. It returns
+// the storage under the database, which the caller closes after the database.
+func openLevelDBReadOnly(path string, options *opt.Options) (*leveldb.DB, lvlstorage.Storage, error) {
 	retries := 0
 	for {
-		db, err := leveldb.OpenFile(path, options)
+		db, stor, err := openReadOnlyStorage(path, options)
 		if err == nil {
-			return db, nil
+			return db, stor, nil
 		}
 		if err.Error() != resourceUnavailable {
-			return nil, err
+			return nil, nil, err
 		}
 
 		log.Debug("error opening read-only DB",
@@ -134,9 +119,26 @@ func openLevelDBReadOnly(path string, options *opt.Options) (*leveldb.DB, error)
 		time.Sleep(timeBetweenRetries)
 		retries++
 		if retries > maxRetries {
-			return nil, fmt.Errorf("%w, retried %d number of times", err, maxRetries)
+			return nil, nil, fmt.Errorf("%w, retried %d number of times", err, maxRetries)
 		}
 	}
+}
+
+// openReadOnlyStorage opens the database like leveldb.OpenFile does, through a storage that drops a
+// torn last journal record before goleveldb replays it
+func openReadOnlyStorage(path string, options *opt.Options) (*leveldb.DB, lvlstorage.Storage, error) {
+	stor, err := lvlstorage.OpenFile(path, true)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	db, err := leveldb.Open(&tornJournalStorage{Storage: stor, path: path}, options)
+	if err != nil {
+		_ = stor.Close()
+		return nil, nil, err
+	}
+
+	return db, stor, nil
 }
 
 // Put is refused: the database is read-only
@@ -183,7 +185,13 @@ func (s *ReadOnlyDB) Init() error {
 
 // Close releases the database files and the shared lock
 func (s *ReadOnlyDB) Close() error {
-	return s.db.Close()
+	err := s.db.Close()
+	errStor := s.stor.Close()
+	if err != nil {
+		return err
+	}
+
+	return errStor
 }
 
 // Remove is refused: the database is read-only

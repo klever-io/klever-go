@@ -398,6 +398,80 @@ func TestReadOnlyDB_UndecodableJournalBatchFailsTheOpen(t *testing.T) {
 	storagetest.RequireDirUnchanged(t, before, dir, "a refused open changed the database files")
 }
 
+// A torn last journal record does not relax the replay: an undecodable batch before it is still
+// refused, and only the torn record itself is dropped.
+func TestReadOnlyDB_UndecodableJournalBatchWithATornTailFailsTheOpen(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	journalPath := writeJournalOnlyDB(t, dir, 10)
+	records := readJournal(t, journalPath)
+	records[0] = []byte("bad")
+	rewriteJournal(t, journalPath, records)
+	journal, err := os.ReadFile(journalPath) // #nosec G304 -- a journal under the test directory
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(journalPath, journal[:len(journal)-5], 0o600))
+	before := storagetest.SnapshotDir(t, dir)
+
+	db, err := leveldb.NewReadOnlyDB(dir, 10)
+	require.Nil(t, db)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), journalDamagedText, "the journal chunks before the torn tail are whole")
+
+	storagetest.RequireDirUnchanged(t, before, dir, "a refused open changed the database files")
+}
+
+// Only the journals goleveldb replays are checked: an obsolete journal and a .log file that is not a
+// journal are left alone, even damaged, as goleveldb itself ignores them.
+func TestReadOnlyDB_JournalsThatAreNotReplayedAreNotChecked(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeJournalOnlyDB(t, dir, 10)
+	// reopening the database moves the pairs to a table and starts a newer journal
+	reopened, err := goleveldb.OpenFile(dir, nil)
+	require.NoError(t, err)
+	require.NoError(t, reopened.Close())
+	journals, err := filepath.Glob(filepath.Join(dir, "*.log"))
+	require.NoError(t, err)
+	require.Len(t, journals, 1)
+	var current int
+	_, err = fmt.Sscanf(filepath.Base(journals[0]), "%06d.log", &current)
+	require.NoError(t, err)
+	require.Greater(t, current, 1, "an older journal number is free and is not the previous journal")
+
+	damaged := []byte{0xde, 0xad, 0xbe, 0xef, 4, 0, 1, 'j', 'u', 'n', 'k', 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%06d.log", current-1)), damaged, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "debug.log"), damaged, 0o600))
+	before := storagetest.SnapshotDir(t, dir)
+
+	db, err := leveldb.NewReadOnlyDB(dir, 10)
+	require.NoError(t, err)
+	got, err := db.Get([]byte("key9"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("val"), got)
+	require.NoError(t, db.Close())
+
+	storagetest.RequireDirUnchanged(t, before, dir, "opening the database changed its files")
+}
+
+// Close releases the storage under the database with its shared lock, so a writer can open the
+// database again.
+func TestReadOnlyDB_CloseReleasesTheLock(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeSourceDB(t, dir, map[string]string{"key": "val"})
+
+	db, err := leveldb.NewReadOnlyDB(dir, 10)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	writer, err := goleveldb.OpenFile(dir, nil)
+	require.NoError(t, err, "the read-only open still holds the lock")
+	require.NoError(t, writer.Close())
+}
+
 // A damaged manifest edit is refused: goleveldb would otherwise drop it and open the database with
 // an older view of its tables.
 func TestReadOnlyDB_DamagedManifestEditFailsTheOpen(t *testing.T) {

@@ -3,8 +3,6 @@ package leveldb
 import (
 	"bytes"
 	"encoding/binary"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -41,7 +39,7 @@ func journalChunk(chunkType byte, payload []byte) []byte {
 	return chunk
 }
 
-func TestJournalEndsTorn(t *testing.T) {
+func TestJournalWholeLength(t *testing.T) {
 	t.Parallel()
 
 	small := [][]byte{[]byte("record-1"), []byte("record-2"), []byte("record-3")}
@@ -59,6 +57,9 @@ func TestJournalEndsTorn(t *testing.T) {
 		return bytes.Join(parts, nil)
 	}
 	full := journalChunk(journalFullChunk, []byte("record"))
+	// where the last small record starts, and where the record after "record-1" starts
+	record3Start := len(clean) - journalHeaderSize - len("record-3")
+	largeStart := journalHeaderSize + len("record-1")
 
 	flip := func(data []byte, at int) []byte {
 		damaged := append([]byte(nil), data...)
@@ -70,6 +71,7 @@ func TestJournalEndsTorn(t *testing.T) {
 		name    string
 		data    []byte
 		torn    bool
+		whole   int // the length kept when the journal ends torn
 		damaged bool
 	}{
 		{name: "empty journal", data: nil},
@@ -77,11 +79,12 @@ func TestJournalEndsTorn(t *testing.T) {
 		{name: "whole journal with a record across blocks", data: spanning},
 		{name: "whole journal with a padded block", data: padded},
 		{name: "journal ending in the padding of a block", data: padded[:journalBlockSize-1]},
-		{name: "last payload cut short", data: clean[:len(clean)-3], torn: true},
-		{name: "last header cut short", data: clean[:len(clean)-len("record-3")-journalHeaderSize+3], torn: true},
-		{name: "zeros after the last record", data: append(append([]byte(nil), clean...), make([]byte, 64)...), torn: true},
-		{name: "last chunk fails its checksum", data: flip(clean, len(clean)-1), torn: true},
-		{name: "record across blocks missing its last chunk", data: spanning[:2*journalBlockSize], torn: true},
+		{name: "last payload cut short", data: clean[:len(clean)-3], torn: true, whole: record3Start},
+		{name: "last header cut short", data: clean[:record3Start+3], torn: true, whole: record3Start},
+		{name: "zeros after the last record", data: append(append([]byte(nil), clean...), make([]byte, 64)...), torn: true, whole: len(clean)},
+		{name: "last chunk fails its checksum", data: flip(clean, len(clean)-1), torn: true, whole: record3Start},
+		{name: "record across blocks missing its last chunk", data: spanning[:2*journalBlockSize], torn: true, whole: largeStart},
+		{name: "record across blocks cut inside its first chunk", data: spanning[:journalBlockSize-1], torn: true, whole: largeStart},
 		{name: "first record fails its checksum", data: flip(clean, journalHeaderSize+1), damaged: true},
 		{name: "chunk of an invalid type with a valid checksum", data: chunks(journalChunk(9, []byte("a")), full), damaged: true},
 		{name: "middle chunk without a first chunk", data: chunks(journalChunk(journalMiddleChunk, []byte("a")), full), damaged: true},
@@ -92,53 +95,20 @@ func TestJournalEndsTorn(t *testing.T) {
 		{name: "middle chunk of a record across blocks is damaged", data: flip(spanning, journalBlockSize+journalHeaderSize+1), damaged: true},
 		{name: "damage followed by a torn tail", data: flip(clean[:len(clean)-3], journalHeaderSize+1), damaged: true},
 	} {
-		torn, err := journalEndsTorn(tc.data)
+		whole, err := journalWholeLength(tc.data)
 		if tc.damaged {
 			require.ErrorIs(t, err, errJournalDamaged, tc.name)
 			continue
 		}
 		require.NoError(t, err, tc.name)
-		require.Equal(t, tc.torn, torn, tc.name)
+		if !tc.torn {
+			require.Equal(t, len(tc.data), whole, tc.name)
+			continue
+		}
+		require.Equal(t, tc.whole, whole, tc.name)
+		// what is kept is a whole journal
+		kept, err := journalWholeLength(tc.data[:whole])
+		require.NoError(t, err, tc.name)
+		require.Equal(t, whole, kept, tc.name)
 	}
-}
-
-func TestJournalsEndTorn_UnreadablePathFails(t *testing.T) {
-	t.Parallel()
-
-	_, err := journalsEndTorn(filepath.Join(t.TempDir(), "missing"))
-	require.ErrorIs(t, err, os.ErrNotExist)
-}
-
-// Every journal of the database is checked, not only the last one, and a path holding pattern
-// characters is read as it is.
-func TestJournalsEndTorn_ChecksEveryJournal(t *testing.T) {
-	t.Parallel()
-
-	clean := writeJournal(t, []byte("record-1"), []byte("record-2"))
-	torn := clean[:len(clean)-3]
-	damaged := append([]byte(nil), clean...)
-	damaged[journalHeaderSize+1] ^= 0xff
-
-	writeDir := func(first []byte, second []byte) string {
-		dir := filepath.Join(t.TempDir(), "backup [x")
-		require.NoError(t, os.Mkdir(dir, 0o700))
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "000001.log"), first, 0o600))
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "000002.log"), second, 0o600))
-		// files that are not journals are not read as journals
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "LOG"), damaged, 0o600))
-		require.NoError(t, os.Mkdir(filepath.Join(dir, "000003.log"), 0o700))
-		return dir
-	}
-
-	endsTorn, err := journalsEndTorn(writeDir(clean, clean))
-	require.NoError(t, err)
-	require.False(t, endsTorn)
-
-	endsTorn, err = journalsEndTorn(writeDir(torn, clean))
-	require.NoError(t, err)
-	require.True(t, endsTorn, "the first journal ends torn")
-
-	_, err = journalsEndTorn(writeDir(damaged, clean))
-	require.ErrorIs(t, err, errJournalDamaged)
-	require.ErrorContains(t, err, "000001.log")
 }

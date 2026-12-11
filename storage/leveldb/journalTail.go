@@ -1,13 +1,13 @@
 package leveldb
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-	"strings"
+	"io"
 
+	"github.com/syndtr/goleveldb/leveldb/storage"
 	"github.com/syndtr/goleveldb/leveldb/util"
 )
 
@@ -24,50 +24,66 @@ const (
 	journalLastChunk   = 4
 )
 
-// journalSuffix ends the name of every journal file of a LevelDB database
-const journalSuffix = ".log"
-
 // errJournalDamaged signals a journal damaged before its last record
 var errJournalDamaged = errors.New("the journal is damaged before its last record")
 
-// journalsEndTorn checks every journal of the LevelDB database at path without writing to it. It
-// returns true when a journal ends in a record cut short, the way a crash or a power loss leaves it,
-// and an error when a journal is damaged anywhere before its last record. The directory is listed
-// rather than matched with a pattern, so a path holding pattern characters such as [ is read as is.
-func journalsEndTorn(path string) (bool, error) {
-	entries, err := os.ReadDir(path)
-	if err != nil {
-		return false, err
-	}
-
-	torn := false
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), journalSuffix) {
-			continue
-		}
-
-		journal := filepath.Join(path, entry.Name())
-		data, errRead := os.ReadFile(journal) // #nosec G304 -- a journal of the database being opened
-		if errRead != nil {
-			return false, errRead
-		}
-
-		endsTorn, errCheck := journalEndsTorn(data)
-		if errCheck != nil {
-			return false, fmt.Errorf("%w: %s", errCheck, entry.Name())
-		}
-		torn = torn || endsTorn
-	}
-
-	return torn, nil
+// tornJournalStorage hands goleveldb the journals it replays without their torn last record, so the
+// open stays strict about every record before it. goleveldb opens only the journals it replays, so a
+// journal it ignores, such as an obsolete one, is never checked. Nothing is written: the journal is
+// read into memory and the shortened copy is served from there.
+type tornJournalStorage struct {
+	storage.Storage
+	path string
 }
 
-// journalEndsTorn walks the chunks of one journal. Damage that runs to the end of the file is a torn
-// last record: a header or a payload cut short, a last chunk whose checksum fails, a tail of zeros,
-// or a record whose last chunk is missing. Any other damage is followed by data and is an error.
-func journalEndsTorn(data []byte) (bool, error) {
+// Open checks a journal before goleveldb replays it. A journal damaged before its last record is
+// refused, and a journal whose last record was cut short, the way a crash or a power loss leaves it,
+// is served without that record, as the node itself drops it when it reopens the database.
+func (s *tornJournalStorage) Open(fd storage.FileDesc) (storage.Reader, error) {
+	reader, err := s.Storage.Open(fd)
+	if err != nil || fd.Type != storage.TypeJournal {
+		return reader, err
+	}
+
+	data, err := io.ReadAll(reader)
+	errClose := reader.Close()
+	if err != nil {
+		return nil, err
+	}
+	if errClose != nil {
+		return nil, errClose
+	}
+
+	whole, err := journalWholeLength(data)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s", err, fd)
+	}
+	if whole < len(data) {
+		log.Warn("read-only open: a journal ends in a record cut short, that record is dropped",
+			"path", s.path, "journal", fd.String(), "dropped bytes", len(data)-whole)
+	}
+
+	return memoryReader{Reader: bytes.NewReader(data[:whole])}, nil
+}
+
+// memoryReader serves a journal read into memory
+type memoryReader struct {
+	*bytes.Reader
+}
+
+// Close does nothing: the journal is in memory
+func (memoryReader) Close() error {
+	return nil
+}
+
+// journalWholeLength walks the chunks of one journal and returns the length of its whole records.
+// Damage that runs to the end of the file is a torn last record: a header or a payload cut short, a
+// last chunk whose checksum fails, a tail of zeros, or a record whose last chunk is missing. The
+// length then stops where that record starts. Any other damage is followed by data and is an error.
+func journalWholeLength(data []byte) (int, error) {
 	size := len(data)
 	offset := 0
+	recordStart := 0
 	inRecord := false
 
 	for offset < size {
@@ -78,18 +94,28 @@ func journalEndsTorn(data []byte) (bool, error) {
 			continue
 		}
 		end, torn, err := checkJournalChunk(data, offset, blockEnd)
-		if torn || err != nil {
-			return torn, err
+		if err != nil {
+			return 0, err
+		}
+		if !inRecord {
+			recordStart = offset
+		}
+		if torn {
+			return recordStart, nil
 		}
 
 		inRecord, err = nextJournalState(inRecord, data[offset+6])
 		if err != nil {
-			return false, journalDamage(offset, err.Error())
+			return 0, journalDamage(offset, err.Error())
 		}
 		offset = end
 	}
 
-	return inRecord, nil
+	if inRecord {
+		return recordStart, nil
+	}
+
+	return size, nil
 }
 
 // checkJournalChunk checks the chunk at offset, in the block that ends at blockEnd. It returns where
