@@ -1095,6 +1095,7 @@ func createPersisterDataForEpoch(args *StorerArgs, epoch uint32, shard string) (
 	err = p.persister.Init()
 	if err != nil {
 		log.Warn("init old persister", "error", err.Error())
+		closeOpenPersisters([]*persisterData{p}, nil, args.Identifier)
 		return nil, err
 	}
 

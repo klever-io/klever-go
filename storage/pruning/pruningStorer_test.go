@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -180,6 +181,35 @@ func TestNewShardedPruningStorer_OkValsShouldWork(t *testing.T) {
 	assert.NotNil(t, ps)
 	assert.Nil(t, err)
 	assert.False(t, ps.IsInterfaceNil())
+}
+
+func TestNewPruningStorer_EpochFailingToInitShouldReleaseItsPersister(t *testing.T) {
+	t.Parallel()
+
+	epochPath := filepath.Join(t.TempDir(), "Epoch_0", "id")
+	errInit := errors.New("init failed")
+	args := getDefaultArgs()
+	args.PathManager = &mock.PathManagerStub{PathForEpochCalled: func(_ uint32, _ string) string {
+		return epochPath
+	}}
+	args.PersisterFactory = &mock.PersisterFactoryStub{
+		CreateCalled: func(path string) (storage.Persister, error) {
+			db, err := leveldb.NewSerialDB(path, 1, 20, 10)
+			if err != nil {
+				return nil, err
+			}
+
+			return &initFailingPersister{Persister: db, err: errInit}, nil
+		},
+	}
+
+	ps, err := pruning.NewPruningStorer(args)
+	require.ErrorIs(t, err, errInit)
+	require.Nil(t, ps)
+
+	db, err := leveldb.NewSerialDB(epochPath, 1, 20, 10)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
 }
 
 func TestPruningStorer_PutAndGetShouldWork(t *testing.T) {
@@ -982,6 +1012,15 @@ func (cp *countingPersister) DestroyClosed() error {
 	cp.counter.mut.Unlock()
 
 	return cp.Persister.DestroyClosed()
+}
+
+type initFailingPersister struct {
+	storage.Persister
+	err error
+}
+
+func (ip *initFailingPersister) Init() error {
+	return ip.err
 }
 
 // newImportSourceStorerArgs mirrors the pruning storers import-db opens over the
