@@ -61,7 +61,8 @@ const (
 	EpochByHashUnit UnitType = 7
 	// BlockHashByTxHashUnit is the blocks hash by tx hash storage unit identifier
 	BlockHashByTxHashUnit UnitType = 8
-	BlocksMetadataUnit    UnitType = 9
+	// BlocksMetadataUnit is the blocks metadata storage unit identifier
+	BlocksMetadataUnit UnitType = 9
 )
 
 // HeadersPool defines what a headers pool structure can perform
