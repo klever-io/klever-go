@@ -78,7 +78,8 @@ func (memoryReader) Close() error {
 
 // journalWholeLength walks the chunks of one journal and returns the length of its whole records.
 // Damage that runs to the end of the file is a torn last record: a header or a payload cut short, a
-// last chunk whose checksum fails, a tail of zeros, or a record whose last chunk is missing. The
+// last chunk whose checksum fails, even when zeros follow it, a tail of zeros, or a record whose
+// last chunk is missing. The
 // length then stops where that record starts. Any other damage is followed by data and is an error.
 func journalWholeLength(data []byte) (int, error) {
 	size := len(data)
@@ -137,7 +138,9 @@ func checkJournalChunk(data []byte, offset int, blockEnd int) (int, bool, error)
 		return 0, true, nil
 	}
 	if checksum != util.NewCRC(data[offset+6:end]).Value() {
-		if end == size {
+		// only zeros after it: a filesystem that extends the file before writing its data leaves
+		// the record cut short and the rest zero, so the declared length fits in the file
+		if allZero(data[end:]) {
 			return 0, true, nil
 		}
 		return 0, false, journalDamage(offset, "checksum mismatch")

@@ -83,6 +83,8 @@ func TestJournalWholeLength(t *testing.T) {
 		{name: "last header cut short", data: clean[:record3Start+3], torn: true, whole: record3Start},
 		{name: "zeros after the last record", data: append(append([]byte(nil), clean...), make([]byte, 64)...), torn: true, whole: len(clean)},
 		{name: "last chunk fails its checksum", data: flip(clean, len(clean)-1), torn: true, whole: record3Start},
+		{name: "last payload cut short and followed by zeros", data: append(append([]byte(nil), clean[:len(clean)-3]...), make([]byte, 64)...), torn: true, whole: record3Start},
+		{name: "chunk failing its checksum followed by zeros then data", data: append(append(flip(clean, journalHeaderSize+1), make([]byte, 16)...), full...), damaged: true},
 		{name: "record across blocks missing its last chunk", data: spanning[:2*journalBlockSize], torn: true, whole: largeStart},
 		{name: "record across blocks cut inside its first chunk", data: spanning[:journalBlockSize-1], torn: true, whole: largeStart},
 		{name: "first record fails its checksum", data: flip(clean, journalHeaderSize+1), damaged: true},

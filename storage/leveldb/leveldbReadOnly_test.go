@@ -310,6 +310,31 @@ func TestReadOnlyDB_TornLastJournalRecordIsDropped(t *testing.T) {
 	storagetest.RequireDirUnchanged(t, before, dir, "opening a torn journal changed the database files")
 }
 
+// A last record cut short and followed by zeros, as a power loss leaves it on a filesystem that
+// extends the file before writing its data, is dropped like any torn last record.
+func TestReadOnlyDB_TornLastJournalRecordFollowedByZerosIsDropped(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	journalPath := writeJournalOnlyDB(t, dir, 50)
+	journal, err := os.ReadFile(journalPath) // #nosec G304 -- a journal under the test directory
+	require.NoError(t, err)
+	journal = append(journal[:len(journal)-5], make([]byte, 4096)...)
+	require.NoError(t, os.WriteFile(journalPath, journal, 0o600))
+	before := storagetest.SnapshotDir(t, dir)
+
+	db, err := leveldb.NewReadOnlyDB(dir, 10)
+	require.NoError(t, err)
+	got, err := db.Get([]byte("key48"))
+	require.NoError(t, err, "a record before the torn one is read")
+	require.Equal(t, []byte("val"), got)
+	_, err = db.Get([]byte("key49"))
+	require.ErrorIs(t, err, storage.ErrKeyNotFound, "the torn record is dropped")
+	require.NoError(t, db.Close())
+
+	storagetest.RequireDirUnchanged(t, before, dir, "opening a torn journal changed the database files")
+}
+
 // Damage before the last record is refused even when the journal also ends torn.
 func TestReadOnlyDB_DamagedJournalRecordWithATornTailFailsTheOpen(t *testing.T) {
 	t.Parallel()
@@ -469,6 +494,26 @@ func TestReadOnlyDB_CloseReleasesTheLock(t *testing.T) {
 
 	writer, err := goleveldb.OpenFile(dir, nil)
 	require.NoError(t, err, "the read-only open still holds the lock")
+	require.NoError(t, writer.Close())
+}
+
+// A refused open closes the storage it opened, so it does not keep the shared lock on the source.
+// The batch cannot be decoded, so the open fails inside goleveldb, after the storage is open.
+func TestReadOnlyDB_RefusedOpenReleasesTheLock(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	journalPath := writeJournalOnlyDB(t, dir, 10)
+	records := readJournal(t, journalPath)
+	records[0] = []byte("bad")
+	rewriteJournal(t, journalPath, records)
+
+	db, err := leveldb.NewReadOnlyDB(dir, 10)
+	require.Nil(t, db)
+	require.Error(t, err)
+
+	writer, err := goleveldb.OpenFile(dir, nil)
+	require.NoError(t, err, "the refused open still holds the lock")
 	require.NoError(t, writer.Close())
 }
 
