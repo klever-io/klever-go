@@ -9,9 +9,12 @@ import (
 	"github.com/klever-io/klever-go/config"
 	consensusMock "github.com/klever-io/klever-go/core/consensus/mock"
 	"github.com/klever-io/klever-go/core/fork"
+	"github.com/klever-io/klever-go/core/process"
+	"github.com/klever-io/klever-go/core/process/block/bootstrapStorage"
 	"github.com/klever-io/klever-go/core/watchdog"
 	"github.com/klever-io/klever-go/data"
 	"github.com/klever-io/klever-go/data/block"
+	"github.com/klever-io/klever-go/data/retriever"
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/indexer"
 	"github.com/klever-io/klever-go/kapps"
@@ -191,5 +194,53 @@ func TestNode_StartProposalController(t *testing.T) {
 		params, err := n.GetProposalParameters()
 		require.Nil(t, err)
 		require.NotEmpty(t, params)
+	})
+}
+
+func TestNode_CreateAndLoadBootstrapper(t *testing.T) {
+	t.Parallel()
+
+	newNode := func(t *testing.T, startEpoch uint32) *Node {
+		marshalizer := &commonMock.MarshalizerMock{}
+		bootStorer, err := bootstrapStorage.NewBootstrapStorer(marshalizer, commonMock.NewStorerMock("", 0))
+		require.Nil(t, err)
+
+		return &Node{
+			bootStorer:               bootStorer,
+			forkDetector:             &commonMock.ForkDetectorMock{},
+			blockProcessor:           &consensusMock.BlockProcessorMock{},
+			blkc:                     &commonMock.BlockChainMock{},
+			internalMarshalizer:      marshalizer,
+			store:                    &commonMock.ChainStorerMock{},
+			uint64ByteSliceConverter: commonMock.NewNonceHashConverterMock(),
+			nodesCoordinator:         &commonMock.NodesCoordinatorMock{},
+			epochStartTrigger:        &commonMock.EpochStartTriggerStub{},
+			dataPool: &commonMock.PoolsHolderStub{
+				HeadersCalled: func() retriever.HeadersPool { return &commonMock.HeadersCacherStub{} },
+			},
+			slotManager:            &consensusMock.SlotManagerMock{},
+			hasher:                 &commonMock.HasherMock{},
+			requestHandler:         &commonMock.RequestHandlerStub{},
+			accounts:               &commonMock.AccountsStub{},
+			blocksBlackListHandler: &commonMock.BlackListHandlerStub{},
+			messenger:              &commonMock.MessengerStub{},
+			startEpoch:             startEpoch,
+		}
+	}
+
+	t.Run("start epoch above zero with no stored blocks stops the node", func(t *testing.T) {
+		t.Parallel()
+
+		n := newNode(t, 3)
+		err := n.createAndLoadBootstrapper()
+		require.ErrorIs(t, err, process.ErrCannotFallBackToGenesis)
+	})
+
+	t.Run("start epoch zero with no stored blocks starts from genesis", func(t *testing.T) {
+		t.Parallel()
+
+		n := newNode(t, 0)
+		require.Nil(t, n.createAndLoadBootstrapper())
+		require.NotNil(t, n.bootstrapper)
 	})
 }
