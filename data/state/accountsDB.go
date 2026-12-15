@@ -77,6 +77,7 @@ type AccountsDB struct {
 	numProofWalks        atomic.Int32
 	processingMode       core.NodeProcessingMode
 	numCheckpoints       uint32
+	mutCheckpoints       sync.Mutex
 	loadCodeMeasurements *loadingMeasurements
 }
 
@@ -1024,7 +1025,7 @@ func (adb *AccountsDB) SnapshotState(rootHash []byte, ctx context.Context) {
 
 		// Recording a checkpoint that was never completed would overstate the persisted count.
 		if errSnapshot == nil {
-			adb.increaseNumCheckpoints()
+			adb.increaseNumCheckpoints(trieStorageManager)
 		}
 
 		stats.SnapshotFinished()
@@ -1089,7 +1090,7 @@ func (adb *AccountsDB) SetStateCheckpoint(rootHash []byte, ctx context.Context) 
 
 		// Recording a checkpoint that was never completed would overstate the persisted count.
 		if errCheckpoint == nil {
-			adb.increaseNumCheckpoints()
+			adb.increaseNumCheckpoints(trieStorageManager)
 		}
 
 		stats.SnapshotFinished()
@@ -1100,12 +1101,13 @@ func (adb *AccountsDB) SetStateCheckpoint(rootHash []byte, ctx context.Context) 
 	}
 }
 
-func (adb *AccountsDB) increaseNumCheckpoints() {
-	trieStorageManager := adb.mainTrie.GetStorageManager()
+func (adb *AccountsDB) increaseNumCheckpoints(trieStorageManager data.StorageManager) {
 	time.Sleep(time.Duration(trieStorageManager.GetSnapshotDbBatchDelay()) * time.Second)
-	atomic.AddUint32(&adb.numCheckpoints, 1)
 
-	numCheckpoints := atomic.LoadUint32(&adb.numCheckpoints)
+	adb.mutCheckpoints.Lock()
+	defer adb.mutCheckpoints.Unlock()
+
+	numCheckpoints := atomic.AddUint32(&adb.numCheckpoints, 1)
 	numCheckpointsVal := make([]byte, 4)
 	binary.BigEndian.PutUint32(numCheckpointsVal, numCheckpoints)
 
