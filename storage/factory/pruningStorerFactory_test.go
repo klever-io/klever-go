@@ -1,6 +1,7 @@
 package factory
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -674,6 +675,32 @@ func TestStorageServiceFactory_FailedCreateForMetaKeepsTheStoredData(t *testing.
 	hash, err := store.GetStorer(retriever.HdrNonceHashDataUnit).Get([]byte("nonce"))
 	require.NoError(t, err)
 	require.Equal(t, []byte("blockHash"), hash)
+}
+
+func TestStorageServiceFactory_ReleaseStorersAfterFailureClosesEveryStorerWithoutDestroying(t *testing.T) {
+	t.Parallel()
+
+	closed := make([]string, 0)
+	newStorer := func(name string, closeErr error) *mock.StorerStub {
+		return &mock.StorerStub{
+			CloseCalled: func() error {
+				closed = append(closed, name)
+				return closeErr
+			},
+			DestroyUnitCalled: func() error {
+				require.Fail(t, "storer destroyed", name)
+				return nil
+			},
+		}
+	}
+
+	storers := []storage.Storer{
+		newStorer("first", errors.New("close failed")),
+		newStorer("second", nil),
+	}
+	(&StorageServiceFactory{}).releaseStorersAfterFailure(storers)
+
+	require.Equal(t, []string{"first", "second"}, closed)
 }
 
 func TestShippedConfig_OpensTheMetaStoreWithLookupExtensions(t *testing.T) {
