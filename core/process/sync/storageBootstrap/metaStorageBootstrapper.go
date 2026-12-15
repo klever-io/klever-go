@@ -32,6 +32,7 @@ func NewMetaStorageBootstrapper(arguments ArgsMetaStorageBootstrapper) (*metaSto
 
 		uint64Converter:    arguments.Uint64Converter,
 		bootstrapSlotIndex: arguments.BootstrapSlotIndex,
+		startEpoch:         arguments.StartEpoch,
 		chainID:            arguments.ChainID,
 	}
 

@@ -288,7 +288,7 @@ type Bootstrapper interface {
 	Close() error
 	AddSyncStateListener(func(isSyncing bool))
 	GetNodeState() core.NodeState
-	LoadStorage()
+	LoadStorage() error
 	LoadSyncUntil(syncUntil uint32)
 	ReachedSyncUntil(header data.HeaderHandler) bool
 	LoadStopNodeChannel(chanStopNodeProcess chan endProcess.ArgEndProcess)

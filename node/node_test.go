@@ -467,6 +467,18 @@ func TestWithConsensusMonitoring(t *testing.T) {
 	})
 }
 
+func TestWithStartEpoch(t *testing.T) {
+	t.Parallel()
+
+	n, err := createNode(t)
+	require.NoError(t, err)
+	assert.Equal(t, uint32(0), n.GetStartEpoch())
+
+	err = n.ApplyOptions(node.WithStartEpoch(7))
+	require.NoError(t, err)
+	assert.Equal(t, uint32(7), n.GetStartEpoch())
+}
+
 func TestCreateTransaction_ShouldWork(t *testing.T) {
 	t.Parallel()
 

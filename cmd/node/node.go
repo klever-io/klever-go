@@ -154,6 +154,7 @@ func createNode(
 		node.WithNetworkShardingCollector(networkShardingCollector),
 		node.WithConsensusType("bls"),
 		node.WithBootstrapSlotIndex(bootstrapSlotIndex),
+		node.WithStartEpoch(epochStart),
 		node.WithBootStorer(process.BootStorer),
 		node.WithRequestedItemsHandler(requestedItemsHandler),
 		node.WithValidatorsProvider(process.ValidatorsProvider),

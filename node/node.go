@@ -130,6 +130,7 @@ type Node struct {
 	consensusType  string
 
 	bootstrapSlotIndex uint64
+	startEpoch         uint32
 
 	indexer                 process.Indexer
 	bootstrapper            process.Bootstrapper
@@ -295,17 +296,10 @@ func (n *Node) StartConsensus() error {
 		return err
 	}
 
-	n.bootstrapper, err = n.createBootstrapper(n.slotManager)
+	err = n.createAndLoadBootstrapper()
 	if err != nil {
 		return err
 	}
-
-	err = n.bootstrapper.SetStatusHandler(n.GetAppStatusHandler())
-	if err != nil {
-		log.Debug("cannot set app status handler for shard bootstrapper")
-	}
-
-	n.bootstrapper.LoadStorage()
 
 	epoch := n.currentEpoch()
 
@@ -517,6 +511,21 @@ func (n *Node) publishProposalController(controller kapps.ActiveProposalControll
 	}
 
 	return nil
+}
+
+func (n *Node) createAndLoadBootstrapper() error {
+	var err error
+	n.bootstrapper, err = n.createBootstrapper(n.slotManager)
+	if err != nil {
+		return err
+	}
+
+	err = n.bootstrapper.SetStatusHandler(n.GetAppStatusHandler())
+	if err != nil {
+		log.Debug("cannot set app status handler for shard bootstrapper")
+	}
+
+	return n.bootstrapper.LoadStorage()
 }
 
 func (n *Node) createBootstrapper(slotManager consensus.SlotManager) (process.Bootstrapper, error) {
