@@ -1,6 +1,7 @@
 package storageResolvers
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -76,7 +77,7 @@ func NewSliceResolver(arg ArgSliceResolver) (*sliceResolver, error) {
 func (sliceRes *sliceResolver) RequestDataFromHash(hash []byte, _ uint32) error {
 	mb, err := sliceRes.storage.Get(hash)
 	if err != nil {
-		sliceRes.signalGracefullyClose()
+		sliceRes.signalGracefullyClose(err)
 
 		return err
 	}
@@ -95,12 +96,16 @@ func (sliceRes *sliceResolver) RequestDataFromHash(hash []byte, _ uint32) error 
 // RequestDataFromHashArray searches the hashes in provided storage and then will send to self the message(s)
 func (sliceRes *sliceResolver) RequestDataFromHashArray(hashes [][]byte, _ uint32) error {
 	var errFetch error
+	var errUnreadable error
 	errorsFound := 0
 	mbsBuffSlice := make([][]byte, 0, len(hashes))
 	for _, hash := range hashes {
 		mb, errTemp := sliceRes.storage.Get(hash)
 		if errTemp != nil {
 			errFetch = fmt.Errorf("%w for hash %s", errTemp, logger.DisplayByteSlice(hash))
+			if errUnreadable == nil && errors.Is(errTemp, storage.ErrImportSourceUnreadable) {
+				errUnreadable = errFetch
+			}
 			log.Trace("fetchMbAsByteSlice missing",
 				"error", errFetch.Error(),
 				"hash", hash)
@@ -125,8 +130,12 @@ func (sliceRes *sliceResolver) RequestDataFromHashArray(hashes [][]byte, _ uint3
 
 	if errFetch != nil {
 		errFetch = fmt.Errorf("resolveMbRequestByHashArray last error %w from %d encountered errors", errFetch, errorsFound)
+		if errUnreadable != nil && !errors.Is(errFetch, storage.ErrImportSourceUnreadable) {
+			// a later plain miss must not hide an earlier read failure of the import source
+			errFetch = fmt.Errorf("%w; first unreadable source error: %w", errFetch, errUnreadable)
+		}
 
-		sliceRes.signalGracefullyClose()
+		sliceRes.signalGracefullyClose(errFetch)
 	}
 
 	return errFetch

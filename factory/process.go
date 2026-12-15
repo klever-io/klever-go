@@ -580,13 +580,21 @@ func newStorageResolver(
 	currentEpoch uint32,
 	chanGracefullyClose chan endProcess.ArgEndProcess,
 ) (retriever.ResolversContainerFactory, error) {
+	resolversContainerFactory, _, err := newStorageResolverWithStore(coreData, network, config, currentEpoch, chanGracefullyClose)
+
+	return resolversContainerFactory, err
+}
+
+// newStorageResolverWithStore is newStorageResolver that also returns the import source store the
+// resolvers read from
+func newStorageResolverWithStore(
+	coreData *CoreComponents,
+	network *NetworkComponents,
+	config *config.Config,
+	currentEpoch uint32,
+	chanGracefullyClose chan endProcess.ArgEndProcess,
+) (retriever.ResolversContainerFactory, retriever.StorageService, error) {
 	manualEpochStartNotifier := notifier.NewManualEpochStartNotifier()
-	defer func() {
-		// we need to call this after we wired all the notified components
-		if config.ImportDbConfig.IsImportDBMode {
-			manualEpochStartNotifier.NewEpoch(currentEpoch + 1)
-		}
-	}()
 
 	store, err := createImportSourceStore(
 		config,
@@ -596,18 +604,27 @@ func newStorageResolver(
 		currentEpoch,
 	)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
+	// The import source is opened read-only: this push only opens the epoch
+	// past the current one if the source has it, and creates nothing otherwise.
 	manualEpochStartNotifier.NewEpoch(currentEpoch + 1)
 
-	return createStorageResolversForMeta(
+	resolversContainerFactory, err := createStorageResolversForMeta(
 		coreData,
 		network,
 		store,
 		manualEpochStartNotifier,
 		chanGracefullyClose,
 	)
+	if err != nil {
+		// the resolvers were never built: release the import source's files and locks
+		log.LogIfError(store.CloseAll())
+		return nil, nil, err
+	}
+
+	return resolversContainerFactory, store, nil
 }
 
 func newMetaResolverContainerFactory(

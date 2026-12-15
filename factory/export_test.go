@@ -64,3 +64,15 @@ func NewStorageResolverForTest(
 ) (retriever.ResolversContainerFactory, error) {
 	return newStorageResolver(coreData, network, config, currentEpoch, chanGracefullyClose)
 }
+
+// NewStorageResolverWithStoreForTest calls newStorageResolverWithStore, so a test can close the
+// import source store the resolvers read from
+func NewStorageResolverWithStoreForTest(
+	coreData *CoreComponents,
+	network *NetworkComponents,
+	config *config.Config,
+	currentEpoch uint32,
+	chanGracefullyClose chan endProcess.ArgEndProcess,
+) (retriever.ResolversContainerFactory, retriever.StorageService, error) {
+	return newStorageResolverWithStore(coreData, network, config, currentEpoch, chanGracefullyClose)
+}

@@ -2,6 +2,7 @@ package factory
 
 import (
 	"path/filepath"
+	"reflect"
 
 	logger "github.com/klever-io/klever-go-logger"
 	"github.com/klever-io/klever-go/common"
@@ -28,6 +29,7 @@ type StorageServiceFactory struct {
 	epochStartNotifier     storage.EpochStartNotifier
 	oldDataCleanerProvider clean.OldDataCleanerProvider
 	currentEpoch           uint32
+	readOnly               bool
 }
 
 // NewStorageServiceFactory will return a new instance of StorageServiceFactory
@@ -71,12 +73,15 @@ func NewStorageServiceFactory(
 
 // NewImportSourceStorageServiceFactory returns a storage service factory for the
 // database an import-db run reads from. The source is the input of the import,
-// so its storers are built with old-epoch cleaning off whatever the node's
-// StoragePruning says: the storage resolvers push the source's pruning storers
-// past the current epoch, and with cleaning on that would destroy the oldest
-// Epoch_* directories of the database being imported. The node's own storage
-// keeps the configured pruning, so the config is validated as configured and
-// cleaning is turned off on a copy.
+// often a backup, so the node reads it and changes nothing:
+//   - every database is opened read-only, and an epoch or unit the source does
+//     not have gets an empty persister instead of a new database, so the epochs
+//     the storage resolvers push past the current one create nothing on disk;
+//   - old-epoch cleaning is off whatever the node's StoragePruning says;
+//   - a failed CreateForMeta closes the storers it had opened, never destroys them.
+//
+// The node's own storage keeps the configured pruning, so the config is
+// validated as configured and cleaning is turned off on a copy.
 func NewImportSourceStorageServiceFactory(
 	config *config.Config,
 	pathManager storage.PathManagerHandler,
@@ -93,7 +98,13 @@ func NewImportSourceStorageServiceFactory(
 	importSourceConfig := *config
 	importSourceConfig.StoragePruning.CleanOldEpochsData = false
 
-	return NewStorageServiceFactory(&importSourceConfig, pathManager, epochStartNotifier, currentEpoch)
+	psf, err := NewStorageServiceFactory(&importSourceConfig, pathManager, epochStartNotifier, currentEpoch)
+	if err != nil {
+		return nil, err
+	}
+	psf.readOnly = true
+
+	return psf, nil
 }
 
 // CreateForMeta will return the storage service which contains all storers needed for metachain
@@ -110,9 +121,7 @@ func (psf *StorageServiceFactory) CreateForMeta() (retriever.StorageService, err
 		// cleanup
 		if err != nil {
 			log.Error("create meta store", "error", err.Error())
-			for _, storer := range successfullyCreatedStorers {
-				_ = storer.DestroyUnit()
-			}
+			psf.releaseStorersAfterFailure(successfullyCreatedStorers)
 		}
 	}()
 
@@ -120,7 +129,7 @@ func (psf *StorageServiceFactory) CreateForMeta() (retriever.StorageService, err
 	metaHdrHashNonceUnitConfig := GetDBFromConfig(psf.generalConfig.Storages.HdrNonceHashStorage.DB)
 	dbPath := psf.pathManager.PathForStatic(psf.generalConfig.Storages.HdrNonceHashStorage.DB.FilePath)
 	metaHdrHashNonceUnitConfig.FilePath = dbPath
-	metaHdrHashNonceUnit, err := storageUnit.NewStorageUnitFromConf(
+	metaHdrHashNonceUnit, err := psf.createStaticStorageUnit(
 		GetCacherFromConfig(psf.generalConfig.Storages.HdrNonceHashStorage.Cache),
 		metaHdrHashNonceUnitConfig,
 		GetBloomFromConfig(psf.generalConfig.Storages.HdrNonceHashStorage.Bloom))
@@ -132,7 +141,7 @@ func (psf *StorageServiceFactory) CreateForMeta() (retriever.StorageService, err
 	heartbeatDbConfig := GetDBFromConfig(psf.generalConfig.Storages.HeartbeatStorage.DB)
 	dbPath = psf.pathManager.PathForStatic(psf.generalConfig.Storages.HeartbeatStorage.DB.FilePath)
 	heartbeatDbConfig.FilePath = dbPath
-	heartbeatStorageUnit, err := storageUnit.NewStorageUnitFromConf(
+	heartbeatStorageUnit, err := psf.createStaticStorageUnit(
 		GetCacherFromConfig(psf.generalConfig.Storages.HeartbeatStorage.Cache),
 		heartbeatDbConfig,
 		GetBloomFromConfig(psf.generalConfig.Storages.HeartbeatStorage.Bloom))
@@ -144,7 +153,7 @@ func (psf *StorageServiceFactory) CreateForMeta() (retriever.StorageService, err
 	statusMetricsDbConfig := GetDBFromConfig(psf.generalConfig.Storages.StatusMetricsStorage.DB)
 	dbPath = psf.pathManager.PathForStatic(psf.generalConfig.Storages.StatusMetricsStorage.DB.FilePath)
 	statusMetricsDbConfig.FilePath = dbPath
-	statusMetricsStorageUnit, err := storageUnit.NewStorageUnitFromConf(
+	statusMetricsStorageUnit, err := psf.createStaticStorageUnit(
 		GetCacherFromConfig(psf.generalConfig.Storages.StatusMetricsStorage.Cache),
 		statusMetricsDbConfig,
 		GetBloomFromConfig(psf.generalConfig.Storages.StatusMetricsStorage.Bloom))
@@ -225,7 +234,7 @@ func (psf *StorageServiceFactory) setupDbLookupExtensions(chainStorer *retriever
 	blockHashByTxHashDbConfig.FilePath = psf.pathManager.PathForStatic(blockHashByTxHashConfig.DB.FilePath)
 	blockHashByTxHashCacherConfig := GetCacherFromConfig(blockHashByTxHashConfig.Cache)
 	blockHashByTxHashBloomFilter := GetBloomFromConfig(blockHashByTxHashConfig.Bloom)
-	blockHashByTxHashUnit, err := storageUnit.NewStorageUnitFromConf(blockHashByTxHashCacherConfig, blockHashByTxHashDbConfig, blockHashByTxHashBloomFilter)
+	blockHashByTxHashUnit, err := psf.createStaticStorageUnit(blockHashByTxHashCacherConfig, blockHashByTxHashDbConfig, blockHashByTxHashBloomFilter)
 	if err != nil {
 		return err
 	}
@@ -239,7 +248,7 @@ func (psf *StorageServiceFactory) setupDbLookupExtensions(chainStorer *retriever
 	epochByHashDbConfig.FilePath = psf.pathManager.PathForStatic(epochByHashConfig.DB.FilePath)
 	epochByHashCacherConfig := GetCacherFromConfig(epochByHashConfig.Cache)
 	epochByHashBloomFilter := GetBloomFromConfig(epochByHashConfig.Bloom)
-	epochByHashUnit, err := storageUnit.NewStorageUnitFromConf(epochByHashCacherConfig, epochByHashDbConfig, epochByHashBloomFilter)
+	epochByHashUnit, err := psf.createStaticStorageUnit(epochByHashCacherConfig, epochByHashDbConfig, epochByHashBloomFilter)
 	if err != nil {
 		return err
 	}
@@ -266,7 +275,7 @@ func (psf *StorageServiceFactory) createPruningStorerArgs(storageConfig config.S
 		CacheConf:                 GetCacherFromConfig(storageConfig.Cache),
 		PathManager:               psf.pathManager,
 		DbPath:                    dbPath,
-		PersisterFactory:          NewPersisterFactory(storageConfig.DB),
+		PersisterFactory:          psf.createPersisterFactory(storageConfig.DB),
 		BloomFilterConf:           GetBloomFromConfig(storageConfig.Bloom),
 		NumOfEpochsToKeep:         numOfEpochsToKeep,
 		NumOfActivePersisters:     numOfActivePersisters,
@@ -293,4 +302,84 @@ func (psf *StorageServiceFactory) initOldDatabasesCleaningIfNeeded(store retriev
 	})
 
 	return err
+}
+
+// createPersisterFactory returns the factory the pruning storers open their
+// epochs with: read-only over the import source, the node's own otherwise
+func (psf *StorageServiceFactory) createPersisterFactory(dbConfig config.DBConfig) pruning.DbFactoryHandler {
+	if psf.readOnly {
+		return NewReadOnlyPersisterFactory(dbConfig)
+	}
+
+	return NewPersisterFactory(dbConfig)
+}
+
+// createStaticStorageUnit opens a static (not per-epoch) storer. Over the import
+// source its database is opened read-only, and a unit the source does not have
+// is an empty persister, never a new database.
+func (psf *StorageServiceFactory) createStaticStorageUnit(
+	cacheConf storageUnit.CacheConfig,
+	dbConf storageUnit.DBConfig,
+	bloomConf storageUnit.BloomConfig,
+) (*storageUnit.Unit, error) {
+	if !psf.readOnly {
+		return storageUnit.NewStorageUnitFromConf(cacheConf, dbConf, bloomConf)
+	}
+
+	readOnlyFactory := NewReadOnlyPersisterFactory(config.DBConfig{
+		Type:         string(dbConf.Type),
+		MaxOpenFiles: dbConf.MaxOpenFiles,
+	})
+	persister, err := readOnlyFactory.Create(dbConf.FilePath)
+	if err != nil {
+		return nil, err
+	}
+
+	unit, err := newReadOnlyStorageUnit(cacheConf, persister, bloomConf)
+	if err != nil {
+		_ = persister.Close()
+		return nil, err
+	}
+
+	return unit, nil
+}
+
+func newReadOnlyStorageUnit(
+	cacheConf storageUnit.CacheConfig,
+	persister storage.Persister,
+	bloomConf storageUnit.BloomConfig,
+) (*storageUnit.Unit, error) {
+	cache, err := storageUnit.NewCache(cacheConf)
+	if err != nil {
+		return nil, err
+	}
+
+	if reflect.DeepEqual(bloomConf, storageUnit.BloomConfig{}) {
+		return storageUnit.NewStorageUnit(cache, persister)
+	}
+
+	bloomFilter, err := storageUnit.NewBloomFilter(bloomConf)
+	if err != nil {
+		return nil, err
+	}
+
+	return storageUnit.NewStorageUnitWithBloomFilter(cache, persister, bloomFilter)
+}
+
+// releaseStorersAfterFailure undoes a CreateForMeta that failed part-way. The
+// node's own storers are destroyed, as they always were. The storers of the
+// import source are only closed: destroying them would remove every epoch of
+// the database being imported.
+func (psf *StorageServiceFactory) releaseStorersAfterFailure(storers []storage.Storer) {
+	for _, storer := range storers {
+		if psf.readOnly {
+			err := storer.Close()
+			if err != nil {
+				log.Warn("close import source storer after a failed open", "error", err.Error())
+			}
+			continue
+		}
+
+		_ = storer.DestroyUnit()
+	}
 }
