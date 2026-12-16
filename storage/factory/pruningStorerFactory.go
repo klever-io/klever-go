@@ -226,7 +226,7 @@ func (psf *StorageServiceFactory) setupDbLookupExtensions(chainStorer *retriever
 	}
 
 	*createdStorers = append(*createdStorers, blocksMetadataPruningStorer)
-	chainStorer.AddStorer(retriever.BlockUnit, blocksMetadataPruningStorer)
+	chainStorer.AddStorer(retriever.BlocksMetadataUnit, blocksMetadataPruningStorer)
 
 	// Create the blocksHashByTxHash (STATIC) storer
 	blockHashByTxHashConfig := psf.generalConfig.DbLookupExtensions.BlockHashByTxHashStorage
@@ -366,20 +366,20 @@ func newReadOnlyStorageUnit(
 	return storageUnit.NewStorageUnitWithBloomFilter(cache, persister, bloomFilter)
 }
 
-// releaseStorersAfterFailure undoes a CreateForMeta that failed part-way. The
-// node's own storers are destroyed, as they always were. The storers of the
-// import source are only closed: destroying them would remove every epoch of
-// the database being imported.
+// releaseStorersAfterFailure undoes a CreateForMeta that failed part-way by
+// closing the storers it opened. None is destroyed: the node's own storers keep
+// the data they held, and destroying the storers of the import source would
+// remove every epoch of the database being imported.
 func (psf *StorageServiceFactory) releaseStorersAfterFailure(storers []storage.Storer) {
-	for _, storer := range storers {
-		if psf.readOnly {
-			err := storer.Close()
-			if err != nil {
-				log.Warn("close import source storer after a failed open", "error", err.Error())
-			}
-			continue
-		}
+	message := "close storer after a failed create meta store"
+	if psf.readOnly {
+		message = "close import source storer after a failed open"
+	}
 
-		_ = storer.DestroyUnit()
+	for _, storer := range storers {
+		err := storer.Close()
+		if err != nil {
+			log.Warn(message, "error", err.Error())
+		}
 	}
 }

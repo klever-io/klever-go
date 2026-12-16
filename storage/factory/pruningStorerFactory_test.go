@@ -1,6 +1,7 @@
 package factory
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -339,30 +340,6 @@ func TestImportSourceStore_FailedOpenClosesTheStorersAlreadyOpened(t *testing.T)
 	}
 }
 
-// The node's own storage keeps its cleanup: a failed CreateForMeta destroys the
-// storers it had created, as it always did.
-func TestNodeStore_FailedOpenStillDestroysTheStorersItCreated(t *testing.T) {
-	t.Parallel()
-
-	cfg := onDiskImportSourceConfig()
-	dbPath := t.TempDir()
-	pathManager := newSourcePathManager(t, dbPath)
-
-	// a file where the TxLogs unit of the current epoch goes makes its open fail
-	txLogsPath := pathManager.PathForEpoch(lastSourceEpoch, cfg.LogsAndEvents.TxLogsStorage.DB.FilePath)
-	require.NoError(t, os.MkdirAll(filepath.Dir(txLogsPath), 0700))
-	require.NoError(t, os.WriteFile(txLogsPath, []byte("not a database"), 0600))
-
-	nodeFactory, err := NewStorageServiceFactory(cfg, pathManager, &mock.EpochStartNotifierStub{}, lastSourceEpoch)
-	require.NoError(t, err)
-	store, err := nodeFactory.CreateForMeta()
-	require.Nil(t, store)
-	require.Error(t, err)
-
-	_, err = os.Stat(pathManager.PathForEpoch(lastSourceEpoch, cfg.Storages.BlocksStorage.DB.FilePath))
-	require.ErrorIs(t, err, os.ErrNotExist, "the node's own storers are destroyed after a failed open")
-}
-
 // An epoch of the source past the start epoch that is on disk but cannot be opened read-only, when
 // the storage resolvers push the source to it, makes a lookup that misses report it: the import
 // stops as failed instead of ending as complete with the epochs after it never read.
@@ -416,13 +393,7 @@ func TestImportSourceStore_LookupExtensionsCreateNothing(t *testing.T) {
 	t.Parallel()
 
 	cfg := onDiskImportSourceConfig()
-	// With lookup extensions on, the blocks-metadata storer replaces the block
-	// storer under BlockUnit, so CloseAll never closes the block storer
-	// (KLC-3120) and its LOCK stays open. t.TempDir's cleanup fails on that on
-	// Windows, so the directory is removed best-effort instead.
-	dbPath, err := os.MkdirTemp("", "import-source-lookup")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.RemoveAll(dbPath) })
+	dbPath := t.TempDir()
 	writeImportSource(t, cfg, dbPath)
 	before := storagetest.SnapshotDir(t, dbPath)
 
@@ -579,4 +550,170 @@ func TestImportSourceStore_FailedReadAfterOpenEndsTheImportAsFailed(t *testing.T
 	require.NoError(t, store.CloseAll())
 
 	storagetest.RequireDirUnchanged(t, before, dbPath, "a failed read changed the import source")
+}
+
+func onDiskStorageConfig(filePath string) config.StorageConfig {
+	return config.StorageConfig{
+		Cache: config.CacheConfig{Name: filePath, Type: string(storageUnit.LRUCache), Capacity: 100, Shards: 1},
+		DB: config.DBConfig{
+			FilePath:          filePath,
+			Type:              string(storageUnit.LvlDBSerial),
+			BatchDelaySeconds: 2,
+			MaxBatchSize:      100,
+			MaxOpenFiles:      10,
+		},
+	}
+}
+
+func onDiskMetaStorageConfig(lookupExtensions bool) *config.Config {
+	cfg := mock.GetGeneralConfig()
+	cfg.StoragePruning = config.StoragePruningConfig{
+		Enabled:             true,
+		NumEpochsToKeep:     minimumNumberOfEpochsToKeep,
+		NumActivePersisters: minimumNumberOfActivePersisters,
+	}
+	cfg.Storages.BlocksStorage = onDiskStorageConfig("Blocks")
+	cfg.DbLookupExtensions = config.DbLookupExtensionsConfig{
+		Enabled:                  lookupExtensions,
+		BlocksMetadataStorage:    onDiskStorageConfig("BlocksMetadata"),
+		BlockHashByTxHashStorage: onDiskStorageConfig("BlockHashByTxHash"),
+		EpochByHashStorage:       onDiskStorageConfig("EpochByHash"),
+	}
+
+	return &cfg
+}
+
+func createOnDiskMetaStore(t *testing.T, dbPath string, cfg *config.Config) (retriever.StorageService, error) {
+	t.Helper()
+
+	pathManager, err := pathmanager.NewPathManager(
+		filepath.Join(dbPath, "Epoch_"+core.PathEpochPlaceholder, core.PathIdentifierPlaceholder),
+		filepath.Join(dbPath, "Static", core.PathIdentifierPlaceholder),
+		dbPath,
+	)
+	require.NoError(t, err)
+
+	psf, err := NewStorageServiceFactory(cfg, pathManager, &mock.EpochStartNotifierStub{}, 0)
+	require.NoError(t, err)
+
+	return psf.CreateForMeta()
+}
+
+func TestStorageServiceFactory_LookupExtensionsKeepTheBlockStorerUnderBlockUnit(t *testing.T) {
+	t.Parallel()
+
+	dbPath := t.TempDir()
+	cfg := onDiskMetaStorageConfig(true)
+
+	store, err := createOnDiskMetaStore(t, dbPath, cfg)
+	require.NoError(t, err)
+
+	blockStorer := store.GetStorer(retriever.BlockUnit)
+	blocksMetadataStorer := store.GetStorer(retriever.BlocksMetadataUnit)
+	require.NotNil(t, blockStorer)
+	require.NotNil(t, blocksMetadataStorer)
+	require.NotSame(t, blockStorer, blocksMetadataStorer)
+
+	require.NoError(t, blockStorer.Put([]byte("blockHash"), []byte("block")))
+	_, err = blocksMetadataStorer.Get([]byte("blockHash"))
+	require.Error(t, err, "the block is not written to the blocks-metadata storer")
+	require.NoError(t, store.CloseAll())
+
+	cfg.DbLookupExtensions.Enabled = false
+	store, err = createOnDiskMetaStore(t, dbPath, cfg)
+	require.NoError(t, err)
+	defer func() { _ = store.CloseAll() }()
+
+	block, err := store.GetStorer(retriever.BlockUnit).Get([]byte("blockHash"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("block"), block)
+}
+
+func TestStorageServiceFactory_CloseAllClosesTheBlockAndBlocksMetadataStorers(t *testing.T) {
+	t.Parallel()
+
+	dbPath := t.TempDir()
+	cfg := onDiskMetaStorageConfig(true)
+
+	store, err := createOnDiskMetaStore(t, dbPath, cfg)
+	require.NoError(t, err)
+	require.NoError(t, store.CloseAll())
+
+	store, err = createOnDiskMetaStore(t, dbPath, cfg)
+	require.NoError(t, err, "a storer left open keeps its database locked")
+	require.NoError(t, store.CloseAll())
+}
+
+func TestStorageServiceFactory_FailedCreateForMetaKeepsTheStoredData(t *testing.T) {
+	t.Parallel()
+
+	dbPath := t.TempDir()
+	cfg := onDiskMetaStorageConfig(false)
+	cfg.Storages.HdrNonceHashStorage = onDiskStorageConfig("HdrNonceHash")
+
+	store, err := createOnDiskMetaStore(t, dbPath, cfg)
+	require.NoError(t, err)
+	require.NoError(t, store.GetStorer(retriever.BlockUnit).Put([]byte("blockHash"), []byte("block")))
+	require.NoError(t, store.GetStorer(retriever.HdrNonceHashDataUnit).Put([]byte("nonce"), []byte("blockHash")))
+	require.NoError(t, store.CloseAll())
+
+	cfg.DbLookupExtensions.Enabled = true
+	cfg.DbLookupExtensions.BlocksMetadataStorage.DB = config.DBConfig{}
+	failedStore, err := createOnDiskMetaStore(t, dbPath, cfg)
+	require.ErrorIs(t, err, storage.ErrNotSupportedDBType)
+	require.Nil(t, failedStore)
+
+	cfg.DbLookupExtensions.Enabled = false
+	store, err = createOnDiskMetaStore(t, dbPath, cfg)
+	require.NoError(t, err, "the storers opened by the failed create are closed")
+	defer func() { _ = store.CloseAll() }()
+
+	block, err := store.GetStorer(retriever.BlockUnit).Get([]byte("blockHash"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("block"), block)
+
+	hash, err := store.GetStorer(retriever.HdrNonceHashDataUnit).Get([]byte("nonce"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("blockHash"), hash)
+}
+
+func TestStorageServiceFactory_ReleaseStorersAfterFailureClosesEveryStorerWithoutDestroying(t *testing.T) {
+	t.Parallel()
+
+	closed := make([]string, 0)
+	newStorer := func(name string, closeErr error) *mock.StorerStub {
+		return &mock.StorerStub{
+			CloseCalled: func() error {
+				closed = append(closed, name)
+				return closeErr
+			},
+			DestroyUnitCalled: func() error {
+				require.Fail(t, "storer destroyed", name)
+				return nil
+			},
+		}
+	}
+
+	storers := []storage.Storer{
+		newStorer("first", errors.New("close failed")),
+		newStorer("second", nil),
+	}
+	(&StorageServiceFactory{}).releaseStorersAfterFailure(storers)
+
+	require.Equal(t, []string{"first", "second"}, closed)
+}
+
+func TestShippedConfig_OpensTheMetaStoreWithLookupExtensions(t *testing.T) {
+	t.Parallel()
+
+	for _, path := range []string{"../../config/node/config.yaml", "../../integrationTest/config/config.yaml"} {
+		cfg, err := config.LoadFromPath(path)
+		require.NoError(t, err, path)
+		cfg.DbLookupExtensions.Enabled = true
+
+		store, err := createOnDiskMetaStore(t, t.TempDir(), &cfg)
+		require.NoError(t, err, path)
+		require.NotNil(t, store.GetStorer(retriever.BlocksMetadataUnit), path)
+		require.NoError(t, store.CloseAll(), path)
+	}
 }
