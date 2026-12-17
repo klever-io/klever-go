@@ -142,10 +142,12 @@ func getSnapshotsAndSnapshotId(snapshotDbCfg config.DBConfig) ([]data.SnapshotDb
 			return getOrderedSnapshots(snapshotsMap), snapshotId, err
 		}
 
+		snapshotPath := path.Join(snapshotDbCfg.FilePath, f.Name())
+
 		var db storage.Persister
 		arg := storageUnit.ArgDB{
 			DBType:            storageUnit.DBType(snapshotDbCfg.Type),
-			Path:              path.Join(snapshotDbCfg.FilePath, f.Name()),
+			Path:              snapshotPath,
 			BatchDelaySeconds: snapshotDbCfg.BatchDelaySeconds,
 			MaxBatchSize:      snapshotDbCfg.MaxBatchSize,
 			MaxOpenFiles:      snapshotDbCfg.MaxOpenFiles,
@@ -161,6 +163,7 @@ func getSnapshotsAndSnapshotId(snapshotDbCfg config.DBConfig) ([]data.SnapshotDb
 
 		snapshot := &snapshotDb{
 			DBWriteCacher: db,
+			path:          snapshotPath,
 		}
 
 		log.Debug("restored snapshot", "snapshot ID", snapshotName)
@@ -458,26 +461,18 @@ func (tsm *trieStorageManager) getSnapshotDb(newDb bool) data.DBWriteCacher {
 	return db
 }
 
+// removeSnapshot rotates the oldest snapshot out. The snapshot removes itself from the directory it
+// was created in or loaded from: right away, or once its last reader is done with it. The directory
+// is not worked out from the snapshot ids, which have gaps when a directory was skipped or is missing.
 func (tsm *trieStorageManager) removeSnapshot() {
 	if len(tsm.snapshots) <= 0 {
 		return
 	}
 
-	dbUniqueId := strconv.Itoa(tsm.snapshotId - len(tsm.snapshots))
-
 	snapshot := tsm.snapshots[0]
 	tsm.snapshots = tsm.snapshots[1:]
-	removePath := path.Join(tsm.snapshotDbCfg.FilePath, dbUniqueId)
 
-	if snapshot.IsInUse() {
-		log.Debug("snapshot is still in use", "path", removePath)
-		snapshot.MarkForRemoval()
-		snapshot.SetPath(removePath)
-
-		return
-	}
-
-	removeSnapshot(snapshot, removePath)
+	snapshot.MarkForRemoval()
 }
 
 func removeSnapshot(db data.DBWriteCacher, path string) {
@@ -536,6 +531,7 @@ func (tsm *trieStorageManager) newSnapshotDb() (storage.Persister, error) {
 
 	snapshot := &snapshotDb{
 		DBWriteCacher: db,
+		path:          snapshotPath,
 	}
 	tsm.snapshots = append(tsm.snapshots, snapshot)
 
