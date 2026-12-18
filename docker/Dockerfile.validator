@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # docker/Makefile passes GO_VERSION from go.mod's go directive; keep this default equal to it for
 # plain `docker build`.
-ARG GO_VERSION=1.25.14
+ARG GO_VERSION=1.27.5
 FROM golang:${GO_VERSION}-trixie AS builder
 
 # NOSONAR

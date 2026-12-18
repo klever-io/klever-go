@@ -33,16 +33,16 @@ func TestShardedTxPool_MemoryFootprint(t *testing.T) {
 	journals = append(journals, runScenario(t, newScenario(200, 1, tools.MegabyteSize, "0"), memoryAssertion{200, 200}, memoryAssertion{0, 1}))
 	journals = append(journals, runScenario(t, newScenario(10, 1000, 20480, "0"), memoryAssertion{190, 205}, memoryAssertion{1, 4}))
 	journals = append(journals, runScenario(t, newScenario(10000, 1, 1024, "0"), memoryAssertion{10, 16}, memoryAssertion{4, 10}))
-	journals = append(journals, runScenario(t, newScenario(1, 60000, 256, "0"), memoryAssertion{38, 40}, memoryAssertion{10, 16}))
+	journals = append(journals, runScenario(t, newScenario(1, 60000, 256, "0"), memoryAssertion{38, 42}, memoryAssertion{10, 16}))
 	journals = append(journals, runScenario(t, newScenario(10, 10000, 100, "0"), memoryAssertion{50, 54}, memoryAssertion{16, 30}))
 	journals = append(journals, runScenario(t, newScenario(100000, 1, 1024, "0"), memoryAssertion{135, 141}, memoryAssertion{51, 79}))
 
 	// With larger memory footprint
 
-	journals = append(journals, runScenario(t, newScenario(100000, 3, 650, "0"), memoryAssertion{330, 343}, memoryAssertion{95, 115}))
+	journals = append(journals, runScenario(t, newScenario(100000, 3, 650, "0"), memoryAssertion{330, 347}, memoryAssertion{95, 115}))
 	journals = append(journals, runScenario(t, newScenario(150000, 2, 650, "0"), memoryAssertion{330, 343}, memoryAssertion{110, 125}))
-	journals = append(journals, runScenario(t, newScenario(300000, 1, 650, "0"), memoryAssertion{330, 343}, memoryAssertion{160, 175}))
-	journals = append(journals, runScenario(t, newScenario(30, 10000, 640, "0"), memoryAssertion{310, 325}, memoryAssertion{60, 70}))
+	journals = append(journals, runScenario(t, newScenario(300000, 1, 650, "0"), memoryAssertion{330, 343}, memoryAssertion{160, 177}))
+	journals = append(journals, runScenario(t, newScenario(30, 10000, 640, "0"), memoryAssertion{310, 329}, memoryAssertion{60, 70}))
 	journals = append(journals, runScenario(t, newScenario(300, 1000, 640, "0"), memoryAssertion{310, 325}, memoryAssertion{60, 70}))
 
 	for _, journal := range journals {

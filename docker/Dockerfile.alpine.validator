@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # docker/Makefile passes GO_VERSION from go.mod's go directive; keep this default equal to it for
 # plain `docker build`.
-ARG GO_VERSION=1.25.14
+ARG GO_VERSION=1.27.5
 FROM golang:${GO_VERSION}-alpine AS builder
 
 # Install build dependencies
@@ -32,7 +32,7 @@ RUN if [ "$TARGETARCH" = "arm64" ]; then \
         cp -f kvm/wasmer2/libvmexeccapi-musl.so kvm/wasmer2/libvmexeccapi.so; \
     fi
 
-# Force clean build to ensure Go 1.25 binaries
+# Force clean build to ensure Go 1.27 binaries
 RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg/mod \
     rm -rf ./bin/* && make build-validator RELEASE=1

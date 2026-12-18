@@ -3,7 +3,7 @@
 Official Go implementation of the Klever blockchain protocol.
 
 [![License](https://img.shields.io/badge/license-GPL%20v3-blue.svg)](LICENSE)
-[![Go Version](https://img.shields.io/badge/go-1.25+-00ADD8.svg)](https://golang.org/)
+[![Go Version](https://img.shields.io/badge/go-1.27+-00ADD8.svg)](https://golang.org/)
 [![Release](https://img.shields.io/github/v/release/klever-io/klever-go)](https://github.com/klever-io/klever-go/releases)
 
 ## Overview
@@ -39,7 +39,7 @@ Klever is a high-performance blockchain network designed for decentralized appli
 
 ### Prerequisites
 
-- Go 1.25 or higher
+- Go 1.27 or higher
 - Git
 - Make
 - Protocol Buffers compiler (protoc) - for development

@@ -89,7 +89,7 @@ docker-compose up -d
 
 - Docker 20.10+
 - Docker Buildx (for multi-arch builds)
-- Go 1.25+
+- Go 1.27+
 - `modvendor` tool
 
 ### Single-Platform Builds
