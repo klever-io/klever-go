@@ -2,6 +2,7 @@ package keyid_test
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -35,9 +36,16 @@ type vectorFile struct {
 type invalidRow struct {
 	Name      string `json:"name"`
 	Algorithm uint32 `json:"algorithm"`
+	AlgName   string `json:"algorithmName"`
 	PublicKey string `json:"publicKey"`
 	Error     string `json:"error"`
 }
+
+// vectorFileSHA256 pins the whole vector file. The go1.27 tests check that the
+// file matches the generator and that each seed gives its public key, but CI
+// still runs an older Go; this pin catches any edit on every toolchain. After
+// regenerating the file on purpose, update this value in the same change.
+const vectorFileSHA256 = "b021d815323e3fcfdc9b157837c74e99d1abe97c7577afec0ee14d222c5b77b3"
 
 func loadVectors(t *testing.T) vectorFile {
 	t.Helper()
@@ -60,6 +68,16 @@ func mustHex(t *testing.T, s string) []byte {
 	b, err := hex.DecodeString(s)
 	require.NoError(t, err)
 	return b
+}
+
+func TestKeyID_VectorFileIsPinned(t *testing.T) {
+	t.Parallel()
+
+	data, err := os.ReadFile("testdata/keyid_vectors.json")
+	require.NoError(t, err)
+	sum := sha256.Sum256(data)
+	assert.Equal(t, vectorFileSHA256, hex.EncodeToString(sum[:]),
+		"keyid_vectors.json changed: regenerate it with cmd/keyidvectors and update vectorFileSHA256 together")
 }
 
 func TestKeyID_SharedVectors(t *testing.T) {
@@ -107,7 +125,14 @@ func checkInvalidRows(t *testing.T, rows []invalidRow) {
 			want, ok := sentinels[iv.Error]
 			require.True(t, ok, "unknown error class %q", iv.Error)
 
-			id, err := keyid.KeyID(keyid.Algorithm(iv.Algorithm), mustHex(t, iv.PublicKey))
+			alg := keyid.Algorithm(iv.Algorithm)
+			if alg.IsKnown() {
+				assert.Equal(t, alg.String(), iv.AlgName)
+			} else {
+				assert.Empty(t, iv.AlgName)
+			}
+
+			id, err := keyid.KeyID(alg, mustHex(t, iv.PublicKey))
 			assert.Nil(t, id)
 			assert.True(t, errors.Is(err, want), "got %v, want %v", err, want)
 		})
@@ -231,24 +256,42 @@ func TestKeyID_DoesNotModifyInput(t *testing.T) {
 	assert.Equal(t, original, pk)
 }
 
+// TestAlgorithm_Registry keys the expected names on literal ids, not on the
+// constants, so renumbering a constant fails here even if the vectors are
+// regenerated with it.
 func TestAlgorithm_Registry(t *testing.T) {
 	t.Parallel()
 
-	names := map[keyid.Algorithm]string{
-		keyid.Ed25519:         "Ed25519",
-		keyid.MLDSA44:         "ML-DSA-44",
-		keyid.MLDSA65:         "ML-DSA-65",
-		keyid.MLDSA87:         "ML-DSA-87",
-		keyid.FNDSA512:        "FN-DSA-512",
-		keyid.FNDSA1024:       "FN-DSA-1024",
-		keyid.SLHDSASHA2128s:  "SLH-DSA-SHA2-128s",
-		keyid.WebAuthnES256:   "WebAuthn-ES256",
-		keyid.Falcon512Round3: "Falcon-512-round3",
+	names := map[uint32]string{
+		0: "Ed25519",
+		1: "ML-DSA-44",
+		2: "ML-DSA-65",
+		3: "ML-DSA-87",
+		4: "FN-DSA-512",
+		5: "FN-DSA-1024",
+		6: "SLH-DSA-SHA2-128s",
+		7: "WebAuthn-ES256",
+		8: "Falcon-512-round3",
 	}
-	for id := uint32(0); id <= 8; id++ {
+	for id, name := range names {
 		alg := keyid.Algorithm(id)
 		assert.True(t, alg.IsKnown(), "id %d", id)
-		assert.Equal(t, names[alg], alg.String())
+		assert.Equal(t, name, alg.String(), "id %d", id)
+	}
+
+	constants := map[uint32]keyid.Algorithm{
+		0: keyid.Ed25519,
+		1: keyid.MLDSA44,
+		2: keyid.MLDSA65,
+		3: keyid.MLDSA87,
+		4: keyid.FNDSA512,
+		5: keyid.FNDSA1024,
+		6: keyid.SLHDSASHA2128s,
+		7: keyid.WebAuthnES256,
+		8: keyid.Falcon512Round3,
+	}
+	for id, alg := range constants {
+		assert.Equal(t, id, uint32(alg), names[id])
 	}
 
 	for _, id := range []uint32{9, 10, 255, 0xffffffff} {
@@ -263,20 +306,23 @@ func TestAlgorithm_Registry(t *testing.T) {
 func TestAlgorithm_PublicKeySize(t *testing.T) {
 	t.Parallel()
 
-	pinned := map[keyid.Algorithm]int{
-		keyid.Ed25519:        32,
-		keyid.MLDSA44:        1312,
-		keyid.MLDSA65:        1952,
-		keyid.MLDSA87:        2592,
-		keyid.SLHDSASHA2128s: 32,
+	// keyed on literal ids, for the same reason as TestAlgorithm_Registry
+	pinned := map[uint32]int{
+		0: 32,   // Ed25519
+		1: 1312, // ML-DSA-44
+		2: 1952, // ML-DSA-65
+		3: 2592, // ML-DSA-87
+		6: 32,   // SLH-DSA-SHA2-128s
 	}
-	for alg, size := range pinned {
+	for id, size := range pinned {
+		alg := keyid.Algorithm(id)
 		got, ok := alg.PublicKeySize()
-		assert.True(t, ok, alg.String())
-		assert.Equal(t, size, got, alg.String())
+		assert.True(t, ok, "id %d", id)
+		assert.Equal(t, size, got, "id %d", id)
 	}
 
-	for _, alg := range []keyid.Algorithm{keyid.FNDSA512, keyid.FNDSA1024, keyid.WebAuthnES256, keyid.Falcon512Round3} {
+	for _, id := range []uint32{4, 5, 7, 8} {
+		alg := keyid.Algorithm(id)
 		_, ok := alg.PublicKeySize()
 		assert.False(t, ok, alg.String())
 

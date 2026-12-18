@@ -108,6 +108,11 @@ func (alg Algorithm) PublicKeySize() (int, bool) {
 // exactly that length. It does not check that publicKey is a valid point or a
 // well-formed key: that belongs to the algorithm's own key parser.
 //
+// A nil error does not mean alg is enabled. KeyID accepts every registered id
+// whose encoding is pinned, at any height, including reserved ids. Callers
+// must check that the algorithm is enabled at the current epoch first, and
+// must not use a KeyID error as the consensus rejection rule.
+//
 // The returned slice never aliases publicKey.
 func KeyID(alg Algorithm, publicKey []byte) ([]byte, error) {
 	info, ok := registry[alg]

@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/klever-io/klever-go/core"
@@ -38,10 +39,18 @@ type vector struct {
 }
 
 type invalidVector struct {
-	Name      string `json:"name"`
-	Algorithm uint32 `json:"algorithm"`
-	PublicKey string `json:"publicKey"`
-	Error     string `json:"error"`
+	Name          string `json:"name"`
+	Algorithm     uint32 `json:"algorithm"`
+	AlgorithmName string `json:"algorithmName,omitempty"`
+	PublicKey     string `json:"publicKey"`
+	Error         string `json:"error"`
+}
+
+// errorClasses maps each error class to the error KeyID must return for it.
+var errorClasses = map[string]error{
+	errUnknownAlgorithm:     keyid.ErrUnknownAlgorithm,
+	errFormatNotPinned:      keyid.ErrPublicKeyFormatNotPinned,
+	errInvalidPublicKeySize: keyid.ErrInvalidPublicKeySize,
 }
 
 type file struct {
@@ -164,18 +173,35 @@ func pendingRows() []invalidVector {
 		{Name: "FN-DSA-1024: public key encoding not pinned yet", Algorithm: uint32(keyid.FNDSA1024), PublicKey: rfc8032Test1PK, Error: errFormatNotPinned},
 		{Name: "WebAuthn-ES256: public key encoding not pinned yet", Algorithm: uint32(keyid.WebAuthnES256), PublicKey: rfc8032Test1PK, Error: errFormatNotPinned},
 		{Name: "Falcon-512-round3: public key encoding not pinned yet", Algorithm: uint32(keyid.Falcon512Round3), PublicKey: rfc8032Test1PK, Error: errFormatNotPinned},
+		{Name: "FN-DSA-512 with an empty public key: format_not_pinned is checked before the size", Algorithm: uint32(keyid.FNDSA512), PublicKey: "", Error: errFormatNotPinned},
 	}
 }
 
-// checkRejected fails if KeyID accepts any of the rows.
-func checkRejected(rows ...[]invalidVector) error {
+// labelRejected fills in the algorithm name of each row whose id is registered,
+// and fails unless KeyID rejects every row with the error its class names.
+func labelRejected(rows ...[]invalidVector) error {
 	for _, group := range rows {
-		for _, iv := range group {
-			pk, _ := hex.DecodeString(iv.PublicKey)
-			if _, err := keyid.KeyID(keyid.Algorithm(iv.Algorithm), pk); err == nil {
-				return fmt.Errorf("invalid vector %q was accepted", iv.Name)
+		for i := range group {
+			if err := labelRow(&group[i]); err != nil {
+				return err
 			}
 		}
+	}
+	return nil
+}
+
+func labelRow(iv *invalidVector) error {
+	want, ok := errorClasses[iv.Error]
+	if !ok {
+		return fmt.Errorf("invalid vector %q: unknown error class %q", iv.Name, iv.Error)
+	}
+	alg := keyid.Algorithm(iv.Algorithm)
+	if alg.IsKnown() {
+		iv.AlgorithmName = alg.String()
+	}
+	pk, _ := hex.DecodeString(iv.PublicKey)
+	if _, err := keyid.KeyID(alg, pk); !errors.Is(err, want) {
+		return fmt.Errorf("invalid vector %q: got %v, want %s", iv.Name, err, iv.Error)
 	}
 	return nil
 }
@@ -195,7 +221,7 @@ func generate() ([]byte, error) {
 	}
 
 	invalid, pending := invalidRows(), pendingRows()
-	if err = checkRejected(invalid, pending); err != nil {
+	if err = labelRejected(invalid, pending); err != nil {
 		return nil, err
 	}
 
@@ -206,8 +232,8 @@ func generate() ([]byte, error) {
 		Domain:      keyid.Domain,
 		Hash:        "BLAKE2b with digest length parameter 32, unkeyed (BLAKE2b-256). Not BLAKE2b-512 truncated to 32 bytes, which gives different values.",
 		AddressHRP:  "klv",
-		SeedNote:    "seed is present for every Ed25519 and ML-DSA row and absent otherwise. Ed25519 seed: the RFC 8032 secret key. ML-DSA seed: the 32-byte FIPS 204 key-generation seed (xi). The SLH-DSA row has no seed: its publicKey is the Ed25519 RFC 8032 test 1 key, reused to show domain separation, not a generated SLH-DSA key. All byte strings are lowercase hex.",
-		ErrorNote:   "error classes: unknown_algorithm (id outside the registry), format_not_pinned (registered id whose public-key encoding is not fixed yet, so no key id can be computed), invalid_public_key_size (wrong length for a pinned encoding).",
+		SeedNote:    "seed is present for every Ed25519 and ML-DSA row and absent otherwise. Ed25519 seed: the RFC 8032 secret key. ML-DSA seed: the 32-byte key-generation seed (xi) of the final FIPS 204 (August 2024), which hashes xi together with k and l; the 2023 draft and older Dilithium libraries do not, and give different public keys from the same seed. The SLH-DSA row has no seed: its publicKey is the Ed25519 RFC 8032 test 1 key, reused to show domain separation, not a generated SLH-DSA key. All byte strings are lowercase hex.",
+		ErrorNote:   "error classes: unknown_algorithm (id outside the registry), format_not_pinned (registered id whose public-key encoding is not fixed yet, so no key id can be computed), invalid_public_key_size (wrong length for a pinned encoding). When several apply, the first in this order is returned: unknown_algorithm, then format_not_pinned, then invalid_public_key_size.",
 		PendingNote: "pending rows describe the registry at this version. A fork that pins an encoding or adds an id changes their outcome and bumps version; key SDK fixtures on version.",
 		Pending:     pending,
 		Vectors:     b.vectors,

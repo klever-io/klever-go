@@ -5,8 +5,8 @@
   "domain": "KLV-KEYID-v1",
   "hash": "BLAKE2b with digest length parameter 32, unkeyed (BLAKE2b-256). Not BLAKE2b-512 truncated to 32 bytes, which gives different values.",
   "addressHrp": "klv",
-  "seedNote": "seed is present for every Ed25519 and ML-DSA row and absent otherwise. Ed25519 seed: the RFC 8032 secret key. ML-DSA seed: the 32-byte FIPS 204 key-generation seed (xi). The SLH-DSA row has no seed: its publicKey is the Ed25519 RFC 8032 test 1 key, reused to show domain separation, not a generated SLH-DSA key. All byte strings are lowercase hex.",
-  "errorNote": "error classes: unknown_algorithm (id outside the registry), format_not_pinned (registered id whose public-key encoding is not fixed yet, so no key id can be computed), invalid_public_key_size (wrong length for a pinned encoding).",
+  "seedNote": "seed is present for every Ed25519 and ML-DSA row and absent otherwise. Ed25519 seed: the RFC 8032 secret key. ML-DSA seed: the 32-byte key-generation seed (xi) of the final FIPS 204 (August 2024), which hashes xi together with k and l; the 2023 draft and older Dilithium libraries do not, and give different public keys from the same seed. The SLH-DSA row has no seed: its publicKey is the Ed25519 RFC 8032 test 1 key, reused to show domain separation, not a generated SLH-DSA key. All byte strings are lowercase hex.",
+  "errorNote": "error classes: unknown_algorithm (id outside the registry), format_not_pinned (registered id whose public-key encoding is not fixed yet, so no key id can be computed), invalid_public_key_size (wrong length for a pinned encoding). When several apply, the first in this order is returned: unknown_algorithm, then format_not_pinned, then invalid_public_key_size.",
   "vectors": [
     {
       "name": "Ed25519, RFC 8032 test 1",
@@ -84,24 +84,28 @@
     {
       "name": "Ed25519 public key one byte short",
       "algorithm": 0,
+      "algorithmName": "Ed25519",
       "publicKey": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f70751",
       "error": "invalid_public_key_size"
     },
     {
       "name": "Ed25519 public key one byte long",
       "algorithm": 0,
+      "algorithmName": "Ed25519",
       "publicKey": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a00",
       "error": "invalid_public_key_size"
     },
     {
       "name": "ML-DSA-44 with a 32-byte public key",
       "algorithm": 1,
+      "algorithmName": "ML-DSA-44",
       "publicKey": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
       "error": "invalid_public_key_size"
     },
     {
       "name": "ML-DSA-44 with an empty public key",
       "algorithm": 1,
+      "algorithmName": "ML-DSA-44",
       "publicKey": "",
       "error": "invalid_public_key_size"
     }
@@ -123,25 +127,36 @@
     {
       "name": "FN-DSA-512: public key encoding not pinned yet",
       "algorithm": 4,
+      "algorithmName": "FN-DSA-512",
       "publicKey": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
       "error": "format_not_pinned"
     },
     {
       "name": "FN-DSA-1024: public key encoding not pinned yet",
       "algorithm": 5,
+      "algorithmName": "FN-DSA-1024",
       "publicKey": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
       "error": "format_not_pinned"
     },
     {
       "name": "WebAuthn-ES256: public key encoding not pinned yet",
       "algorithm": 7,
+      "algorithmName": "WebAuthn-ES256",
       "publicKey": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
       "error": "format_not_pinned"
     },
     {
       "name": "Falcon-512-round3: public key encoding not pinned yet",
       "algorithm": 8,
+      "algorithmName": "Falcon-512-round3",
       "publicKey": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "error": "format_not_pinned"
+    },
+    {
+      "name": "FN-DSA-512 with an empty public key: format_not_pinned is checked before the size",
+      "algorithm": 4,
+      "algorithmName": "FN-DSA-512",
+      "publicKey": "",
       "error": "format_not_pinned"
     }
   ]
