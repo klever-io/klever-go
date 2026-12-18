@@ -1109,7 +1109,9 @@ func TestSnapshotDb_IsRemovedOnce(t *testing.T) {
 		snapshot.MarkForRemoval()
 		require.Equal(t, 1, db.numCloseCalls)
 
-		time.Sleep(100 * time.Millisecond)
+		// The directory is deleted in the background, so its presence alone proves little:
+		// removeSnapshot reports whether it started that deletion.
+		require.False(t, removeSnapshot(db, dir))
 		require.True(t, directoryExists(dir))
 	})
 
