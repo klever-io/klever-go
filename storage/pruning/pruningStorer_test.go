@@ -1076,6 +1076,18 @@ type closeTrackingPersister struct {
 	mut       sync.Mutex
 	closed    bool
 	destroyed bool
+	onGet     func()
+}
+
+func (ctp *closeTrackingPersister) Get(key []byte) ([]byte, error) {
+	ctp.mut.Lock()
+	onGet := ctp.onGet
+	ctp.mut.Unlock()
+	if onGet != nil {
+		onGet()
+	}
+
+	return ctp.Persister.Get(key)
 }
 
 func (ctp *closeTrackingPersister) Close() error {
@@ -1432,7 +1444,10 @@ func TestPruningStorer_ClosedEpochReadersTakeTurnsAndSurviveAReopen(t *testing.T
 }
 
 // trackedPersisters hands out one close-tracking persister per path, and the same one, open again,
-// when the path is opened again. Once errOpen is set, every open fails with it.
+// when the path is opened again. Opening a path that is still open fails at once, as a LevelDB
+// database does when it is not retried. Once errOpen is set, every open fails with it.
+var errTrackedAlreadyOpen = errors.New("database is already open")
+
 type trackedPersisters struct {
 	mut     sync.Mutex
 	byPath  map[string]*closeTrackingPersister
@@ -1457,14 +1472,42 @@ func (tp *trackedPersisters) create(path string) (storage.Persister, error) {
 	}
 	persister, ok := tp.byPath[path]
 	if !ok {
-		persister = &closeTrackingPersister{Persister: memorydb.New()}
+		persister = &closeTrackingPersister{Persister: memorydb.New(), closed: true}
 		tp.byPath[path] = persister
 	}
 	persister.mut.Lock()
+	defer persister.mut.Unlock()
+
+	if !persister.closed {
+		return nil, fmt.Errorf("%w: %s", errTrackedAlreadyOpen, path)
+	}
 	persister.closed = false
-	persister.mut.Unlock()
 
 	return persister, nil
+}
+
+// holdReads makes the next read of the epoch's database wait inside it. reading is closed when
+// that read has started; release lets it, and every later read, go on.
+func (tp *trackedPersisters) holdReads(t *testing.T, epoch uint32) (reading <-chan struct{}, release func()) {
+	t.Helper()
+
+	tp.mut.Lock()
+	persister, ok := tp.byPath[fmt.Sprintf("Epoch_%d", epoch)]
+	tp.mut.Unlock()
+	require.True(t, ok, "epoch %d was never opened", epoch)
+
+	started := make(chan struct{})
+	released := make(chan struct{})
+	var startOnce, releaseOnce sync.Once
+
+	persister.mut.Lock()
+	persister.onGet = func() {
+		startOnce.Do(func() { close(started) })
+		<-released
+	}
+	persister.mut.Unlock()
+
+	return started, func() { releaseOnce.Do(func() { close(released) }) }
 }
 
 func (tp *trackedPersisters) isClosed(t *testing.T, epoch uint32) bool {
@@ -1771,4 +1814,71 @@ func TestPruningStorer_UnreadableSourceIsTheCauseKeptAmongFailedReads(t *testing
 			)
 		}
 	}
+}
+
+// When the chain moves on after a rollback, the epoch the rollback reopened leaves the active
+// window again and is closed again.
+func TestPruningStorer_EpochReopenedByARollbackIsClosedWhenTheChainMovesOn(t *testing.T) {
+	t.Parallel()
+
+	ps, tracked := newTrackedStorer(t, 2, 6)
+	require.NoError(t, ps.ChangeEpochSimple(1))
+	require.NoError(t, ps.ChangeEpochSimple(2))
+	require.Equal(t, []uint32{2, 1}, ps.GetActivePersistersEpochs())
+	require.True(t, tracked.isClosed(t, 0))
+
+	require.NoError(t, ps.ChangeEpochSimple(1))
+	require.Equal(t, []uint32{1, 0}, ps.GetActivePersistersEpochs())
+	require.False(t, tracked.isClosed(t, 0), "the rollback reopens epoch 0")
+
+	require.NoError(t, ps.ChangeEpochSimple(2))
+	require.Equal(t, []uint32{2, 1}, ps.GetActivePersistersEpochs())
+	require.True(t, tracked.isClosed(t, 0), "epoch 0 left the window open")
+	require.False(t, tracked.isClosed(t, 1))
+	require.False(t, tracked.isClosed(t, 2))
+}
+
+// A rollback that reopens a closed epoch waits for the reader that has it open at that moment.
+// The databases here refuse a second open at once, so a reopen that did not wait would fail.
+func TestPruningStorer_ReopenWaitsForTheReaderThatHasTheClosedEpochOpen(t *testing.T) {
+	t.Parallel()
+
+	ps, tracked := newTrackedStorer(t, 2, 6)
+	key0, val0 := []byte("key_ep0"), []byte("value_ep0")
+	putInCurrentEpoch(t, ps, 0, key0, val0)
+	require.NoError(t, ps.ChangeEpochSimple(1))
+	require.NoError(t, ps.ChangeEpochSimple(2))
+	require.True(t, tracked.isClosed(t, 0))
+	ps.ClearCache()
+
+	reading, release := tracked.holdReads(t, 0)
+	defer release()
+
+	readDone := make(chan error, 1)
+	go func() {
+		got, errGet := ps.GetFromEpoch(key0, 0)
+		if errGet == nil && string(got) != string(val0) {
+			errGet = fmt.Errorf("read %q, stored %q", got, val0)
+		}
+		readDone <- errGet
+	}()
+	<-reading
+	require.False(t, tracked.isClosed(t, 0), "the reader has epoch 0 open")
+
+	rollbackDone := make(chan error, 1)
+	go func() {
+		rollbackDone <- ps.ChangeEpochSimple(1)
+	}()
+
+	select {
+	case errRollback := <-rollbackDone:
+		require.Fail(t, "the rollback did not wait for the reader", "it returned: %v", errRollback)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	release()
+	require.NoError(t, <-readDone)
+	require.NoError(t, <-rollbackDone)
+	require.Equal(t, []uint32{1, 0}, ps.GetActivePersistersEpochs())
+	require.False(t, tracked.isClosed(t, 0))
 }
