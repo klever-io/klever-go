@@ -36,12 +36,12 @@ Verification, one core (µs per signature)
 
 Transaction size, one-contract KLV transfer (gossip bulk 262144 B; full blocks = 12000 txs per 4000 ms slot)
                                       shape   tx B  sig B  vs today  txs/bulk  gossip MB/s at full blocks  sig fee KLV @4000/B
-            ed25519, legacy field 2 (today)    213     66      1.0×      1213                        0.64                0.264
-                    ed25519 in the envelope    249    102      1.2×      1040                        0.75                0.408
+            ed25519, legacy field 2 (today)    213     66      1.0×      1230                        0.64                0.264
+                    ed25519 in the envelope    249    102      1.2×      1052                        0.75                0.408
                                   ML-DSA-44   2609   2462     12.2×       100                        7.83                9.848
                  hybrid ed25519 + ML-DSA-44   2711   2564     12.7×        96                        8.13               10.256
-                          Falcon-512 padded    855    708      4.0×       305                        2.56                2.832
-          Falcon-512 compressed, worst case    941    794      4.4×       277                        2.82                3.176
+                          Falcon-512 padded    855    708      4.0×       306                        2.56                2.832
+          Falcon-512 compressed, worst case    941    794      4.4×       278                        2.82                3.176
                 hybrid ed25519 + Falcon-512    957    810      4.5×       273                        2.87                3.240
   PQ-native first spend, ML-DSA-44 (fork B)   3924   3777     18.4×        66                       11.77               15.108
         10 ML-DSA-44 signers (multisig cap)  24767  24620    116.3×        10                       74.30               98.480

@@ -144,14 +144,13 @@ func sizeModel() ([]sizeRow, error) {
 }
 
 func priceShape(name string, txBytes, envelopeBytes int) sizeRow {
-	// A bulk carries each tx as a length-delimited entry.
-	framed := txBytes + protowire.SizeTag(1) + protowire.SizeVarint(uint64(txBytes))
-
+	// The node packs bulks with SimpleDataPacker, which caps the sum of raw tx
+	// lengths below bulkBytes and then compresses the batch: framing is not counted.
 	return sizeRow{
 		Name:           name,
 		TxBytes:        txBytes,
 		EnvelopeBytes:  envelopeBytes,
-		TxsPerBulk:     bulkBytes / framed,
+		TxsPerBulk:     (bulkBytes - 1) / txBytes,
 		GossipMBPerSec: float64(maxTxsPerBlock*txBytes) / 1e6 * 1000 / slotMillis,
 		EnvelopeFeeKLV: float64(envelopeBytes*feePerDataByte) / klvUnit,
 	}

@@ -515,7 +515,7 @@
       "txBytes": 213,
       "envelopeBytes": 66,
       "vsLegacy": 1,
-      "txsPerBulk": 1213,
+      "txsPerBulk": 1230,
       "gossipMBPerSecAtFullBlocks": 0.639,
       "envelopeFeeKlvAtFeePerDataByte": 0.264
     },
@@ -524,7 +524,7 @@
       "txBytes": 249,
       "envelopeBytes": 102,
       "vsLegacy": 1.1690140845070423,
-      "txsPerBulk": 1040,
+      "txsPerBulk": 1052,
       "gossipMBPerSecAtFullBlocks": 0.747,
       "envelopeFeeKlvAtFeePerDataByte": 0.408
     },
@@ -551,7 +551,7 @@
       "txBytes": 855,
       "envelopeBytes": 708,
       "vsLegacy": 4.014084507042254,
-      "txsPerBulk": 305,
+      "txsPerBulk": 306,
       "gossipMBPerSecAtFullBlocks": 2.565,
       "envelopeFeeKlvAtFeePerDataByte": 2.832
     },
@@ -560,7 +560,7 @@
       "txBytes": 941,
       "envelopeBytes": 794,
       "vsLegacy": 4.417840375586854,
-      "txsPerBulk": 277,
+      "txsPerBulk": 278,
       "gossipMBPerSecAtFullBlocks": 2.823,
       "envelopeFeeKlvAtFeePerDataByte": 3.176
     },
