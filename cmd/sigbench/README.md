@@ -17,6 +17,8 @@ for `crypto/mldsa`.
 | `ed25519` | Ed25519 (0) | Go `crypto/ed25519`, the node's verifier today |
 | `ml-dsa-44` | ML-DSA-44 (1) | Go `crypto/mldsa`, pure ML-DSA, context `klever-tx-v1`, key parsed on every verify |
 | `ml-dsa-44/parsed` | ML-DSA-44 (1) | the same, key parsed once (a cache by key id) |
+| `ml-dsa-44/circl` | ML-DSA-44 (1) | Cloudflare CIRCL `sign/mldsa/mldsa44`, context `klever-tx-v1`, key decoded on every verify |
+| `ml-dsa-44/circl-cached` | ML-DSA-44 (1) | the same, key decoded once; decoding expands the matrix A, so this is what a key cache by key id buys |
 | `falcon-512-r3/go` | Falcon-512 round 3 (8) | `go-fn-dsa` v0.2.0, original Falcon mode, padded |
 | `fn-dsa-512/go` | FN-DSA-512 (4) | `go-fn-dsa` v0.3.0, a guess at the FN-DSA draft |
 | `ml-dsa-44/liboqs` | ML-DSA-44 (1) | liboqs through cgo, context `klever-tx-v1` |
@@ -26,9 +28,10 @@ for `crypto/mldsa`.
 For each one: single-core verify and reject time (median, min and max of
 `-count` runs), allocations, and verifies per second on all CPUs. Reject is
 a well-formed signature over another message, the full verification an
-attacker can force without paying a fee. With liboqs built in, it first
-checks that each library verifies the other's signatures, and stops if one
-doesn't. It also prints the cost of an empty cgo call.
+attacker can force without paying a fee. It first checks that the Go
+standard library and CIRCL verify each other's ML-DSA-44 signatures and,
+with liboqs built in, that liboqs and the Go verifiers do too. It stops if
+one doesn't. It also prints the cost of an empty cgo call.
 
 ## Run
 

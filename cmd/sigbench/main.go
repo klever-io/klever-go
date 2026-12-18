@@ -1,5 +1,6 @@
 // Command sigbench measures transaction signature verification for the
-// post-quantum signature work (KLC-3130): ed25519, ML-DSA-44 and Falcon-512,
+// post-quantum signature work (KLC-3130): ed25519, ML-DSA-44 (Go standard
+// library and Cloudflare CIRCL) and Falcon-512,
 // on the machine it runs on, plus the transaction sizes each one produces.
 // The numbers feed the per-algorithm verification cost and the
 // signature-byte fee (KLC-2924, KLC-3184).
@@ -89,7 +90,7 @@ func collect(benchTime string, count int, parallel bool) (*report, error) {
 	rep := &report{
 		Host: hostSummary(), CPU: cpuModel(), Liboqs: liboqsInfo(),
 		StartedAt: time.Now().UTC(), BenchTime: benchTime, Count: count,
-		CrossChecks: liboqsCrossChecks(msg),
+		CrossChecks: append(goCrossChecks(msg), liboqsCrossChecks(msg)...),
 	}
 	for _, c := range rep.CrossChecks {
 		if !c.Ok {
@@ -101,7 +102,8 @@ func collect(benchTime string, count int, parallel bool) (*report, error) {
 	}
 
 	cfg := benchConfig{count: count, parallel: parallel}
-	for _, s := range append(goSchemes(), liboqsSchemes()...) {
+	schemes := append(goSchemes(), circlSchemes()...)
+	for _, s := range append(schemes, liboqsSchemes()...) {
 		fmt.Fprintf(os.Stderr, "measuring %s...\n", s.Name)
 		rep.Results = append(rep.Results, measureScheme(s, cfg, msg))
 	}
