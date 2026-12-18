@@ -13,8 +13,10 @@ type snapshotDb struct {
 	numReferences   uint32
 	shouldBeRemoved bool
 	removed         bool
-	path            string
-	mutex           sync.RWMutex
+	// directoryRemoved is true once the db was closed and the deletion of its directory started
+	directoryRemoved bool
+	path             string
+	mutex            sync.RWMutex
 }
 
 // DecreaseNumReferences decreases the num references counter
@@ -42,7 +44,7 @@ func (s *snapshotDb) removeIfUnused() {
 	}
 
 	s.removed = true
-	removeSnapshot(s.DBWriteCacher, s.path)
+	s.directoryRemoved = removeSnapshot(s.DBWriteCacher, s.path)
 }
 
 // IncreaseNumReferences increases the num references counter

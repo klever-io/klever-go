@@ -1073,6 +1073,7 @@ func TestSnapshotDb_IsRemovedOnce(t *testing.T) {
 		snapshot, db, dir := newDb(t)
 		snapshot.MarkForRemoval()
 		require.Equal(t, 1, db.numCloseCalls)
+		require.True(t, snapshot.directoryRemoved)
 		requireDeleted(t, dir)
 
 		snapshot.MarkForRemoval()
@@ -1089,10 +1090,12 @@ func TestSnapshotDb_IsRemovedOnce(t *testing.T) {
 		snapshot.MarkForRemoval()
 		snapshot.DecreaseNumReferences()
 		require.Equal(t, 0, db.numCloseCalls)
+		require.False(t, snapshot.directoryRemoved)
 		require.True(t, directoryExists(dir))
 
 		snapshot.DecreaseNumReferences()
 		require.Equal(t, 1, db.numCloseCalls)
+		require.True(t, snapshot.directoryRemoved)
 		requireDeleted(t, dir)
 
 		snapshot.DecreaseNumReferences()
@@ -1109,9 +1112,9 @@ func TestSnapshotDb_IsRemovedOnce(t *testing.T) {
 		snapshot.MarkForRemoval()
 		require.Equal(t, 1, db.numCloseCalls)
 
-		// The directory is deleted in the background, so its presence alone proves little:
-		// removeSnapshot reports whether it started that deletion.
-		require.False(t, removeSnapshot(db, dir))
+		// The directory is deleted in the background, so its presence alone proves little: the
+		// snapshot db records whether that deletion was started.
+		require.False(t, snapshot.directoryRemoved)
 		require.True(t, directoryExists(dir))
 	})
 
