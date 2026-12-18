@@ -3303,9 +3303,13 @@ func (x *ConfigMarketplaceContract) GetReferralPercentage() uint32 {
 }
 
 type AccKey struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Address       []byte                 `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"`
-	Weight        int64                  `protobuf:"varint,2,opt,name=weight,proto3" json:"weight,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Address []byte                 `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"`
+	Weight  int64                  `protobuf:"varint,2,opt,name=weight,proto3" json:"weight,omitempty"`
+	// algorithm and publicKey register a non-ed25519 signer (PQSignaturesV1). For ed25519,
+	// the zero value, address is the public key and publicKey stays empty, as before.
+	Algorithm     SignatureAlgorithm `protobuf:"varint,3,opt,name=algorithm,proto3,enum=proto.SignatureAlgorithm" json:"algorithm,omitempty"`
+	PublicKey     []byte             `protobuf:"bytes,4,opt,name=publicKey,proto3" json:"publicKey,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3352,6 +3356,20 @@ func (x *AccKey) GetWeight() int64 {
 		return x.Weight
 	}
 	return 0
+}
+
+func (x *AccKey) GetAlgorithm() SignatureAlgorithm {
+	if x != nil {
+		return x.Algorithm
+	}
+	return SignatureAlgorithm_SigEd25519
+}
+
+func (x *AccKey) GetPublicKey() []byte {
+	if x != nil {
+		return x.PublicKey
+	}
+	return nil
 }
 
 type AccPermission struct {
@@ -3609,8 +3627,7 @@ type SmartContract struct {
 	Type    SmartContract_SCType   `protobuf:"varint,1,opt,name=Type,json=type,proto3,enum=proto.SmartContract_SCType" json:"Type,omitempty"`
 	Address []byte                 `protobuf:"bytes,2,opt,name=Address,json=address,proto3" json:"Address,omitempty"`
 	// SmartContract CallValue is represented by a map of currencyID and amount
-	//
-	//	should be limited to 50 currencies
+	//  should be limited to 50 currencies
 	CallValue     map[string]*CallValue `protobuf:"bytes,3,rep,name=CallValue,json=callValue,proto3" json:"CallValue,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -3671,7 +3688,7 @@ var File_contracts_proto protoreflect.FileDescriptor
 
 const file_contracts_proto_rawDesc = "" +
 	"\n" +
-	"\x0fcontracts.proto\x12\x05proto\"\xdc\x01\n" +
+	"\x0fcontracts.proto\x12\x05proto\x1a\x11transaction.proto\"\xdc\x01\n" +
 	"\x10TransferContract\x12&\n" +
 	"\tToAddress\x18\x01 \x01(\fR\x13toAddress,omitempty\x12\"\n" +
 	"\aAssetID\x18\x02 \x01(\fR\x11assetId,omitempty\x12 \n" +
@@ -3988,10 +4005,12 @@ const file_contracts_proto_rawDesc = "" +
 	"\rMarketplaceID\x18\x01 \x01(\fR\rmarketplaceId\x12\x12\n" +
 	"\x04Name\x18\x02 \x01(\fR\x04name\x122\n" +
 	"\x0fReferralAddress\x18\x03 \x01(\fR\x19referralAddress,omitempty\x128\n" +
-	"\x12ReferralPercentage\x18\x04 \x01(\rR\x1creferralPercentage,omitempty\":\n" +
+	"\x12ReferralPercentage\x18\x04 \x01(\rR\x1creferralPercentage,omitempty\"\x91\x01\n" +
 	"\x06AccKey\x12\x18\n" +
 	"\aaddress\x18\x01 \x01(\fR\aaddress\x12\x16\n" +
-	"\x06weight\x18\x02 \x01(\x03R\x06weight\"\x84\x02\n" +
+	"\x06weight\x18\x02 \x01(\x03R\x06weight\x127\n" +
+	"\talgorithm\x18\x03 \x01(\x0e2\x19.proto.SignatureAlgorithmR\talgorithm\x12\x1c\n" +
+	"\tpublicKey\x18\x04 \x01(\fR\tpublicKey\"\x84\x02\n" +
 	"\rAccPermission\x12:\n" +
 	"\x04Type\x18\x02 \x01(\x0e2&.proto.AccPermission.AccPermissionTypeR\x04type\x12&\n" +
 	"\x0ePermissionName\x18\x03 \x01(\tR\x0epermissionName\x12\x1c\n" +
@@ -4112,6 +4131,7 @@ var file_contracts_proto_goTypes = []any{
 	nil,                                        // 63: proto.ITOTriggerContract.PackInfoEntry
 	nil,                                        // 64: proto.ITOTriggerContract.WhitelistInfoEntry
 	nil,                                        // 65: proto.SmartContract.CallValueEntry
+	(SignatureAlgorithm)(0),                    // 66: proto.SignatureAlgorithm
 }
 var file_contracts_proto_depIdxs = []int32{
 	0,  // 0: proto.CreateAssetContract.Type:type_name -> proto.CreateAssetContract.EnumAssetType
@@ -4150,24 +4170,25 @@ var file_contracts_proto_depIdxs = []int32{
 	43, // 33: proto.PackInfo.Packs:type_name -> proto.PackItem
 	9,  // 34: proto.BuyContract.BuyType:type_name -> proto.BuyContract.EnumBuyType
 	10, // 35: proto.SellContract.MarketType:type_name -> proto.SellContract.EnumMarketType
-	11, // 36: proto.AccPermission.Type:type_name -> proto.AccPermission.AccPermissionType
-	49, // 37: proto.AccPermission.Signers:type_name -> proto.AccKey
-	50, // 38: proto.UpdateAccountPermissionContract.Permissions:type_name -> proto.AccPermission
-	12, // 39: proto.DepositContract.DepositType:type_name -> proto.DepositContract.EnumDepositType
-	13, // 40: proto.SmartContract.Type:type_name -> proto.SmartContract.SCType
-	65, // 41: proto.SmartContract.CallValue:type_name -> proto.SmartContract.CallValueEntry
-	21, // 42: proto.RoyaltiesInfo.SplitRoyaltiesEntry.value:type_name -> proto.RoyaltySplitInfo
-	42, // 43: proto.ConfigITOContract.PackInfoEntry.value:type_name -> proto.PackInfo
-	39, // 44: proto.ConfigITOContract.WhitelistInfoEntry.value:type_name -> proto.WhitelistInfo
-	42, // 45: proto.SetITOPricesContract.PackInfoEntry.value:type_name -> proto.PackInfo
-	42, // 46: proto.ITOTriggerContract.PackInfoEntry.value:type_name -> proto.PackInfo
-	39, // 47: proto.ITOTriggerContract.WhitelistInfoEntry.value:type_name -> proto.WhitelistInfo
-	53, // 48: proto.SmartContract.CallValueEntry.value:type_name -> proto.CallValue
-	49, // [49:49] is the sub-list for method output_type
-	49, // [49:49] is the sub-list for method input_type
-	49, // [49:49] is the sub-list for extension type_name
-	49, // [49:49] is the sub-list for extension extendee
-	0,  // [0:49] is the sub-list for field type_name
+	66, // 36: proto.AccKey.algorithm:type_name -> proto.SignatureAlgorithm
+	11, // 37: proto.AccPermission.Type:type_name -> proto.AccPermission.AccPermissionType
+	49, // 38: proto.AccPermission.Signers:type_name -> proto.AccKey
+	50, // 39: proto.UpdateAccountPermissionContract.Permissions:type_name -> proto.AccPermission
+	12, // 40: proto.DepositContract.DepositType:type_name -> proto.DepositContract.EnumDepositType
+	13, // 41: proto.SmartContract.Type:type_name -> proto.SmartContract.SCType
+	65, // 42: proto.SmartContract.CallValue:type_name -> proto.SmartContract.CallValueEntry
+	21, // 43: proto.RoyaltiesInfo.SplitRoyaltiesEntry.value:type_name -> proto.RoyaltySplitInfo
+	42, // 44: proto.ConfigITOContract.PackInfoEntry.value:type_name -> proto.PackInfo
+	39, // 45: proto.ConfigITOContract.WhitelistInfoEntry.value:type_name -> proto.WhitelistInfo
+	42, // 46: proto.SetITOPricesContract.PackInfoEntry.value:type_name -> proto.PackInfo
+	42, // 47: proto.ITOTriggerContract.PackInfoEntry.value:type_name -> proto.PackInfo
+	39, // 48: proto.ITOTriggerContract.WhitelistInfoEntry.value:type_name -> proto.WhitelistInfo
+	53, // 49: proto.SmartContract.CallValueEntry.value:type_name -> proto.CallValue
+	50, // [50:50] is the sub-list for method output_type
+	50, // [50:50] is the sub-list for method input_type
+	50, // [50:50] is the sub-list for extension type_name
+	50, // [50:50] is the sub-list for extension extendee
+	0,  // [0:50] is the sub-list for field type_name
 }
 
 func init() { file_contracts_proto_init() }
@@ -4175,6 +4196,7 @@ func file_contracts_proto_init() {
 	if File_contracts_proto != nil {
 		return
 	}
+	file_transaction_proto_init()
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

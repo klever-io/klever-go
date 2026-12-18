@@ -4,6 +4,8 @@ package proto;
 
 option go_package = "./;transaction";
 
+import "transaction.proto";
+
 // TXContract available
 message TransferContract {
 	bytes ToAddress    = 1 [json_name = "toAddress,omitempty"];
@@ -373,8 +375,12 @@ message ConfigMarketplaceContract {
 }
 
 message AccKey {
-    bytes address = 1 [json_name = "address"];
-    int64 weight  = 2 [json_name = "weight"];
+    bytes              address   = 1 [json_name = "address"];
+    int64              weight    = 2 [json_name = "weight"];
+    // algorithm and publicKey register a non-ed25519 signer (PQSignaturesV1). For ed25519,
+    // the zero value, address is the public key and publicKey stays empty, as before.
+    SignatureAlgorithm algorithm = 3 [json_name = "algorithm"];
+    bytes              publicKey = 4 [json_name = "publicKey"];
 }
 
 message AccPermission {

@@ -153,6 +153,13 @@ definitions:
             type: integer
           type: array
         type: array
+      Signatures:
+        description: |-
+          Signatures is the signature envelope (PQSignaturesV1). Like field 2 it is outside the
+          transaction hash, which covers RawData only. A transaction uses field 2 or field 9, never both.
+        items:
+          $ref: '#/definitions/transaction.TxSignature'
+        type: array
       hash:
         type: string
       logs:
@@ -323,6 +330,8 @@ definitions:
       fprcomputeAndKdaFeeFlow:
         type: integer
       kdaFpr:
+        type: integer
+      pqsignaturesV1:
         type: integer
       processorFlowITOPrice:
         type: integer
@@ -1189,6 +1198,29 @@ definitions:
       safetyMargin:
         type: integer
     type: object
+  transaction.SignatureAlgorithm:
+    enum:
+    - 0
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+    - 7
+    - 8
+    format: int32
+    type: integer
+    x-enum-varnames:
+    - SignatureAlgorithm_SigEd25519
+    - SignatureAlgorithm_SigMLDSA44
+    - SignatureAlgorithm_SigMLDSA65
+    - SignatureAlgorithm_SigMLDSA87
+    - SignatureAlgorithm_SigFNDSA512
+    - SignatureAlgorithm_SigFNDSA1024
+    - SignatureAlgorithm_SigSLHDSASHA2128s
+    - SignatureAlgorithm_SigWebAuthnES256
+    - SignatureAlgorithm_SigFalcon512Round3
   transaction.TXContract:
     properties:
       Parameter:
@@ -1277,6 +1309,13 @@ definitions:
             format: int32
             type: integer
           type: array
+        type: array
+      Signatures:
+        description: |-
+          Signatures is the signature envelope (PQSignaturesV1). Like field 2 it is outside the
+          transaction hash, which covers RawData only. A transaction uses field 2 or field 9, never both.
+        items:
+          $ref: '#/definitions/transaction.TxSignature'
         type: array
     type: object
   transaction.Transaction_KDAFee:
@@ -1481,6 +1520,25 @@ definitions:
     - Transaction_VMSimulateFailed
     - Transaction_KDATransferNotAllowed
     - Transaction_Fail
+  transaction.TxSignature:
+    properties:
+      algorithm:
+        $ref: '#/definitions/transaction.SignatureAlgorithm'
+      keyId:
+        description: the permission signer's key id, so no trial verification
+        items:
+          type: integer
+        type: array
+      publicKey:
+        description: rejected until fork B; then only for a PQ-native first spend
+        items:
+          type: integer
+        type: array
+      signature:
+        items:
+          type: integer
+        type: array
+    type: object
   transaction.sendTXRequest:
     properties:
       contract:

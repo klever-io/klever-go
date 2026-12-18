@@ -5,8 +5,14 @@ package proto;
 option go_package = "./;state";
 
 message Key {
-    bytes address = 1 [json_name = "address"];
-    int64 weight  = 2 [json_name = "weight"];
+    bytes  address   = 1 [json_name = "address"];
+    int64  weight    = 2 [json_name = "weight"];
+    // algorithm is a crypto/signing/keyid registry id, kept as uint32 in state (the wire
+    // AccKey uses the SignatureAlgorithm enum; both encode to the same varint). 0 is ed25519,
+    // where address is the public key and publicKey is empty. Zero fields are not encoded,
+    // so existing signers keep their bytes and the state root does not move.
+    uint32 algorithm = 3 [json_name = "algorithm"];
+    bytes  publicKey = 4 [json_name = "publicKey"];
 }
 
 message Permission {

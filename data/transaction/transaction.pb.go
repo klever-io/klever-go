@@ -22,6 +22,77 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// SignatureAlgorithm names a signer's algorithm in TxSignature and AccKey. The values are the
+// registry ids of crypto/signing/keyid, which stays the consensus source; a test pins the two
+// together. Proto3 enums are open, so an id outside this list still decodes: keyid.IsKnown and
+// the PQSignaturesV1 gate reject it, not the decoder.
+type SignatureAlgorithm int32
+
+const (
+	SignatureAlgorithm_SigEd25519         SignatureAlgorithm = 0
+	SignatureAlgorithm_SigMLDSA44         SignatureAlgorithm = 1
+	SignatureAlgorithm_SigMLDSA65         SignatureAlgorithm = 2
+	SignatureAlgorithm_SigMLDSA87         SignatureAlgorithm = 3
+	SignatureAlgorithm_SigFNDSA512        SignatureAlgorithm = 4
+	SignatureAlgorithm_SigFNDSA1024       SignatureAlgorithm = 5
+	SignatureAlgorithm_SigSLHDSASHA2128s  SignatureAlgorithm = 6
+	SignatureAlgorithm_SigWebAuthnES256   SignatureAlgorithm = 7
+	SignatureAlgorithm_SigFalcon512Round3 SignatureAlgorithm = 8
+)
+
+// Enum value maps for SignatureAlgorithm.
+var (
+	SignatureAlgorithm_name = map[int32]string{
+		0: "SigEd25519",
+		1: "SigMLDSA44",
+		2: "SigMLDSA65",
+		3: "SigMLDSA87",
+		4: "SigFNDSA512",
+		5: "SigFNDSA1024",
+		6: "SigSLHDSASHA2128s",
+		7: "SigWebAuthnES256",
+		8: "SigFalcon512Round3",
+	}
+	SignatureAlgorithm_value = map[string]int32{
+		"SigEd25519":         0,
+		"SigMLDSA44":         1,
+		"SigMLDSA65":         2,
+		"SigMLDSA87":         3,
+		"SigFNDSA512":        4,
+		"SigFNDSA1024":       5,
+		"SigSLHDSASHA2128s":  6,
+		"SigWebAuthnES256":   7,
+		"SigFalcon512Round3": 8,
+	}
+)
+
+func (x SignatureAlgorithm) Enum() *SignatureAlgorithm {
+	p := new(SignatureAlgorithm)
+	*p = x
+	return p
+}
+
+func (x SignatureAlgorithm) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (SignatureAlgorithm) Descriptor() protoreflect.EnumDescriptor {
+	return file_transaction_proto_enumTypes[0].Descriptor()
+}
+
+func (SignatureAlgorithm) Type() protoreflect.EnumType {
+	return &file_transaction_proto_enumTypes[0]
+}
+
+func (x SignatureAlgorithm) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use SignatureAlgorithm.Descriptor instead.
+func (SignatureAlgorithm) EnumDescriptor() ([]byte, []int) {
+	return file_transaction_proto_rawDescGZIP(), []int{0}
+}
+
 type TXContract_ContractType int32
 
 const (
@@ -124,11 +195,11 @@ func (x TXContract_ContractType) String() string {
 }
 
 func (TXContract_ContractType) Descriptor() protoreflect.EnumDescriptor {
-	return file_transaction_proto_enumTypes[0].Descriptor()
+	return file_transaction_proto_enumTypes[1].Descriptor()
 }
 
 func (TXContract_ContractType) Type() protoreflect.EnumType {
-	return &file_transaction_proto_enumTypes[0]
+	return &file_transaction_proto_enumTypes[1]
 }
 
 func (x TXContract_ContractType) Number() protoreflect.EnumNumber {
@@ -137,7 +208,7 @@ func (x TXContract_ContractType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use TXContract_ContractType.Descriptor instead.
 func (TXContract_ContractType) EnumDescriptor() ([]byte, []int) {
-	return file_transaction_proto_rawDescGZIP(), []int{0, 0}
+	return file_transaction_proto_rawDescGZIP(), []int{1, 0}
 }
 
 type Transaction_TXResult int32
@@ -170,11 +241,11 @@ func (x Transaction_TXResult) String() string {
 }
 
 func (Transaction_TXResult) Descriptor() protoreflect.EnumDescriptor {
-	return file_transaction_proto_enumTypes[1].Descriptor()
+	return file_transaction_proto_enumTypes[2].Descriptor()
 }
 
 func (Transaction_TXResult) Type() protoreflect.EnumType {
-	return &file_transaction_proto_enumTypes[1]
+	return &file_transaction_proto_enumTypes[2]
 }
 
 func (x Transaction_TXResult) Number() protoreflect.EnumNumber {
@@ -183,7 +254,7 @@ func (x Transaction_TXResult) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use Transaction_TXResult.Descriptor instead.
 func (Transaction_TXResult) EnumDescriptor() ([]byte, []int) {
-	return file_transaction_proto_rawDescGZIP(), []int{1, 0}
+	return file_transaction_proto_rawDescGZIP(), []int{2, 0}
 }
 
 type Transaction_TXResultCode int32
@@ -424,11 +495,11 @@ func (x Transaction_TXResultCode) String() string {
 }
 
 func (Transaction_TXResultCode) Descriptor() protoreflect.EnumDescriptor {
-	return file_transaction_proto_enumTypes[2].Descriptor()
+	return file_transaction_proto_enumTypes[3].Descriptor()
 }
 
 func (Transaction_TXResultCode) Type() protoreflect.EnumType {
-	return &file_transaction_proto_enumTypes[2]
+	return &file_transaction_proto_enumTypes[3]
 }
 
 func (x Transaction_TXResultCode) Number() protoreflect.EnumNumber {
@@ -437,7 +508,77 @@ func (x Transaction_TXResultCode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use Transaction_TXResultCode.Descriptor instead.
 func (Transaction_TXResultCode) EnumDescriptor() ([]byte, []int) {
-	return file_transaction_proto_rawDescGZIP(), []int{1, 1}
+	return file_transaction_proto_rawDescGZIP(), []int{2, 1}
+}
+
+// TxSignature is one signer's entry in the field-9 signature envelope (PQSignaturesV1).
+// Fields 5 and 6 are kept for the WebAuthn authenticator and client data (phase 4).
+type TxSignature struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Algorithm     SignatureAlgorithm     `protobuf:"varint,1,opt,name=algorithm,proto3,enum=proto.SignatureAlgorithm" json:"algorithm,omitempty"`
+	KeyId         []byte                 `protobuf:"bytes,2,opt,name=keyId,proto3" json:"keyId,omitempty"` // the permission signer's key id, so no trial verification
+	Signature     []byte                 `protobuf:"bytes,3,opt,name=signature,proto3" json:"signature,omitempty"`
+	PublicKey     []byte                 `protobuf:"bytes,4,opt,name=publicKey,proto3" json:"publicKey,omitempty"` // rejected until fork B; then only for a PQ-native first spend
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TxSignature) Reset() {
+	*x = TxSignature{}
+	mi := &file_transaction_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TxSignature) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TxSignature) ProtoMessage() {}
+
+func (x *TxSignature) ProtoReflect() protoreflect.Message {
+	mi := &file_transaction_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TxSignature.ProtoReflect.Descriptor instead.
+func (*TxSignature) Descriptor() ([]byte, []int) {
+	return file_transaction_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *TxSignature) GetAlgorithm() SignatureAlgorithm {
+	if x != nil {
+		return x.Algorithm
+	}
+	return SignatureAlgorithm_SigEd25519
+}
+
+func (x *TxSignature) GetKeyId() []byte {
+	if x != nil {
+		return x.KeyId
+	}
+	return nil
+}
+
+func (x *TxSignature) GetSignature() []byte {
+	if x != nil {
+		return x.Signature
+	}
+	return nil
+}
+
+func (x *TxSignature) GetPublicKey() []byte {
+	if x != nil {
+		return x.PublicKey
+	}
+	return nil
 }
 
 // TXContract available
@@ -451,7 +592,7 @@ type TXContract struct {
 
 func (x *TXContract) Reset() {
 	*x = TXContract{}
-	mi := &file_transaction_proto_msgTypes[0]
+	mi := &file_transaction_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -463,7 +604,7 @@ func (x *TXContract) String() string {
 func (*TXContract) ProtoMessage() {}
 
 func (x *TXContract) ProtoReflect() protoreflect.Message {
-	mi := &file_transaction_proto_msgTypes[0]
+	mi := &file_transaction_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -476,7 +617,7 @@ func (x *TXContract) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TXContract.ProtoReflect.Descriptor instead.
 func (*TXContract) Descriptor() ([]byte, []int) {
-	return file_transaction_proto_rawDescGZIP(), []int{0}
+	return file_transaction_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *TXContract) GetType() TXContract_ContractType {
@@ -504,13 +645,16 @@ type Transaction struct {
 	Block         uint64                   `protobuf:"varint,6,opt,name=Block,json=block,proto3" json:"Block,omitempty"`
 	GasLimit      uint64                   `protobuf:"varint,7,opt,name=GasLimit,json=gasLimit,proto3" json:"GasLimit,omitempty"`
 	GasMultiplier uint64                   `protobuf:"varint,8,opt,name=GasMultiplier,json=gasMultiplier,proto3" json:"GasMultiplier,omitempty"`
+	// Signatures is the signature envelope (PQSignaturesV1). Like field 2 it is outside the
+	// transaction hash, which covers RawData only. A transaction uses field 2 or field 9, never both.
+	Signatures    []*TxSignature `protobuf:"bytes,9,rep,name=Signatures,json=signatures,omitempty,proto3" json:"Signatures,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Transaction) Reset() {
 	*x = Transaction{}
-	mi := &file_transaction_proto_msgTypes[1]
+	mi := &file_transaction_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -522,7 +666,7 @@ func (x *Transaction) String() string {
 func (*Transaction) ProtoMessage() {}
 
 func (x *Transaction) ProtoReflect() protoreflect.Message {
-	mi := &file_transaction_proto_msgTypes[1]
+	mi := &file_transaction_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -535,7 +679,7 @@ func (x *Transaction) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Transaction.ProtoReflect.Descriptor instead.
 func (*Transaction) Descriptor() ([]byte, []int) {
-	return file_transaction_proto_rawDescGZIP(), []int{1}
+	return file_transaction_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *Transaction) GetRawData() *Transaction_Raw {
@@ -594,6 +738,13 @@ func (x *Transaction) GetGasMultiplier() uint64 {
 	return 0
 }
 
+func (x *Transaction) GetSignatures() []*TxSignature {
+	if x != nil {
+		return x.Signatures
+	}
+	return nil
+}
+
 type Transaction_KDAFee struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	KDA           []byte                 `protobuf:"bytes,1,opt,name=KDA,json=kda,proto3" json:"KDA,omitempty"`
@@ -604,7 +755,7 @@ type Transaction_KDAFee struct {
 
 func (x *Transaction_KDAFee) Reset() {
 	*x = Transaction_KDAFee{}
-	mi := &file_transaction_proto_msgTypes[2]
+	mi := &file_transaction_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -616,7 +767,7 @@ func (x *Transaction_KDAFee) String() string {
 func (*Transaction_KDAFee) ProtoMessage() {}
 
 func (x *Transaction_KDAFee) ProtoReflect() protoreflect.Message {
-	mi := &file_transaction_proto_msgTypes[2]
+	mi := &file_transaction_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -629,7 +780,7 @@ func (x *Transaction_KDAFee) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Transaction_KDAFee.ProtoReflect.Descriptor instead.
 func (*Transaction_KDAFee) Descriptor() ([]byte, []int) {
-	return file_transaction_proto_rawDescGZIP(), []int{1, 0}
+	return file_transaction_proto_rawDescGZIP(), []int{2, 0}
 }
 
 func (x *Transaction_KDAFee) GetKDA() []byte {
@@ -664,7 +815,7 @@ type Transaction_Raw struct {
 
 func (x *Transaction_Raw) Reset() {
 	*x = Transaction_Raw{}
-	mi := &file_transaction_proto_msgTypes[3]
+	mi := &file_transaction_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -676,7 +827,7 @@ func (x *Transaction_Raw) String() string {
 func (*Transaction_Raw) ProtoMessage() {}
 
 func (x *Transaction_Raw) ProtoReflect() protoreflect.Message {
-	mi := &file_transaction_proto_msgTypes[3]
+	mi := &file_transaction_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -689,7 +840,7 @@ func (x *Transaction_Raw) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Transaction_Raw.ProtoReflect.Descriptor instead.
 func (*Transaction_Raw) Descriptor() ([]byte, []int) {
-	return file_transaction_proto_rawDescGZIP(), []int{1, 1}
+	return file_transaction_proto_rawDescGZIP(), []int{2, 1}
 }
 
 func (x *Transaction_Raw) GetNonce() uint64 {
@@ -771,7 +922,7 @@ type Transaction_Receipt struct {
 
 func (x *Transaction_Receipt) Reset() {
 	*x = Transaction_Receipt{}
-	mi := &file_transaction_proto_msgTypes[4]
+	mi := &file_transaction_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -783,7 +934,7 @@ func (x *Transaction_Receipt) String() string {
 func (*Transaction_Receipt) ProtoMessage() {}
 
 func (x *Transaction_Receipt) ProtoReflect() protoreflect.Message {
-	mi := &file_transaction_proto_msgTypes[4]
+	mi := &file_transaction_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -796,7 +947,7 @@ func (x *Transaction_Receipt) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Transaction_Receipt.ProtoReflect.Descriptor instead.
 func (*Transaction_Receipt) Descriptor() ([]byte, []int) {
-	return file_transaction_proto_rawDescGZIP(), []int{1, 2}
+	return file_transaction_proto_rawDescGZIP(), []int{2, 2}
 }
 
 func (x *Transaction_Receipt) GetData() [][]byte {
@@ -810,7 +961,12 @@ var File_transaction_proto protoreflect.FileDescriptor
 
 const file_transaction_proto_rawDesc = "" +
 	"\n" +
-	"\x11transaction.proto\x12\x05proto\x1a\x19google/protobuf/any.proto\"\xdf\x06\n" +
+	"\x11transaction.proto\x12\x05proto\x1a\x19google/protobuf/any.proto\"\x98\x01\n" +
+	"\vTxSignature\x127\n" +
+	"\talgorithm\x18\x01 \x01(\x0e2\x19.proto.SignatureAlgorithmR\talgorithm\x12\x14\n" +
+	"\x05keyId\x18\x02 \x01(\fR\x05keyId\x12\x1c\n" +
+	"\tsignature\x18\x03 \x01(\fR\tsignature\x12\x1c\n" +
+	"\tpublicKey\x18\x04 \x01(\fR\tpublicKey\"\xdf\x06\n" +
 	"\n" +
 	"TXContract\x122\n" +
 	"\x04Type\x18\x01 \x01(\x0e2\x1e.proto.TXContract.ContractTypeR\x04type\x122\n" +
@@ -842,7 +998,7 @@ const file_transaction_proto_rawDesc = "" +
 	"#UpdateAccountPermissionContractType\x10\x16\x12\x17\n" +
 	"\x13DepositContractType\x10\x17\x12\x1a\n" +
 	"\x16ITOTriggerContractType\x10\x18\x12\x15\n" +
-	"\x11SmartContractType\x10?\"\xf9\x11\n" +
+	"\x11SmartContractType\x10?\"\xb7\x12\n" +
 	"\vTransaction\x120\n" +
 	"\aRawData\x18\x01 \x01(\v2\x16.proto.Transaction.RawR\arawData\x12&\n" +
 	"\tSignature\x18\x02 \x03(\fR\x13signature,omitempty\x12=\n" +
@@ -852,7 +1008,9 @@ const file_transaction_proto_rawDesc = "" +
 	"\bReceipts\x18\x05 \x03(\v2\x1a.proto.Transaction.ReceiptR\breceipts\x12\x14\n" +
 	"\x05Block\x18\x06 \x01(\x04R\x05block\x12\x1a\n" +
 	"\bGasLimit\x18\a \x01(\x04R\bgasLimit\x12$\n" +
-	"\rGasMultiplier\x18\b \x01(\x04R\rgasMultiplier\x1a2\n" +
+	"\rGasMultiplier\x18\b \x01(\x04R\rgasMultiplier\x12<\n" +
+	"\n" +
+	"Signatures\x18\t \x03(\v2\x12.proto.TxSignatureR\x14signatures,omitempty\x1a2\n" +
 	"\x06KDAFee\x12\x10\n" +
 	"\x03KDA\x18\x01 \x01(\fR\x03kda\x12\x16\n" +
 	"\x06Amount\x18\x02 \x01(\x03R\x06amount\x1a\xe7\x02\n" +
@@ -948,7 +1106,21 @@ const file_transaction_proto_rawDesc = "" +
 	"\x0fVMUpgradeFailed\x10?\x12\x14\n" +
 	"\x10VMSimulateFailed\x10@\x12\x19\n" +
 	"\x15KDATransferNotAllowed\x10A\x12\b\n" +
-	"\x04Fail\x10cB\x10Z\x0e./;transactionb\x06proto3"
+	"\x04Fail\x10c*\xbc\x01\n" +
+	"\x12SignatureAlgorithm\x12\x0e\n" +
+	"\n" +
+	"SigEd25519\x10\x00\x12\x0e\n" +
+	"\n" +
+	"SigMLDSA44\x10\x01\x12\x0e\n" +
+	"\n" +
+	"SigMLDSA65\x10\x02\x12\x0e\n" +
+	"\n" +
+	"SigMLDSA87\x10\x03\x12\x0f\n" +
+	"\vSigFNDSA512\x10\x04\x12\x10\n" +
+	"\fSigFNDSA1024\x10\x05\x12\x15\n" +
+	"\x11SigSLHDSASHA2128s\x10\x06\x12\x14\n" +
+	"\x10SigWebAuthnES256\x10\a\x12\x16\n" +
+	"\x12SigFalcon512Round3\x10\bB\x10Z\x0e./;transactionb\x06proto3"
 
 var (
 	file_transaction_proto_rawDescOnce sync.Once
@@ -962,33 +1134,37 @@ func file_transaction_proto_rawDescGZIP() []byte {
 	return file_transaction_proto_rawDescData
 }
 
-var file_transaction_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_transaction_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_transaction_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
+var file_transaction_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
 var file_transaction_proto_goTypes = []any{
-	(TXContract_ContractType)(0),  // 0: proto.TXContract.ContractType
-	(Transaction_TXResult)(0),     // 1: proto.Transaction.TXResult
-	(Transaction_TXResultCode)(0), // 2: proto.Transaction.TXResultCode
-	(*TXContract)(nil),            // 3: proto.TXContract
-	(*Transaction)(nil),           // 4: proto.Transaction
-	(*Transaction_KDAFee)(nil),    // 5: proto.Transaction.KDAFee
-	(*Transaction_Raw)(nil),       // 6: proto.Transaction.Raw
-	(*Transaction_Receipt)(nil),   // 7: proto.Transaction.Receipt
-	(*anypb.Any)(nil),             // 8: google.protobuf.Any
+	(SignatureAlgorithm)(0),       // 0: proto.SignatureAlgorithm
+	(TXContract_ContractType)(0),  // 1: proto.TXContract.ContractType
+	(Transaction_TXResult)(0),     // 2: proto.Transaction.TXResult
+	(Transaction_TXResultCode)(0), // 3: proto.Transaction.TXResultCode
+	(*TxSignature)(nil),           // 4: proto.TxSignature
+	(*TXContract)(nil),            // 5: proto.TXContract
+	(*Transaction)(nil),           // 6: proto.Transaction
+	(*Transaction_KDAFee)(nil),    // 7: proto.Transaction.KDAFee
+	(*Transaction_Raw)(nil),       // 8: proto.Transaction.Raw
+	(*Transaction_Receipt)(nil),   // 9: proto.Transaction.Receipt
+	(*anypb.Any)(nil),             // 10: google.protobuf.Any
 }
 var file_transaction_proto_depIdxs = []int32{
-	0, // 0: proto.TXContract.Type:type_name -> proto.TXContract.ContractType
-	8, // 1: proto.TXContract.Parameter:type_name -> google.protobuf.Any
-	6, // 2: proto.Transaction.RawData:type_name -> proto.Transaction.Raw
-	1, // 3: proto.Transaction.Result:type_name -> proto.Transaction.TXResult
-	2, // 4: proto.Transaction.ResultCode:type_name -> proto.Transaction.TXResultCode
-	7, // 5: proto.Transaction.Receipts:type_name -> proto.Transaction.Receipt
-	3, // 6: proto.Transaction.Raw.Contract:type_name -> proto.TXContract
-	5, // 7: proto.Transaction.Raw.KDAFee:type_name -> proto.Transaction.KDAFee
-	8, // [8:8] is the sub-list for method output_type
-	8, // [8:8] is the sub-list for method input_type
-	8, // [8:8] is the sub-list for extension type_name
-	8, // [8:8] is the sub-list for extension extendee
-	0, // [0:8] is the sub-list for field type_name
+	0,  // 0: proto.TxSignature.algorithm:type_name -> proto.SignatureAlgorithm
+	1,  // 1: proto.TXContract.Type:type_name -> proto.TXContract.ContractType
+	10, // 2: proto.TXContract.Parameter:type_name -> google.protobuf.Any
+	8,  // 3: proto.Transaction.RawData:type_name -> proto.Transaction.Raw
+	2,  // 4: proto.Transaction.Result:type_name -> proto.Transaction.TXResult
+	3,  // 5: proto.Transaction.ResultCode:type_name -> proto.Transaction.TXResultCode
+	9,  // 6: proto.Transaction.Receipts:type_name -> proto.Transaction.Receipt
+	4,  // 7: proto.Transaction.Signatures:type_name -> proto.TxSignature
+	5,  // 8: proto.Transaction.Raw.Contract:type_name -> proto.TXContract
+	7,  // 9: proto.Transaction.Raw.KDAFee:type_name -> proto.Transaction.KDAFee
+	10, // [10:10] is the sub-list for method output_type
+	10, // [10:10] is the sub-list for method input_type
+	10, // [10:10] is the sub-list for extension type_name
+	10, // [10:10] is the sub-list for extension extendee
+	0,  // [0:10] is the sub-list for field type_name
 }
 
 func init() { file_transaction_proto_init() }
@@ -1001,8 +1177,8 @@ func file_transaction_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_transaction_proto_rawDesc), len(file_transaction_proto_rawDesc)),
-			NumEnums:      3,
-			NumMessages:   5,
+			NumEnums:      4,
+			NumMessages:   6,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
