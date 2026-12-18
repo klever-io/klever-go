@@ -300,6 +300,63 @@ func TestVMHooksImpl_GetKDATokenData_ChargesThePropertiesFromV6(t *testing.T) {
 	}
 }
 
+func TestVMHooksImpl_GetKDATokenData_WritesThePropertiesJSON(t *testing.T) {
+	t.Parallel()
+
+	gasMap := kdaDecodeGasMap()
+	perByte := gasMap["BaseOperationCost"]["DataCopyPerByte"]
+	var hook kdaDecodeLegacyHook
+	for _, h := range kdaDecodeLegacyHooks() {
+		if h.name == "GetKDATokenData" {
+			hook = h
+		}
+	}
+	require.NotNil(t, hook.call)
+
+	cases := []struct {
+		name       string
+		properties *kapps.PropertiesData
+		want       string
+	}{
+		{"none", &kapps.PropertiesData{}, `{}`},
+		{"mint", &kapps.PropertiesData{CanMint: true}, `{"CanMint":true}`},
+		{"mint burn roles", &kapps.PropertiesData{CanMint: true, CanBurn: true, CanAddRoles: true},
+			`{"CanMint":true,"CanBurn":true,"CanAddRoles":true}`},
+		{"all", &kapps.PropertiesData{CanFreeze: true, CanWipe: true, CanPause: true, CanMint: true, CanBurn: true,
+			CanChangeOwner: true, CanAddRoles: true, LimitTransfer: true},
+			`{"CanFreeze":true,"CanWipe":true,"CanPause":true,"CanMint":true,"CanBurn":true,"CanChangeOwner":true,"CanAddRoles":true,"LimitTransfer":true}`},
+	}
+
+	for _, fixV6 := range []bool{false, true} {
+		for _, c := range cases {
+			t.Run(fmt.Sprintf("%s/fixV6=%v", c.name, fixV6), func(t *testing.T) {
+				t.Parallel()
+
+				kda := &kapps.KDAData{Properties: c.properties, Attributes: &kapps.AttributesData{}}
+				user := &kapps.UserKDA{}
+				budget := hook.fixed(gasMap) + perByte*(uint64(len(kdaGetterTicker))+vmhooks.KDATokenDecodedLen(kda, user)+uint64(len(c.want)))
+				host, _ := newMockVMHostWithRealMetering(t, fixV6, gasMap, flatCloneGasProvided)
+				runtime := host.RuntimeContext.(*contextmock.RuntimeContextMock)
+				kdaGetterStubToken(host, kda, user)
+				require.NoError(t, host.MemStoreToMock(kdaDecodeAddressPtr, kdaGetterAddress))
+				require.NoError(t, host.MemStoreToMock(kdaDecodeTokenIDPtr, kdaGetterTicker))
+				sentinel := bytes.Repeat([]byte{0xEE}, len(c.want)+8)
+				require.NoError(t, host.MemStoreToMock(kdaDecodePropertiesPtr, sentinel))
+
+				_, _ = runFlatCloneHook(host, budget, func() {
+					hook.call(vmhooks.NewVMHooksImpl(host))
+				})
+
+				require.NoError(t, runtime.FailExecutionErr)
+				written, err := host.MemLoadFromMock(kdaDecodePropertiesPtr, len(sentinel))
+				require.NoError(t, err)
+				assert.Equal(t, c.want, string(written[:len(c.want)]))
+				assert.Equal(t, sentinel[len(c.want):], written[len(c.want):])
+			})
+		}
+	}
+}
+
 // kdaDecodeManagedCases are the managed KDA reads whose outputs do not depend on the decoded size,
 // on the empty and the large records: ManagedGetKDABalance, and ManagedGetKDARoles, which reads the
 // token without an address and so must be charged for the KDAData alone, whatever the read hands

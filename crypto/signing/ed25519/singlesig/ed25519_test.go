@@ -1,7 +1,9 @@
 package singlesig_test
 
 import (
+	"bytes"
 	goEd25519 "crypto/ed25519"
+	"encoding/hex"
 	"testing"
 
 	"github.com/klever-io/klever-go/crypto"
@@ -145,4 +147,86 @@ func TestEd25519SignerVerify_CorrectSignature(t *testing.T) {
 	sig, _ := signer.Sign(privateKey, message)
 	err := signer.Verify(publicKey, message, sig)
 	assert.Nil(t, err)
+}
+
+const (
+	knownSeedPublicKey = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
+	knownSeedSignature = "359a315920d9541c3cc2a1dd1839f3e40bf23358a1d93a6ebd8303c0310ceb5025e679222ab016b4d822c5001e787e00c0ceaa6ac3c6e80248a944bd47104f0c"
+)
+
+func publicKeyFromHex(t *testing.T, pubHex string) crypto.PublicKey {
+	t.Helper()
+	pub, err := hex.DecodeString(pubHex)
+	assert.Nil(t, err)
+	publicKey, err := signing.NewKeyGenerator(ed25519.NewEd25519()).PublicKeyFromByteArray(pub)
+	assert.Nil(t, err)
+	return publicKey
+}
+
+func TestEd25519SignerSign_KnownSeedGivesTheKnownSignature(t *testing.T) {
+	keyGenerator := signing.NewKeyGenerator(ed25519.NewEd25519())
+	privateKey, err := keyGenerator.PrivateKeyFromByteArray(bytes.Repeat([]byte{7}, 32))
+	assert.Nil(t, err)
+	pub, err := privateKey.GeneratePublic().ToByteArray()
+	assert.Nil(t, err)
+	signer := &singlesig.Ed25519Signer{}
+
+	sig, err := signer.Sign(privateKey, []byte("hello"))
+	assert.Nil(t, err)
+	assert.Equal(t, knownSeedPublicKey, hex.EncodeToString(pub))
+	assert.Equal(t, knownSeedSignature, hex.EncodeToString(sig))
+	assert.Nil(t, signer.Verify(publicKeyFromHex(t, knownSeedPublicKey), []byte("hello"), sig))
+}
+
+func TestEd25519SignerVerify_NonCanonicalScalarShouldErr(t *testing.T) {
+	signer := &singlesig.Ed25519Signer{}
+	publicKey := publicKeyFromHex(t, knownSeedPublicKey)
+
+	for name, sigHex := range map[string]string{
+		"scalar plus group order": "359a315920d9541c3cc2a1dd1839f3e40bf23358a1d93a6ebd8303c0310ceb5012ba6f7f4413290cafbfbca3fc715d15c0ceaa6ac3c6e80248a944bd47104f1c",
+		"scalar high bits set":    "359a315920d9541c3cc2a1dd1839f3e40bf23358a1d93a6ebd8303c0310ceb5025e679222ab016b4d822c5001e787e00c0ceaa6ac3c6e80248a944bd47104fec",
+	} {
+		sig, err := hex.DecodeString(sigHex)
+		assert.Nil(t, err)
+		assert.Equal(t, crypto.ErrEd25519InvalidSignature, signer.Verify(publicKey, []byte("hello"), sig), name)
+	}
+}
+
+func TestEd25519SignerVerify_SmallOrderPointsWithZeroScalar(t *testing.T) {
+	signer := &singlesig.Ed25519Signer{}
+	points := []string{
+		"0100000000000000000000000000000000000000000000000000000000000000",
+		"ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+		"0000000000000000000000000000000000000000000000000000000000000080",
+		"c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+		"edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+		"eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+		"0100000000000000000000000000000000000000000000000000000000000080",
+	}
+	accepted := map[[2]int]bool{
+		{0, 0}: true,
+		{1, 0}: true,
+		{1, 1}: true,
+		{2, 0}: true,
+		{4, 1}: true,
+		{5, 0}: true,
+		{6, 0}: true,
+	}
+
+	for a, pointA := range points {
+		publicKey := publicKeyFromHex(t, pointA)
+		for r, pointR := range points {
+			sig := make([]byte, goEd25519.SignatureSize)
+			pointRBytes, err := hex.DecodeString(pointR)
+			assert.Nil(t, err)
+			copy(sig, pointRBytes)
+
+			err = signer.Verify(publicKey, []byte("hello"), sig)
+			if accepted[[2]int{a, r}] {
+				assert.Nil(t, err, "A%d R%d", a, r)
+			} else {
+				assert.Equal(t, crypto.ErrEd25519InvalidSignature, err, "A%d R%d", a, r)
+			}
+		}
+	}
 }
