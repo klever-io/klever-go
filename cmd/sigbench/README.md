@@ -62,17 +62,33 @@ report says which path ran.
 Flags: `-benchtime` (per run, default 1s), `-count` (runs, default 5),
 `-parallel` (all-CPU throughput, default on), `-json` (write full results).
 
-## Limits of the size model
+## The models
 
-Sizes come from marshalling a real one-contract transfer and adding the
-field-9 envelope of the design (section 4.3). Block capacity uses the shipped
-block size throttle (943,718 B), the 12,000-transaction selection cap and the
-4 s slot. Propagation is reported as what fits in a 256 KiB gossip bulk and
-in a block, not as a measurement on a network.
+**Size.** Sizes come from marshalling a real one-contract transfer and adding
+the field-9 envelope of the design (section 4.3). A block carries only
+transaction hashes, and the transactions travel separately in 256 KiB gossip
+bulks, so signature size doesn't change how many transactions fit in a block.
+It changes the gossip bandwidth and the storage per transaction. The report
+shows how many transactions fit in a bulk and the transaction bytes a node
+receives per second when every block holds 12,000 transactions, before any
+gossip fan-out.
+
+**Time.** A block holds at most 12,000 transactions
+(`MaxNumOfTxsToSelect`). The node computes a block size limit
+(`BlockSizeThrottle`) but never applies it, and plain transfers that pay the
+exact fee carry no gas. The proposer selects and executes transactions until
+slot start + 0.3 × slot (`srBlockEndTime`), 1,200 ms with 4 s slots. It
+executes them one at a time and verifies each transaction's signatures again
+on the way. The report shows the signature share of that window for a full
+block, how many transactions fit in it on signatures alone, and how long the
+same signatures would take verified in parallel on all CPUs. State reads and
+writes come on top, so these are upper bounds.
 
 ## Results
 
 `results/` keeps each run's report and JSON, named by date and host.
 `2026-12-18-epyc-rome-8vcpu` is the KLC-3130 run: an 8-vCPU AMD EPYC Rome
-KVM guest with AVX2, idle, `-benchtime 2s -count 10`, Go 1.27.5 and liboqs
-0.17.0 built as above.
+KVM guest with AVX2, idle, `-benchtime 2s -count 10`, Go 1.27.5, CIRCL
+v1.6.5 and liboqs 0.17.0 built as above. An earlier run on the same host
+priced block capacity by bytes, which was wrong (see "The models"); git
+history keeps it.

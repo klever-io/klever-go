@@ -30,10 +30,6 @@ import (
 	"github.com/klever-io/klever-go/crypto/signing/keyid"
 )
 
-// verificationsPerTx is how often a node verifies one transaction's
-// signatures: at mempool admission and again in block processing.
-const verificationsPerTx = 2
-
 type report struct {
 	Host        string       `json:"host"`
 	CPU         string       `json:"cpu"`
@@ -144,7 +140,7 @@ func printReport(out io.Writer, rep *report) {
 	printCrossChecks(out, rep.CrossChecks)
 	printVerify(out, rep.Results)
 	printSizes(out, rep.Sizes)
-	printBlockBudget(out, rep.Results, rep.Sizes)
+	printBlockBudget(out, rep.Results)
 }
 
 func printCrossChecks(out io.Writer, checks []crossCheck) {
@@ -191,45 +187,37 @@ func baselineNs(results []result) float64 {
 }
 
 func printSizes(out io.Writer, sizes []sizeRow) {
-	fmt.Fprintf(out, "\nTransaction size, one-contract KLV transfer (bulk %d B, block %d B, max %d txs, %d ms slot)\n",
-		bulkBytes, blockBytes, maxTxsPerBlock, slotMillis)
+	fmt.Fprintf(out, "\nTransaction size, one-contract KLV transfer (gossip bulk %d B; full blocks = %d txs per %d ms slot)\n",
+		bulkBytes, maxTxsPerBlock, slotMillis)
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', tabwriter.AlignRight)
-	fmt.Fprintln(w, "shape\ttx B\tsig B\tvs today\ttxs/bulk\ttxs/block\tmax TPS\tsig fee KLV @4000/B\t")
+	fmt.Fprintln(w, "shape\ttx B\tsig B\tvs today\ttxs/bulk\tgossip MB/s at full blocks\tsig fee KLV @4000/B\t")
 	for _, s := range sizes {
-		fmt.Fprintf(w, "%s\t%d\t%d\t%.1f×\t%d\t%d\t%.0f\t%.3f\t\n",
-			s.Name, s.TxBytes, s.EnvelopeBytes, s.VsLegacy, s.TxsPerBulk, s.TxsPerBlock, s.MaxTPS, s.EnvelopeFeeKLV)
+		fmt.Fprintf(w, "%s\t%d\t%d\t%.1f×\t%d\t%.2f\t%.3f\t\n",
+			s.Name, s.TxBytes, s.EnvelopeBytes, s.VsLegacy, s.TxsPerBulk, s.GossipMBPerSec, s.EnvelopeFeeKLV)
 	}
 	_ = w.Flush()
 }
 
-// printBlockBudget shows the CPU time to verify a full block of one-signer
-// transfers, twice per node, against the slot.
-func printBlockBudget(out io.Writer, results []result, sizes []sizeRow) {
-	fmt.Fprintf(out, "\nFull block of one-signer transfers, verified %d× per node (ms of one core; %% of a %d ms slot)\n",
-		verificationsPerTx, slotMillis)
+// printBlockBudget shows the time the proposer spends verifying a full block
+// of one-signer transfers against its window. The proposer executes
+// sequentially and verifies each transaction's signatures again in it; the
+// all-CPU column is what verifying them in parallel first would take.
+func printBlockBudget(out io.Writer, results []result) {
+	fmt.Fprintf(out, "\nProposer window: %d one-signer transfers, signatures only, against %d ms (slot start + 0.3 × %d ms)\n",
+		maxTxsPerBlock, blockWindowMillis, slotMillis)
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', tabwriter.AlignRight)
-	fmt.Fprintln(w, "scheme\ttxs/block\tone core ms\t% of slot\tall CPUs ms\t")
+	fmt.Fprintln(w, "scheme\tone core ms\t% of window\tmax txs in window\tall CPUs ms\t")
 	for _, r := range results {
-		perBlock := txsPerBlockFor(keyid.Algorithm(r.Algorithm), sizes)
-		if r.Error != "" || perBlock == 0 {
+		if r.Error != "" || r.Verify.MedianNs == 0 {
 			continue
 		}
-		oneCore := float64(perBlock*verificationsPerTx) * r.Verify.MedianNs / 1e6
+		oneCore := float64(maxTxsPerBlock) * r.Verify.MedianNs / 1e6
+		fits := min(maxTxsPerBlock, int(float64(blockWindowMillis)*1e6/r.Verify.MedianNs))
 		allCPUs := 0.0
 		if r.ParallelPerSec > 0 {
-			allCPUs = float64(perBlock*verificationsPerTx) / r.ParallelPerSec * 1e3
+			allCPUs = float64(maxTxsPerBlock) / r.ParallelPerSec * 1e3
 		}
-		fmt.Fprintf(w, "%s\t%d\t%.0f\t%.1f\t%.0f\t\n", r.Name, perBlock, oneCore, oneCore/slotMillis*100, allCPUs)
+		fmt.Fprintf(w, "%s\t%.0f\t%.0f\t%d\t%.0f\t\n", r.Name, oneCore, oneCore/blockWindowMillis*100, fits, allCPUs)
 	}
 	_ = w.Flush()
-}
-
-func txsPerBlockFor(alg keyid.Algorithm, sizes []sizeRow) int {
-	idx := map[keyid.Algorithm]int{keyid.Ed25519: 0, keyid.MLDSA44: 2, keyid.Falcon512Round3: 4, keyid.FNDSA512: 4}
-	i, ok := idx[alg]
-	if !ok || i >= len(sizes) {
-		return 0
-	}
-
-	return sizes[i].TxsPerBlock
 }

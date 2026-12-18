@@ -8,16 +8,27 @@ import (
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
-// Chain limits the size model uses, from the node's code and shipped config.
+// Chain limits the models use, from the node's code and shipped config.
+//
+// A block carries only transaction hashes (block.Block.TxHashes), and the
+// transactions travel separately in gossip bulks, so signature size doesn't
+// change how many transactions a block holds. The node records block sizes
+// in its BlockSizeThrottle, but nothing reads GetCurrentMaxSize, so no byte
+// limit applies. Plain transfers paying the exact fee carry no gas
+// (economicsData.ComputeGas), so the gas limit doesn't bind either. What
+// limits a block is the transaction cap and the proposer's time window.
 const (
 	// core.MaxBulkTransactionSize: one gossip bulk of transactions.
 	bulkBytes = 1 << 18
-	// config/node/config.yaml BlockSizeThrottleConfig.MaxSizeInBytes.
-	blockBytes = 943_718
 	// core/process.MaxNumOfTxsToSelect.
 	maxTxsPerBlock = 12_000
 	// config/node/nodesSetup.json slotInterval, in milliseconds.
 	slotMillis = 4000
+	// The proposer selects and executes transactions until slot start +
+	// srBlockEndTime (0.3, core/consensus/slot/bls/constants.go) of the
+	// slot. Execution is sequential, and each transaction's signatures are
+	// verified again in it (PreProcessTransaction > validatePermission).
+	blockWindowMillis = slotMillis * 3 / 10
 	// kapps InitialProposalParameters FeePerDataByte, in KLV minimum units.
 	feePerDataByte = 4000
 	// KLV has 6 decimals.
@@ -52,13 +63,14 @@ type sizeCase struct {
 
 // sizeRow is the size model's answer for one shape.
 type sizeRow struct {
-	Name           string  `json:"name"`
-	TxBytes        int     `json:"txBytes"`
-	EnvelopeBytes  int     `json:"envelopeBytes"`
-	VsLegacy       float64 `json:"vsLegacy"`
-	TxsPerBulk     int     `json:"txsPerBulk"`
-	TxsPerBlock    int     `json:"txsPerBlock"`
-	MaxTPS         float64 `json:"maxTps"`
+	Name          string  `json:"name"`
+	TxBytes       int     `json:"txBytes"`
+	EnvelopeBytes int     `json:"envelopeBytes"`
+	VsLegacy      float64 `json:"vsLegacy"`
+	TxsPerBulk    int     `json:"txsPerBulk"`
+	// GossipMBPerSec is the transaction bytes a node receives per second
+	// when every block is full, before any gossip fan-out.
+	GossipMBPerSec float64 `json:"gossipMBPerSecAtFullBlocks"`
 	EnvelopeFeeKLV float64 `json:"envelopeFeeKlvAtFeePerDataByte"`
 }
 
@@ -132,17 +144,15 @@ func sizeModel() ([]sizeRow, error) {
 }
 
 func priceShape(name string, txBytes, envelopeBytes int) sizeRow {
-	// A bulk and a block carry each tx as a length-delimited entry.
+	// A bulk carries each tx as a length-delimited entry.
 	framed := txBytes + protowire.SizeTag(1) + protowire.SizeVarint(uint64(txBytes))
-	perBlock := min(blockBytes/framed, maxTxsPerBlock)
 
 	return sizeRow{
 		Name:           name,
 		TxBytes:        txBytes,
 		EnvelopeBytes:  envelopeBytes,
 		TxsPerBulk:     bulkBytes / framed,
-		TxsPerBlock:    perBlock,
-		MaxTPS:         float64(perBlock) * 1000 / slotMillis,
+		GossipMBPerSec: float64(maxTxsPerBlock*txBytes) / 1e6 * 1000 / slotMillis,
 		EnvelopeFeeKLV: float64(envelopeBytes*feePerDataByte) / klvUnit,
 	}
 }
