@@ -1,0 +1,504 @@
+{
+  "host": "linux/amd64, 8 logical CPUs, GOMAXPROCS 8, go1.27.5",
+  "cpu": "AMD EPYC-Rome Processor",
+  "liboqs": "liboqs 0.17.0 through cgo, AVX2 code path",
+  "startedAt": "2026-12-18T15:16:29.963464831Z",
+  "benchTime": "2s",
+  "count": 10,
+  "cgoCallNs": {
+    "medianNs": 29.870620880835567,
+    "minNs": 29.030978126240797,
+    "maxNs": 30.896880137364,
+    "runs": [
+      30.177043274325897,
+      30.896880137364,
+      29.405730035812308,
+      30.018357812081288,
+      30.51985965116166,
+      29.578869539491695,
+      29.870620880835567,
+      29.374396080936595,
+      29.030978126240797,
+      29.86844772978411
+    ]
+  },
+  "crossChecks": [
+    {
+      "name": "ML-DSA-44: liboqs signs, Go crypto/mldsa verifies",
+      "ok": true
+    },
+    {
+      "name": "ML-DSA-44: Go crypto/mldsa signs, liboqs verifies",
+      "ok": true
+    },
+    {
+      "name": "Falcon-512 round 3 (padded): liboqs signs, go-fn-dsa v0.2.0 verifies",
+      "ok": true
+    },
+    {
+      "name": "Falcon-512 round 3 (padded): go-fn-dsa v0.2.0 signs, liboqs verifies",
+      "ok": true
+    }
+  ],
+  "results": [
+    {
+      "name": "ed25519",
+      "algorithm": 0,
+      "algorithmName": "Ed25519",
+      "library": "Go crypto/ed25519 (the node's verifier today)",
+      "publicKeyBytes": 32,
+      "signatureBytes": 64,
+      "verify": {
+        "medianNs": 62679.503658015594,
+        "minNs": 61646.29896241999,
+        "maxNs": 63273.97184409231,
+        "runs": [
+          62800.98533460398,
+          62071.700431034486,
+          62124.36507685829,
+          62472.69203926981,
+          61646.29896241999,
+          63267.240314522074,
+          63273.97184409231,
+          62679.503658015594,
+          63121.68979195125,
+          62421.92843969015
+        ]
+      },
+      "reject": {
+        "medianNs": 61630.87937722929,
+        "minNs": 61094.20440452191,
+        "maxNs": 63813.881437723605,
+        "runs": [
+          61630.87937722929,
+          63169.32512187532,
+          63813.881437723605,
+          62265.41155196813,
+          61094.20440452191,
+          61453.78644408896,
+          62238.4404442841,
+          61466.59508246949,
+          61277.64830465842,
+          61455.45289717256
+        ]
+      },
+      "allocsPerOp": 0,
+      "bytesPerOp": 0,
+      "parallelVerifiesPerSec": 126300.9584488698
+    },
+    {
+      "name": "ml-dsa-44",
+      "algorithm": 1,
+      "algorithmName": "ML-DSA-44",
+      "library": "Go crypto/mldsa, pure ML-DSA, context \"klever-tx-v1\"",
+      "notes": "parses the public key on every verify",
+      "publicKeyBytes": 1312,
+      "signatureBytes": 2420,
+      "verify": {
+        "medianNs": 148684.20559701492,
+        "minNs": 145700.54851425107,
+        "maxNs": 150881.33389471058,
+        "runs": [
+          145700.54851425107,
+          149444.88937998773,
+          147629.5083698808,
+          148684.20559701492,
+          146399.62992417236,
+          148315.77943331705,
+          149050.51614294515,
+          147619.43498832494,
+          150188.0992770784,
+          150881.33389471058
+        ]
+      },
+      "reject": {
+        "medianNs": 149450.4091140206,
+        "minNs": 146722.35679626558,
+        "maxNs": 154566.80040217956,
+        "runs": [
+          154566.80040217956,
+          148074.30210232106,
+          147704.99181598364,
+          151322.20319122414,
+          147305.6488751926,
+          149450.4091140206,
+          146722.35679626558,
+          154141.45767632118,
+          147837.94001376117,
+          150966.62875288684
+        ]
+      },
+      "allocsPerOp": 1,
+      "bytesPerOp": 3072,
+      "parallelVerifiesPerSec": 53578.28028214265
+    },
+    {
+      "name": "ml-dsa-44/parsed",
+      "algorithm": 1,
+      "algorithmName": "ML-DSA-44",
+      "library": "Go crypto/mldsa, pure ML-DSA, context \"klever-tx-v1\"",
+      "notes": "public key parsed once (a key cache by key id)",
+      "publicKeyBytes": 1312,
+      "signatureBytes": 2420,
+      "verify": {
+        "medianNs": 138933.80376437784,
+        "minNs": 135737.83539373413,
+        "maxNs": 142252.50626364787,
+        "runs": [
+          139903.84593551318,
+          139007.8434866773,
+          135737.83539373413,
+          136074.9396849126,
+          136440.90813873627,
+          136903.0507008133,
+          142008.30761807106,
+          138833.24150414576,
+          138933.80376437784,
+          142252.50626364787
+        ]
+      },
+      "reject": {
+        "medianNs": 139385.5769970285,
+        "minNs": 134759.45654137037,
+        "maxNs": 150484.05961418792,
+        "runs": [
+          136764.89472474428,
+          139848.55063479763,
+          134759.45654137037,
+          134973.19593304122,
+          135302.02016806722,
+          139385.5769970285,
+          150484.05961418792,
+          143021.76338943018,
+          138825.8109593797,
+          142574.95461486775
+        ]
+      },
+      "allocsPerOp": 0,
+      "bytesPerOp": 0,
+      "parallelVerifiesPerSec": 57371.16579591755
+    },
+    {
+      "name": "falcon-512-r3/go",
+      "algorithm": 8,
+      "algorithmName": "Falcon-512-round3",
+      "library": "github.com/pornin/go-fn-dsa v0.2.0, original Falcon mode",
+      "notes": "padded signature, 666 B",
+      "publicKeyBytes": 897,
+      "signatureBytes": 666,
+      "verify": {
+        "medianNs": 58121.95147024893,
+        "minNs": 56623.018792138864,
+        "maxNs": 59826.589976853094,
+        "runs": [
+          58285.282924592066,
+          58121.95147024893,
+          57541.24981841073,
+          56623.018792138864,
+          57304.681038101015,
+          58815.93131348337,
+          59826.589976853094,
+          58247.35261842817,
+          57722.22000099955,
+          56759.182732224705
+        ]
+      },
+      "reject": {
+        "medianNs": 57891.42136470365,
+        "minNs": 56046.432572369966,
+        "maxNs": 62313.92872209287,
+        "runs": [
+          57242.86157859096,
+          57789.741875398264,
+          56433.72210557156,
+          57750.43996641478,
+          58897.84713919727,
+          58091.46699781741,
+          56046.432572369966,
+          58499.07389592264,
+          57891.42136470365,
+          62313.92872209287
+        ]
+      },
+      "allocsPerOp": 3,
+      "bytesPerOp": 3072,
+      "parallelVerifiesPerSec": 127194.2351419197
+    },
+    {
+      "name": "fn-dsa-512/go",
+      "algorithm": 4,
+      "algorithmName": "FN-DSA-512",
+      "library": "github.com/pornin/go-fn-dsa v0.3.0 (pre-standard FN-DSA guess)",
+      "notes": "context \"klever-tx-v1\"; hashes the 897 B key on every verify",
+      "publicKeyBytes": 897,
+      "signatureBytes": 666,
+      "verify": {
+        "medianNs": 48678.5179197263,
+        "minNs": 47250.404710671704,
+        "maxNs": 49902.3283541723,
+        "runs": [
+          47910.88470342557,
+          49536.73244091195,
+          48763.46161259236,
+          48363.398641018655,
+          47250.404710671704,
+          48610.21146647135,
+          48678.5179197263,
+          49315.13139952153,
+          49902.3283541723,
+          48672.130029109554
+        ]
+      },
+      "reject": {
+        "medianNs": 48325.35892291023,
+        "minNs": 46511.083228531206,
+        "maxNs": 50570.818267951,
+        "runs": [
+          48301.54442808051,
+          46511.083228531206,
+          48593.05543133588,
+          50570.818267951,
+          48325.35892291023,
+          49834.782298463484,
+          47575.021712612834,
+          47944.08381030254,
+          48445.57927009021,
+          46833.08668341709
+        ]
+      },
+      "allocsPerOp": 5,
+      "bytesPerOp": 3200,
+      "parallelVerifiesPerSec": 145624.66554143335
+    },
+    {
+      "name": "ml-dsa-44/liboqs",
+      "algorithm": 1,
+      "algorithmName": "ML-DSA-44",
+      "library": "liboqs 0.17.0 through cgo",
+      "notes": "context \"klever-tx-v1\"",
+      "publicKeyBytes": 1312,
+      "signatureBytes": 2420,
+      "verify": {
+        "medianNs": 32390.611751845634,
+        "minNs": 31295.23766653153,
+        "maxNs": 33105.22295040379,
+        "runs": [
+          33105.22295040379,
+          31918.333950315322,
+          32791.8608930874,
+          32390.611751845634,
+          31295.23766653153,
+          32782.748055908516,
+          31413.273526011562,
+          32144.63040784292,
+          32941.525431360016,
+          31803.26182206786
+        ]
+      },
+      "reject": {
+        "medianNs": 32382.640467875626,
+        "minNs": 30866.4410180292,
+        "maxNs": 32866.1052079128,
+        "runs": [
+          31363.13652897372,
+          32700.47798027999,
+          32866.1052079128,
+          32062.975694351448,
+          32698.854400220356,
+          32382.640467875626,
+          30866.4410180292,
+          32735.891085155235,
+          31704.67371740219,
+          31831.778956272774
+        ]
+      },
+      "allocsPerOp": 0,
+      "bytesPerOp": 0,
+      "parallelVerifiesPerSec": 231713.7855241713
+    },
+    {
+      "name": "falcon-512-r3/liboqs",
+      "algorithm": 8,
+      "algorithmName": "Falcon-512-round3",
+      "library": "liboqs 0.17.0 through cgo",
+      "notes": "padded signature, 666 B",
+      "publicKeyBytes": 897,
+      "signatureBytes": 666,
+      "verify": {
+        "medianNs": 46383.15941450433,
+        "minNs": 45244.030499284585,
+        "maxNs": 47539.41071720976,
+        "runs": [
+          45967.04373814587,
+          47539.41071720976,
+          46312.1775432845,
+          46482.73431790499,
+          46419.40368933876,
+          45707.88105463644,
+          46383.15941450433,
+          45244.030499284585,
+          46617.55770954952,
+          46307.345426733606
+        ]
+      },
+      "reject": {
+        "medianNs": 46923.032423930796,
+        "minNs": 45091.793655324655,
+        "maxNs": 47497.67599801542,
+        "runs": [
+          47497.67599801542,
+          47031.041552236136,
+          46718.34675890641,
+          46923.032423930796,
+          47057.5462800731,
+          47107.873219428664,
+          45091.793655324655,
+          46777.271219532246,
+          45782.78715569029,
+          46805.42679399833
+        ]
+      },
+      "allocsPerOp": 0,
+      "bytesPerOp": 0,
+      "parallelVerifiesPerSec": 161318.56024868588
+    },
+    {
+      "name": "falcon-512-r3c/liboqs",
+      "algorithm": 8,
+      "algorithmName": "Falcon-512-round3",
+      "library": "liboqs 0.17.0 through cgo",
+      "notes": "compressed signature, variable length up to 752 B",
+      "publicKeyBytes": 897,
+      "signatureBytes": 655,
+      "verify": {
+        "medianNs": 46489.973970292405,
+        "minNs": 45817.71972026399,
+        "maxNs": 48206.25691006372,
+        "runs": [
+          46489.973970292405,
+          46003.55755643463,
+          46490.70519394105,
+          46187.39597884035,
+          45939.20151398054,
+          45817.71972026399,
+          46560.04574970484,
+          48206.25691006372,
+          46852.07538411643,
+          46390.35403163846
+        ]
+      },
+      "reject": {
+        "medianNs": 46972.1874962963,
+        "minNs": 45594.354849872776,
+        "maxNs": 48936.34943353548,
+        "runs": [
+          46972.1874962963,
+          48936.34943353548,
+          46099.30140542981,
+          47686.85465210356,
+          45619.08868342483,
+          45912.00992128867,
+          45594.354849872776,
+          47328.786593987585,
+          46509.21063487558,
+          47560.323423799586
+        ]
+      },
+      "allocsPerOp": 0,
+      "bytesPerOp": 0,
+      "parallelVerifiesPerSec": 154195.45777705705
+    }
+  ],
+  "sizes": [
+    {
+      "name": "ed25519, legacy field 2 (today)",
+      "txBytes": 213,
+      "envelopeBytes": 66,
+      "vsLegacy": 1,
+      "txsPerBulk": 1213,
+      "txsPerBlock": 4369,
+      "maxTps": 1092.25,
+      "envelopeFeeKlvAtFeePerDataByte": 0.264
+    },
+    {
+      "name": "ed25519 in the envelope",
+      "txBytes": 249,
+      "envelopeBytes": 102,
+      "vsLegacy": 1.1690140845070423,
+      "txsPerBulk": 1040,
+      "txsPerBlock": 3744,
+      "maxTps": 936,
+      "envelopeFeeKlvAtFeePerDataByte": 0.408
+    },
+    {
+      "name": "ML-DSA-44",
+      "txBytes": 2609,
+      "envelopeBytes": 2462,
+      "vsLegacy": 12.248826291079812,
+      "txsPerBulk": 100,
+      "txsPerBlock": 361,
+      "maxTps": 90.25,
+      "envelopeFeeKlvAtFeePerDataByte": 9.848
+    },
+    {
+      "name": "hybrid ed25519 + ML-DSA-44",
+      "txBytes": 2711,
+      "envelopeBytes": 2564,
+      "vsLegacy": 12.727699530516432,
+      "txsPerBulk": 96,
+      "txsPerBlock": 347,
+      "maxTps": 86.75,
+      "envelopeFeeKlvAtFeePerDataByte": 10.256
+    },
+    {
+      "name": "Falcon-512 padded",
+      "txBytes": 855,
+      "envelopeBytes": 708,
+      "vsLegacy": 4.014084507042254,
+      "txsPerBulk": 305,
+      "txsPerBlock": 1099,
+      "maxTps": 274.75,
+      "envelopeFeeKlvAtFeePerDataByte": 2.832
+    },
+    {
+      "name": "Falcon-512 compressed, worst case",
+      "txBytes": 941,
+      "envelopeBytes": 794,
+      "vsLegacy": 4.417840375586854,
+      "txsPerBulk": 277,
+      "txsPerBlock": 999,
+      "maxTps": 249.75,
+      "envelopeFeeKlvAtFeePerDataByte": 3.176
+    },
+    {
+      "name": "hybrid ed25519 + Falcon-512",
+      "txBytes": 957,
+      "envelopeBytes": 810,
+      "vsLegacy": 4.492957746478873,
+      "txsPerBulk": 273,
+      "txsPerBlock": 983,
+      "maxTps": 245.75,
+      "envelopeFeeKlvAtFeePerDataByte": 3.24
+    },
+    {
+      "name": "PQ-native first spend, ML-DSA-44 (fork B)",
+      "txBytes": 3924,
+      "envelopeBytes": 3777,
+      "vsLegacy": 18.422535211267604,
+      "txsPerBulk": 66,
+      "txsPerBlock": 240,
+      "maxTps": 60,
+      "envelopeFeeKlvAtFeePerDataByte": 15.108
+    },
+    {
+      "name": "10 ML-DSA-44 signers (multisig cap)",
+      "txBytes": 24767,
+      "envelopeBytes": 24620,
+      "vsLegacy": 116.27699530516432,
+      "txsPerBulk": 10,
+      "txsPerBlock": 38,
+      "maxTps": 9.5,
+      "envelopeFeeKlvAtFeePerDataByte": 98.48
+    }
+  ]
+}

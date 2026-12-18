@@ -66,3 +66,10 @@ field-9 envelope of the design (section 4.3). Block capacity uses the shipped
 block size throttle (943,718 B), the 12,000-transaction selection cap and the
 4 s slot. Propagation is reported as what fits in a 256 KiB gossip bulk and
 in a block, not as a measurement on a network.
+
+## Results
+
+`results/` keeps each run's report and JSON, named by date and host.
+`2026-12-18-epyc-rome-8vcpu` is the KLC-3130 run: an 8-vCPU AMD EPYC Rome
+KVM guest with AVX2, idle, `-benchtime 2s -count 10`, Go 1.27.5 and liboqs
+0.17.0 built as above.

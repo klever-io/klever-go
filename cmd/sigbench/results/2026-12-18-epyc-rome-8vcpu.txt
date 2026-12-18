@@ -1,0 +1,52 @@
+Host:   linux/amd64, 8 logical CPUs, GOMAXPROCS 8, go1.27.5
+CPU:    AMD EPYC-Rome Processor
+liboqs: liboqs 0.17.0 through cgo, AVX2 code path
+Runs:   10 x 2s each, median shown
+Empty cgo call: 30 ns
+
+Cross-checks
+  ok  ML-DSA-44: liboqs signs, Go crypto/mldsa verifies
+  ok  ML-DSA-44: Go crypto/mldsa signs, liboqs verifies
+  ok  Falcon-512 round 3 (padded): liboqs signs, go-fn-dsa v0.2.0 verifies
+  ok  Falcon-512 round 3 (padded): go-fn-dsa v0.2.0 signs, liboqs verifies
+
+Verification, one core (µs per signature)
+                 scheme  id  pk B  sig B  verify      min–max  reject  vs ed25519  allocs  all CPUs /s
+                ed25519   0    32     64    62.7    61.6–63.3    61.6        1.0×       0       126301
+              ml-dsa-44   1  1312   2420   148.7  145.7–150.9   149.5        2.4×       1        53578
+       ml-dsa-44/parsed   1  1312   2420   138.9  135.7–142.3   139.4        2.2×       0        57371
+       falcon-512-r3/go   8   897    666    58.1    56.6–59.8    57.9        0.9×       3       127194
+          fn-dsa-512/go   4   897    666    48.7    47.3–49.9    48.3        0.8×       5       145625
+       ml-dsa-44/liboqs   1  1312   2420    32.4    31.3–33.1    32.4        0.5×       0       231714
+   falcon-512-r3/liboqs   8   897    666    46.4    45.2–47.5    46.9        0.7×       0       161319
+  falcon-512-r3c/liboqs   8   897    655    46.5    45.8–48.2    47.0        0.7×       0       154195
+  ml-dsa-44: Go crypto/mldsa, pure ML-DSA, context "klever-tx-v1"; parses the public key on every verify
+  ml-dsa-44/parsed: Go crypto/mldsa, pure ML-DSA, context "klever-tx-v1"; public key parsed once (a key cache by key id)
+  falcon-512-r3/go: github.com/pornin/go-fn-dsa v0.2.0, original Falcon mode; padded signature, 666 B
+  fn-dsa-512/go: github.com/pornin/go-fn-dsa v0.3.0 (pre-standard FN-DSA guess); context "klever-tx-v1"; hashes the 897 B key on every verify
+  ml-dsa-44/liboqs: liboqs 0.17.0 through cgo; context "klever-tx-v1"
+  falcon-512-r3/liboqs: liboqs 0.17.0 through cgo; padded signature, 666 B
+  falcon-512-r3c/liboqs: liboqs 0.17.0 through cgo; compressed signature, variable length up to 752 B
+
+Transaction size, one-contract KLV transfer (bulk 262144 B, block 943718 B, max 12000 txs, 4000 ms slot)
+                                      shape   tx B  sig B  vs today  txs/bulk  txs/block  max TPS  sig fee KLV @4000/B
+            ed25519, legacy field 2 (today)    213     66      1.0×      1213       4369     1092                0.264
+                    ed25519 in the envelope    249    102      1.2×      1040       3744      936                0.408
+                                  ML-DSA-44   2609   2462     12.2×       100        361       90                9.848
+                 hybrid ed25519 + ML-DSA-44   2711   2564     12.7×        96        347       87               10.256
+                          Falcon-512 padded    855    708      4.0×       305       1099      275                2.832
+          Falcon-512 compressed, worst case    941    794      4.4×       277        999      250                3.176
+                hybrid ed25519 + Falcon-512    957    810      4.5×       273        983      246                3.240
+  PQ-native first spend, ML-DSA-44 (fork B)   3924   3777     18.4×        66        240       60               15.108
+        10 ML-DSA-44 signers (multisig cap)  24767  24620    116.3×        10         38       10               98.480
+
+Full block of one-signer transfers, verified 2× per node (ms of one core; % of a 4000 ms slot)
+                 scheme  txs/block  one core ms  % of slot  all CPUs ms
+                ed25519       4369          548       13.7           69
+              ml-dsa-44        361          107        2.7           13
+       ml-dsa-44/parsed        361          100        2.5           13
+       falcon-512-r3/go       1099          128        3.2           17
+          fn-dsa-512/go       1099          107        2.7           15
+       ml-dsa-44/liboqs        361           23        0.6            3
+   falcon-512-r3/liboqs       1099          102        2.5           14
+  falcon-512-r3c/liboqs       1099          102        2.6           14
