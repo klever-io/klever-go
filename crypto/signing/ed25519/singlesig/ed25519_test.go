@@ -12,6 +12,7 @@ import (
 	"github.com/klever-io/klever-go/crypto/signing/ed25519"
 	"github.com/klever-io/klever-go/crypto/signing/ed25519/singlesig"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestEd25519SignerSign_NilPrivateKeyShoudErr(t *testing.T) {
@@ -157,22 +158,22 @@ const (
 func publicKeyFromHex(t *testing.T, pubHex string) crypto.PublicKey {
 	t.Helper()
 	pub, err := hex.DecodeString(pubHex)
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	publicKey, err := signing.NewKeyGenerator(ed25519.NewEd25519()).PublicKeyFromByteArray(pub)
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	return publicKey
 }
 
 func TestEd25519SignerSign_KnownSeedGivesTheKnownSignature(t *testing.T) {
 	keyGenerator := signing.NewKeyGenerator(ed25519.NewEd25519())
 	privateKey, err := keyGenerator.PrivateKeyFromByteArray(bytes.Repeat([]byte{7}, 32))
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	pub, err := privateKey.GeneratePublic().ToByteArray()
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	signer := &singlesig.Ed25519Signer{}
 
 	sig, err := signer.Sign(privateKey, []byte("hello"))
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, knownSeedPublicKey, hex.EncodeToString(pub))
 	assert.Equal(t, knownSeedSignature, hex.EncodeToString(sig))
 	assert.Nil(t, signer.Verify(publicKeyFromHex(t, knownSeedPublicKey), []byte("hello"), sig))
@@ -187,7 +188,7 @@ func TestEd25519SignerVerify_NonCanonicalScalarShouldErr(t *testing.T) {
 		"scalar high bits set":    "359a315920d9541c3cc2a1dd1839f3e40bf23358a1d93a6ebd8303c0310ceb5025e679222ab016b4d822c5001e787e00c0ceaa6ac3c6e80248a944bd47104fec",
 	} {
 		sig, err := hex.DecodeString(sigHex)
-		assert.Nil(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, crypto.ErrEd25519InvalidSignature, signer.Verify(publicKey, []byte("hello"), sig), name)
 	}
 }
@@ -218,7 +219,7 @@ func TestEd25519SignerVerify_SmallOrderPointsWithZeroScalar(t *testing.T) {
 		for r, pointR := range points {
 			sig := make([]byte, goEd25519.SignatureSize)
 			pointRBytes, err := hex.DecodeString(pointR)
-			assert.Nil(t, err)
+			require.NoError(t, err)
 			copy(sig, pointRBytes)
 
 			err = signer.Verify(publicKey, []byte("hello"), sig)
