@@ -983,3 +983,74 @@ func generateKeyMultiplier(multiplier int32) int32 {
 	}
 	return multiplier
 }
+
+func TestCryptoGenerateKeyECDerivesTheKeyFromTheSeeds(t *testing.T) {
+	curves := []struct {
+		name    string
+		params  *elliptic.CurveParams
+		private string
+		x       string
+		y       string
+	}{
+		{"p224", elliptic.P224().Params(),
+			"e8ddb81d205713945e203848e2f5c312067649f9a40727ca26b672b1",
+			"167b6108bc4d5eb6194d64d316fe264d6f345ebb8bd6448a33dba352",
+			"63ce5ef63e87311794c6e66a95daa90be385dac99433e3f96026a1a1"},
+		{"p256", elliptic.P256().Params(),
+			"e8ddb81d205713945e203848e2f5c312067649f9a40727ca26b672b164cd1f91",
+			"4b40f8fcb31c3ced7c9c94ec77f547a0d0ae181544ee458dca778edaf8ef4bab",
+			"4031286d9e46f3ceee020ace1ae1575ddac289c62ab82293a1344e345cdd11e8"},
+		{"p384", elliptic.P384().Params(),
+			"e8ddb81d205713945e203848e2f5c312067649f9a40727ca26b672b164cd1f9108f564958b20312146bb9750b74757d9",
+			"dadf828ef81a25f1429b55c1c07661b6c2e79fefc4d9f7668ae785abf2a4301e7b4cc9924da5d58e7b67e7c8d46c6de0",
+			"72064b6bcc3ab9b0fea6b03e0c33a890d35649bb6e6041a3dcd11278e7cd8fe68fd4a5af8c60a410084bde26821e7bfa"},
+		{"p521", elliptic.P521().Params(),
+			"00ddb81d205713945e203848e2f5c312067649f9a40727ca26b672b164cd1f9108f564958b20312146bb9750b74757d97cfbbba2aedebaba3a68fe3f2d669a992fab",
+			"9fcd0873aa95b84ceb5e3d68232c10dd3065b6465631ecaa8e4b832d611c6086b313e69b1ca2e9803339fc02587ab16c989e1c48d599afdad850897adbb84fae61",
+			"11288beb36e6b2443f2ff9ba7e3404544a27ed2a61d07846308afb43e0a26785d7b796e2be1632cc2a06f103a4d6f6bbd1219d617e5d7c1ef465c835e1642574ff0"},
+	}
+	requireEmptySeeds := func(t *testing.T, hooks *vmhooks.VMHooksImpl) {
+		t.Helper()
+		require.Empty(t, hooks.GetBlockchainContext().LastRandomSeed())
+		require.Empty(t, hooks.GetBlockchainContext().CurrentRandomSeed())
+		require.Empty(t, hooks.GetRuntimeContext().GetCurrentTxHash())
+	}
+
+	for _, curve := range curves {
+		wantX, ok := new(big.Int).SetString(curve.x, 16)
+		require.True(t, ok, curve.name)
+		wantY, ok := new(big.Int).SetString(curve.y, 16)
+		require.True(t, ok, curve.name)
+		privateLen := (curve.params.BitSize + 7) / 8
+
+		t.Run(curve.name+"/non-managed", func(t *testing.T) {
+			forkModes(t, func(t *testing.T, hooks *vmhooks.VMHooksImpl) {
+				requireEmptySeeds(t, hooks)
+				mt := hooks.GetManagedTypesContext()
+				ec := mt.PutEllipticCurve(curve.params)
+				xH, yH := mt.NewBigIntFromInt64(0), mt.NewBigIntFromInt64(0)
+
+				require.Equal(t, int32(0), hooks.GenerateKeyEC(xH, yH, ec, executor.MemPtr(1000)))
+				private, err := hooks.MemLoad(executor.MemPtr(1000), executor.MemLength(privateLen))
+				require.NoError(t, err)
+				require.Equal(t, curve.private, hex.EncodeToString(private))
+				requirePoint(t, mt, xH, yH, wantX, wantY)
+			})
+		})
+
+		t.Run(curve.name+"/managed", func(t *testing.T) {
+			forkModes(t, func(t *testing.T, hooks *vmhooks.VMHooksImpl) {
+				requireEmptySeeds(t, hooks)
+				mt := hooks.GetManagedTypesContext()
+				ec := mt.PutEllipticCurve(curve.params)
+				xH, yH, out := mt.NewBigIntFromInt64(0), mt.NewBigIntFromInt64(0), mt.NewManagedBuffer()
+
+				require.Equal(t, int32(0), hooks.ManagedGenerateKeyEC(xH, yH, ec, out))
+				private, err := mt.GetBytes(out)
+				require.NoError(t, err)
+				require.Equal(t, curve.private, hex.EncodeToString(private))
+				requirePoint(t, mt, xH, yH, wantX, wantY)
+			})
+		})
+	}
+}

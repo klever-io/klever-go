@@ -36,7 +36,6 @@ jobs:
   setup-and-lint:
     uses: ./.github/workflows/go-setup-lint.yaml
     with:
-      go-version: ${{ vars.GO_VERSION }}
       golangci-lint-version: ${{ vars.GOLANGCI_VERSION || 'v2.15.0' }}
 
   build-multi-arch:
@@ -73,7 +72,6 @@ jobs:
         if: ${{ matrix.enabled }}
         uses: ./.github/actions/go-setup-action
         with:
-          go-version: ${{ vars.GO_VERSION }}
           # Release output must not come from a cache that other jobs write
           cache-enabled: 'false'
 

@@ -42,13 +42,16 @@ func (kg *keyGenerator) GeneratePair() (crypto.PrivateKey, crypto.PublicKey) {
 		panic("unable to generate private/public keys")
 	}
 
-	return &privateKey{
-			suite: kg.suite,
-			sk:    private,
-		}, &publicKey{
-			suite: kg.suite,
-			pk:    public,
-		}
+	sk := &privateKey{
+		suite: kg.suite,
+		sk:    private,
+	}
+	pk := &publicKey{
+		suite: kg.suite,
+		pk:    public,
+	}
+
+	return sk, pk
 }
 
 // PrivateKeyFromByteArray generates a private key given a byte array

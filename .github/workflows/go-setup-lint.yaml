@@ -41,11 +41,10 @@ jobs:
 
       - name: GoImports Formatter
         run: |
-          # Pinned, not @latest: x/tools v0.50.0 raised its go directive to 1.26.0, and this
-          # job sets GOTOOLCHAIN=local against go.mod's Go 1.25, so @latest fails to install and
-          # breaks the lint job on every branch. v0.49.0 is the newest release that still
-          # supports 1.25 and is what @latest resolved to until v0.50.0 shipped.
-          go install golang.org/x/tools/cmd/goimports@v0.49.0
+          # Pinned, not @latest: this job sets GOTOOLCHAIN=local, so the day an x/tools release
+          # raises its go directive above the CI Go version, @latest fails to install and
+          # breaks the lint job on every branch. Move the pin together with the Go version.
+          go install golang.org/x/tools/cmd/goimports@v0.54.0
           go mod tidy
           make goimports
 

@@ -24,7 +24,7 @@ assignees: ''
 ## Environment
 <!-- Please complete the following information -->
 - **OS:** [e.g., Ubuntu 22.04, macOS 14.0]
-- **Go Version:** [e.g., 1.25.1]
+- **Go Version:** [e.g., 1.27.5]
 - **Node Version:** [e.g., commit hash or release version]
 - **Node Type:** [validator/observer/seednode]
 - **Network:** [mainnet/testnet/devnet]

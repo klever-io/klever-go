@@ -1,6 +1,6 @@
 module github.com/klever-io/klever-go
 
-go 1.25.14
+go 1.27.5
 
 // Listen with plain TCP; Go 1.24+ opens MPTCP listeners on Linux by default.
 godebug multipathtcp=0
