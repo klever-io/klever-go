@@ -30,6 +30,7 @@ type forkController struct {
 	flagFixAuditChangesV5            atomic.Flag
 	flagFixAuditChangesV6            atomic.Flag
 	flagFixAuditChangesV7            atomic.Flag
+	flagPQSignaturesV1               atomic.Flag
 }
 
 func NewForkController(cfg config.EnableEpochs, epochNotifier process.EpochNotifier) (*forkController, error) {
@@ -140,6 +141,18 @@ func (f *forkController) FixAuditChangesV7InEpoch(epoch uint32) bool {
 	return epoch >= f.enableEpochs.FixAuditChangesV7
 }
 
+// PQSignaturesV1 gates the field-9 signature envelope and non-ed25519 permission keys
+func (f *forkController) PQSignaturesV1() bool {
+	return f.flagPQSignaturesV1.IsSet()
+}
+
+// PQSignaturesV1InEpoch answers the gate for an explicit epoch rather than for the
+// notifier's current one, for the same reason as FixAuditChangesV7InEpoch: block
+// validation runs before the notifier has been advanced to the header's epoch.
+func (f *forkController) PQSignaturesV1InEpoch(epoch uint32) bool {
+	return epoch >= f.enableEpochs.PQSignaturesV1
+}
+
 // EpochConfirmed is called whenever a new epoch is confirmed
 func (f *forkController) EpochConfirmed(epoch uint32) {
 	f.flagClaimKFIEnabled.Toggle(epoch >= f.enableEpochs.ClaimKFI)
@@ -192,6 +205,9 @@ func (f *forkController) EpochConfirmed(epoch uint32) {
 
 	f.flagFixAuditChangesV7.Toggle(epoch >= f.enableEpochs.FixAuditChangesV7)
 	log.Debug("forkController: FixAuditChangesV7", "enabled", f.flagFixAuditChangesV7.IsSet())
+
+	f.flagPQSignaturesV1.Toggle(epoch >= f.enableEpochs.PQSignaturesV1)
+	log.Debug("forkController: PQSignaturesV1", "enabled", f.flagPQSignaturesV1.IsSet())
 }
 
 // IsInterfaceNil returns true if there is no value under the interface

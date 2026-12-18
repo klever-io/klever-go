@@ -21,6 +21,8 @@ type ForkControllerStub struct {
 	FixAuditChangesV6InEpochCalled func(epoch uint32) bool
 	FixAuditChangesV7Called        func() bool
 	FixAuditChangesV7InEpochCalled func(epoch uint32) bool
+	PQSignaturesV1Called           func() bool
+	PQSignaturesV1InEpochCalled    func(epoch uint32) bool
 }
 
 // ProcessorFlowITOPrice -
@@ -185,6 +187,22 @@ func (fc *ForkControllerStub) FixAuditChangesV7InEpoch(epoch uint32) bool {
 	}
 
 	return fc.FixAuditChangesV7()
+}
+
+func (fc *ForkControllerStub) PQSignaturesV1() bool {
+	if fc.PQSignaturesV1Called != nil {
+		return fc.PQSignaturesV1Called()
+	}
+
+	return false
+}
+
+func (fc *ForkControllerStub) PQSignaturesV1InEpoch(epoch uint32) bool {
+	if fc.PQSignaturesV1InEpochCalled != nil {
+		return fc.PQSignaturesV1InEpochCalled(epoch)
+	}
+
+	return fc.PQSignaturesV1()
 }
 
 // IsInterfaceNil -
