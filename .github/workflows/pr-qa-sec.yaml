@@ -15,7 +15,6 @@ jobs:
     uses: ./.github/workflows/go-setup-lint.yaml
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     with:
-      go-version: ${{ vars.GO_VERSION }}
       golangci-lint-version: ${{ vars.GOLANGCI_VERSION || 'v2.15.0' }}
 
   # KLC-2968: the tests run in parallel shards on GitHub-hosted runners. Each shard is a fixed set
@@ -37,7 +36,6 @@ jobs:
       - name: Go Setup
         uses: ./.github/actions/go-setup-action
         with:
-          go-version: ${{ vars.GO_VERSION }}
           build-cache-key: test-${{ matrix.shard }}
 
       - name: Run tests
@@ -106,7 +104,6 @@ jobs:
       - name: Go Setup
         uses: ./.github/actions/go-setup-action
         with:
-          go-version: ${{ vars.GO_VERSION }}
           build-cache-key: race-${{ matrix.name }}
 
       - name: Run tests with the race detector

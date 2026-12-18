@@ -22,15 +22,12 @@ jobs:
       E2E_NODE_URL: ${{ secrets.E2E_DEVNET_NODE_URL }}
       E2E_PROXY_URL: ${{ secrets.E2E_DEVNET_PROXY_URL }}
       E2E_PRIVATE_KEYS: ${{ secrets.E2E_DEVNET_PRIVATE_KEYS }}
-      GO_VERSION: ${{ vars.GO_VERSION }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Go Setup
         uses: ./.github/actions/go-setup-action
-        with:
-          go-version: ${{ env.GO_VERSION }}
 
       - name: Set secret and URL based on input
         id: set_env
