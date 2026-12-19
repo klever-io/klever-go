@@ -180,12 +180,13 @@ func FindEnvelopeSigner(signers []*state.Key, alg keyid.Algorithm, keyID []byte)
 }
 
 // VerifyPermissionEnvelope checks the envelope's structure, finds each entry's signer in the
-// permission by key id and algorithm, and verifies it. Each signer counts once: the structure check
-// allows one entry per key id, and an entry finds only the signer whose address is that key id. It
-// returns the
-// signers that signed, each followed by its weight, and their total weight, in the same form as
-// VerifyPermissionSignatures. A signature that doesn't verify, or names no signer of the
-// permission, is common.ErrInvalidSignature. The threshold is left to CheckPermissionThreshold.
+// permission by key id and algorithm, refuses signatures the threshold doesn't need
+// (ErrSurplusSignatures), and only then verifies each signature. Each signer counts once: the
+// structure check allows one entry per key id, and an entry finds only the signer whose address is
+// that key id. It returns the signers that signed, each followed by its weight, and their total
+// weight, in the same form as VerifyPermissionSignatures. A signature that doesn't verify, or names
+// no signer of the permission, is common.ErrInvalidSignature. Whether the weight reaches the
+// threshold is left to CheckPermissionThreshold.
 func VerifyPermissionEnvelope(
 	keyGen crypto.KeyGenerator,
 	singleSigner crypto.SingleSigner,

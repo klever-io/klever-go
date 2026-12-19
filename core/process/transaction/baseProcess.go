@@ -96,18 +96,21 @@ func (txProc *baseTxProcessor) validatePermission(tx *transaction.Transaction, p
 	return signedBy, nil
 }
 
+// errSignatureVerificationFailedFormat wraps a signature error; the legacy message is unchanged
+const errSignatureVerificationFailedFormat = "signature verification failed: %w"
+
 // verifySignatures verifies the legacy signatures or the field-9 envelope, whichever the
 // transaction carries. The legacy path and its errors are unchanged.
 func (txProc *baseTxProcessor) verifySignatures(tx *transaction.Transaction, permission *state.Permission, txHash []byte) ([][]byte, int64, error) {
 	err := process.CheckSignatureFields(tx.Signature, tx.Signatures, txProc.forkController.PQSignaturesV1())
 	if err != nil {
-		return nil, 0, fmt.Errorf("signature verification failed: %w", err)
+		return nil, 0, fmt.Errorf(errSignatureVerificationFailedFormat, err)
 	}
 
 	if len(tx.Signatures) > 0 {
 		signedBy, signWeight, err := process.VerifyPermissionEnvelope(txProc.keyGen, txProc.singleSigner, permission, tx.Signatures, txHash)
 		if err != nil {
-			return nil, 0, fmt.Errorf("signature verification failed: %w", err)
+			return nil, 0, fmt.Errorf(errSignatureVerificationFailedFormat, err)
 		}
 		return signedBy, signWeight, nil
 	}
@@ -119,7 +122,7 @@ func (txProc *baseTxProcessor) verifySignatures(tx *transaction.Transaction, per
 
 	signedBy, signWeight, err := process.VerifyPermissionSignatures(txProc.singleSigner, permission, signerKeys, tx.Signature, txHash)
 	if err != nil {
-		return nil, 0, fmt.Errorf("signature verification failed: %w", err)
+		return nil, 0, fmt.Errorf(errSignatureVerificationFailedFormat, err)
 	}
 
 	return signedBy, signWeight, nil
