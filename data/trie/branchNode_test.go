@@ -48,14 +48,21 @@ func getBnAndCollapsedBn(marshalizer marshal.Marshalizer, hasher hashing.Hasher)
 }
 
 func newEmptyTrie() (*patriciaMerkleTrie, *trieStorageManager, *mock.EvictionWaitingList) {
+	tempDir, _ := os.MkdirTemp("", "leveldb_temp")
+
+	return newEmptyTrieAt(tempDir)
+}
+
+// newEmptyTrieAt returns an empty trie whose storage manager keeps its snapshots in the given
+// directory, and loads the ones already there.
+func newEmptyTrieAt(snapshotsPath string) (*patriciaMerkleTrie, *trieStorageManager, *mock.EvictionWaitingList) {
 	db := memorydb.New()
 	marsh, hsh := getTestMarshalizerAndHasher()
 	evictionWaitListSize := uint(100)
 	evictionWaitList, _ := mock.NewEvictionWaitingList(evictionWaitListSize, mock.NewMemDbMock(), marsh)
 
-	tempDir, _ := os.MkdirTemp("", "leveldb_temp")
 	cfg := config.DBConfig{
-		FilePath:          tempDir,
+		FilePath:          snapshotsPath,
 		Type:              string(storageUnit.LvlDBSerial),
 		BatchDelaySeconds: 1,
 		MaxBatchSize:      1,
