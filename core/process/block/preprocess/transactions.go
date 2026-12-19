@@ -506,13 +506,15 @@ func (txs *transactions) computeExistingAndRequestMissingTxs(blk *block.Block) i
 
 // forProcessing returns a candidate-local copy of a pooled tx, so execution
 // metadata from a rejected candidate never reaches the shared pool object.
-// RawData and Signature are read-only during processing and are shared.
+// RawData and both signature fields (2 and 9) are read-only during processing
+// and are shared; dropping field 9 would leave an envelope tx unsigned here.
 // The validator path uses it only from FixAuditChangesV6: before that, a hash
 // repeated in one block shared the pooled pointer and counted differently.
 func forProcessing(tx *transaction.Transaction) *transaction.Transaction {
 	return &transaction.Transaction{
-		RawData:   tx.RawData,
-		Signature: tx.Signature,
+		RawData:    tx.RawData,
+		Signature:  tx.Signature,
+		Signatures: tx.Signatures,
 	}
 }
 

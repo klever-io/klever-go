@@ -88,6 +88,8 @@ func TestTxValidator_SignatureEnvelope(t *testing.T) {
 			envelope: []*transaction.TxSignature{entry(first, firstKey), entry(second, secondKey)}, wantErr: common.ErrInvalidSignature},
 		{name: "signer registered under another algorithm, legacy", pq: true, secondAlgorithm: keyid.MLDSA44,
 			legacy: [][]byte{sign(firstKey), sign(secondKey)}, wantErr: common.ErrInvalidSignature},
+		{name: "signer registered under another algorithm, legacy, before the fork", secondAlgorithm: keyid.MLDSA44,
+			legacy: [][]byte{sign(firstKey), sign(secondKey)}, wantErr: common.ErrInvalidSignature},
 	}
 
 	for _, scenario := range scenarios {

@@ -531,6 +531,8 @@ func TestValidatePermission_SignatureEnvelope(t *testing.T) {
 			permission: permission(keyid.MLDSA44), wantErr: common.ErrInvalidSignature},
 		{name: "signer registered under another algorithm, legacy", pq: true, legacy: [][]byte{sign(firstKey), sign(secondKey)},
 			permission: permission(keyid.MLDSA44), wantErr: common.ErrInvalidSignature},
+		{name: "signer registered under another algorithm, legacy, before the fork", legacy: [][]byte{sign(firstKey), sign(secondKey)},
+			permission: permission(keyid.MLDSA44), wantErr: common.ErrInvalidSignature},
 	}
 
 	for _, scenario := range scenarios {
