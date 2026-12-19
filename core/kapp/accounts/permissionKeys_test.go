@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/mldsa"
 	"errors"
+	"fmt"
 	"testing"
 
 	commonMock "github.com/klever-io/klever-go/common/mock"
@@ -129,22 +130,75 @@ func (acc *pqAccount) signer(permission, index int) *state.Key {
 func TestUpdatePermission_BeforePQSignaturesV1_IgnoresTheNewSignerFields(t *testing.T) {
 	t.Parallel()
 
-	key := newPQKey(t, 1)
-	withFields, plain := newPQAccount(), newPQAccount()
+	key, other := newPQKey(t, 1), newPQKey(t, 2)
+	badProof := key.withProof(1)
+	badProof.Proof = other.proof
+	shortKey := key.withProof(1)
+	shortKey.PublicKey = key.publicKey[:len(key.publicKey)-1]
+	notEnabled := key.withProof(1)
+	notEnabled.Algorithm = transaction.SignatureAlgorithm_SigMLDSA65
+	negative := key.byID(1)
+	negative.Algorithm = -1
 
-	code, err := newPQAccountsKapp(t, withFields, false).UpdatePermission(pqOwnerAddress, pqOwnerAddress,
-		update(ownerPermission(2, ed25519Signer(0x0a), key.withProof(1))))
-	require.NoError(t, err)
-	require.Equal(t, transaction.Transaction_Ok, code)
+	cases := map[string][]*transaction.AccPermission{
+		"a valid key":          {ownerPermission(2, ed25519Signer(0x0a), key.withProof(1))},
+		"a key without bytes":  {ownerPermission(2, ed25519Signer(0x0a), key.byID(1))},
+		"another key's proof":  {ownerPermission(2, ed25519Signer(0x0a), badProof)},
+		"a short public key":   {ownerPermission(2, ed25519Signer(0x0a), shortKey)},
+		"ML-DSA-65":            {ownerPermission(2, ed25519Signer(0x0a), notEnabled)},
+		"a negative algorithm": {ownerPermission(2, ed25519Signer(0x0a), negative)},
+		"bytes twice":          {ownerPermission(2, ed25519Signer(0x0a), key.withProof(1)), userPermission(key.withProof(1))},
+		"over the cap":         overCapPermissions(t),
+	}
+	for name, permissions := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			acc := newPQAccount()
+			code, err := newPQAccountsKapp(t, acc, false).UpdatePermission(pqOwnerAddress, pqOwnerAddress, update(permissions...))
+			require.NoError(t, err)
+			require.Equal(t, transaction.Transaction_Ok, code)
 
-	code, err = newPQAccountsKapp(t, plain, false).UpdatePermission(pqOwnerAddress, pqOwnerAddress,
-		update(ownerPermission(2, ed25519Signer(0x0a), &transaction.AccKey{Address: key.id, Weight: 1})))
-	require.NoError(t, err)
-	require.Equal(t, transaction.Transaction_Ok, code)
+			for i, p := range permissions {
+				for j, signer := range p.Signers {
+					assert.Equal(t, &state.Key{Address: signer.Address, Weight: signer.Weight}, acc.signer(i, j), "as v1.7 stores it")
+				}
+			}
+			assert.Empty(t, acc.storage)
+		})
+	}
+}
 
-	assert.Equal(t, plain.permissions, withFields.permissions, "as v1.7 stores it")
-	assert.Equal(t, uint32(0), withFields.signer(0, 1).Algorithm)
-	assert.Empty(t, withFields.storage)
+// overCapPermissions lists one ML-DSA-44 key more than core.MaxStoredPermissionKeyBytes holds,
+// each without its proof
+func overCapPermissions(t *testing.T) []*transaction.AccPermission {
+	t.Helper()
+	keys := make([]*transaction.AccKey, 0)
+	for i := 0; i <= keysThatFit(t); i++ {
+		signer := newPQKey(t, byte(i+1)).withProof(1)
+		signer.Proof = nil
+		keys = append(keys, signer)
+	}
+	return append(userPermissions(keys), ownerPermission(1, ed25519Signer(0x0a)))
+}
+
+// userPermissions spreads signers over as few user permissions as the signer limit allows
+func userPermissions(signers []*transaction.AccKey) []*transaction.AccPermission {
+	permissions := make([]*transaction.AccPermission, 0)
+	for len(signers) > 0 {
+		n := min(len(signers), core.MaxPermissionSigners)
+		permissions = append(permissions, userPermission(signers[:n]...))
+		signers = signers[n:]
+	}
+	return permissions
+}
+
+func keysThatFit(t *testing.T) int {
+	t.Helper()
+	perKey, ok := keyid.MLDSA44.PublicKeySize()
+	require.True(t, ok)
+	fits := core.MaxStoredPermissionKeyBytes / perKey
+	require.Equal(t, 24, fits)
+	return fits
 }
 
 func TestUpdatePermission_RegistersAnMLDSA44Key(t *testing.T) {
@@ -219,7 +273,7 @@ func TestUpdatePermission_RefusesBadNewKeys(t *testing.T) {
 	}
 }
 
-func TestUpdatePermission_AStoredKeyIsNamedByIDOnly(t *testing.T) {
+func TestUpdatePermission_AStoredKeyIsNamedByID(t *testing.T) {
 	t.Parallel()
 
 	key := newPQKey(t, 1)
@@ -233,16 +287,86 @@ func TestUpdatePermission_AStoredKeyIsNamedByIDOnly(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), acc.signer(0, 1).Weight)
 	assert.Equal(t, key.publicKey, acc.storedKey(key.id))
+}
 
-	// resending the bytes of a stored key is refused, even when they match
-	_, err = accKapp.UpdatePermission(pqOwnerAddress, pqOwnerAddress, update(ownerPermission(2, ed25519Signer(0x0a), key.withProof(1))))
-	assert.ErrorIs(t, err, ErrUnexpectedSignerKeyBytes)
+func TestUpdatePermission_AStoredKeyMayBeResent(t *testing.T) {
+	t.Parallel()
 
-	// so is listing it under another algorithm
-	other := key.byID(1)
-	other.Algorithm = transaction.SignatureAlgorithm_SigMLDSA65
-	_, err = accKapp.UpdatePermission(pqOwnerAddress, pqOwnerAddress, update(ownerPermission(2, ed25519Signer(0x0a), other)))
+	key, other := newPQKey(t, 1), newPQKey(t, 2)
+	acc := newPQAccount()
+	accKapp := newPQAccountsKapp(t, acc, true)
+	_, err := accKapp.UpdatePermission(pqOwnerAddress, pqOwnerAddress, update(ownerPermission(2, ed25519Signer(0x0a), key.withProof(1))))
+	require.NoError(t, err)
+
+	writes := 0
+	save := acc.stub.SaveKeyValueCalled
+	acc.stub.SaveKeyValueCalled = func(k, v []byte) error {
+		writes++
+		return save(k, v)
+	}
+
+	// resent bytes that check out are accepted and not written again
+	code, err := accKapp.UpdatePermission(pqOwnerAddress, pqOwnerAddress, update(ownerPermission(3, ed25519Signer(0x0a), key.withProof(2))))
+	require.NoError(t, err)
+	require.Equal(t, transaction.Transaction_Ok, code)
+	assert.Equal(t, int64(2), acc.signer(0, 1).Weight)
+	assert.Zero(t, writes)
+
+	// resent bytes are checked like new ones
+	badProof := key.withProof(1)
+	badProof.Proof = other.proof
+	before := acc.permissions
+	code, err = accKapp.UpdatePermission(pqOwnerAddress, pqOwnerAddress, update(ownerPermission(2, ed25519Signer(0x0a), badProof)))
+	assert.ErrorIs(t, err, ErrInvalidSignerProof)
+	assert.Equal(t, transaction.Transaction_ParameterInvalid, code)
+	assert.Equal(t, before, acc.permissions)
+
+	// the bytes must be the stored key's: another key signing for this id is refused
+	message, err := keyid.PossessionMessage(key.id)
+	require.NoError(t, err)
+	private, err := mldsa.NewPrivateKey(mldsa.MLDSA44(), bytes.Repeat([]byte{2}, 32))
+	require.NoError(t, err)
+	foreign := key.withProof(1)
+	foreign.PublicKey = other.publicKey
+	foreign.Proof, err = private.SignDeterministic(message, &mldsa.Options{Context: mldsa44.Context})
+	require.NoError(t, err)
+	_, err = accKapp.UpdatePermission(pqOwnerAddress, pqOwnerAddress, update(ownerPermission(2, ed25519Signer(0x0a), foreign)))
+	assert.EqualError(t, err, "invalid signer public key: the address is not the key id of the public key")
+
+	// and a stored key carries its bytes on one listing at most, like a new one
+	_, err = accKapp.UpdatePermission(pqOwnerAddress, pqOwnerAddress,
+		update(ownerPermission(2, ed25519Signer(0x0a), key.withProof(1)), userPermission(key.withProof(1))))
+	assert.EqualError(t, err, "unexpected signer public key or proof: a key's bytes appear once per update")
+
+	assert.Equal(t, before, acc.permissions)
+	assert.Zero(t, writes)
+}
+
+func TestUpdatePermission_AStoredKeyKeepsItsAlgorithm(t *testing.T) {
+	t.Parallel()
+
+	key := newPQKey(t, 1)
+	acc := newPQAccount()
+	accKapp := newPQAccountsKapp(t, acc, true)
+	_, err := accKapp.UpdatePermission(pqOwnerAddress, pqOwnerAddress, update(ownerPermission(2, ed25519Signer(0x0a), key.withProof(1))))
+	require.NoError(t, err)
+	before, setPerms := acc.permissions, acc.setPermsCalls
+
+	// listed as ed25519, the key id would become an address field 2 signs for
+	asEd25519 := &transaction.AccKey{Address: key.id, Weight: 1}
+	code, err := accKapp.UpdatePermission(pqOwnerAddress, pqOwnerAddress, update(ownerPermission(2, ed25519Signer(0x0a), asEd25519)))
+	assert.ErrorIs(t, err, ErrSignerAlgorithmMismatch)
+	assert.Equal(t, transaction.Transaction_ParameterInvalid, code)
+
+	// an algorithm not enabled is refused before the stored algorithm is compared
+	asMLDSA65 := key.byID(1)
+	asMLDSA65.Algorithm = transaction.SignatureAlgorithm_SigMLDSA65
+	_, err = accKapp.UpdatePermission(pqOwnerAddress, pqOwnerAddress, update(ownerPermission(2, ed25519Signer(0x0a), asMLDSA65)))
 	assert.ErrorIs(t, err, ErrSignerAlgorithmNotEnabled)
+
+	assert.Equal(t, setPerms, acc.setPermsCalls, "permissions unchanged")
+	assert.Equal(t, before, acc.permissions)
+	assert.Equal(t, key.publicKey, acc.storedKey(key.id))
 }
 
 func TestUpdatePermission_AKeyInTwoPermissionsCarriesItsBytesOnce(t *testing.T) {
@@ -256,16 +380,26 @@ func TestUpdatePermission_AKeyInTwoPermissionsCarriesItsBytesOnce(t *testing.T) 
 	require.NoError(t, err)
 	assert.Len(t, acc.storage, 1)
 
+	// the bytes may sit on any one listing of the key
+	acc = newPQAccount()
+	_, err = newPQAccountsKapp(t, acc, true).UpdatePermission(pqOwnerAddress, pqOwnerAddress,
+		update(ownerPermission(2, ed25519Signer(0x0a), key.byID(1)), userPermission(key.withProof(1))))
+	require.NoError(t, err)
+	assert.Equal(t, key.publicKey, acc.storedKey(key.id))
+
 	acc = newPQAccount()
 	_, err = newPQAccountsKapp(t, acc, true).UpdatePermission(pqOwnerAddress, pqOwnerAddress,
 		update(ownerPermission(2, ed25519Signer(0x0a), key.withProof(1)), userPermission(key.withProof(1))))
 	assert.ErrorIs(t, err, ErrUnexpectedSignerKeyBytes)
+	assert.Zero(t, acc.setPermsCalls)
+	assert.Empty(t, acc.storage)
 
 	// one address can't be both an ML-DSA-44 key and an ed25519 signer
 	acc = newPQAccount()
 	_, err = newPQAccountsKapp(t, acc, true).UpdatePermission(pqOwnerAddress, pqOwnerAddress,
 		update(ownerPermission(2, ed25519Signer(0x0a), key.withProof(1)), userPermission(&transaction.AccKey{Address: key.id, Weight: 1})))
 	assert.ErrorIs(t, err, ErrSignerAlgorithmMismatch)
+	assert.Zero(t, acc.setPermsCalls)
 	assert.Empty(t, acc.storage)
 }
 
@@ -273,12 +407,43 @@ func TestUpdatePermission_OneAddressIsOneSignerWhateverItsAlgorithm(t *testing.T
 	t.Parallel()
 
 	key := newPQKey(t, 1)
-	acc := newPQAccount()
-	code, err := newPQAccountsKapp(t, acc, true).UpdatePermission(pqOwnerAddress, pqOwnerAddress,
-		update(ownerPermission(2, key.withProof(1), &transaction.AccKey{Address: key.id, Weight: 1})))
-	assert.Error(t, err)
-	assert.Equal(t, transaction.Transaction_ParameterInvalid, code)
-	assert.Empty(t, acc.storage)
+	asEd25519 := &transaction.AccKey{Address: key.id, Weight: 1}
+	cases := map[string]struct {
+		permissions []*transaction.AccPermission
+		want        string
+	}{
+		"ML-DSA-44 first": {
+			[]*transaction.AccPermission{ownerPermission(2, ed25519Signer(0x0a), key.withProof(1)), userPermission(asEd25519)},
+			"signer listed under two algorithms: ML-DSA-44 and Ed25519",
+		},
+		"ed25519 first": {
+			[]*transaction.AccPermission{ownerPermission(2, ed25519Signer(0x0a), asEd25519), userPermission(key.withProof(1))},
+			"signer listed under two algorithms: Ed25519 and ML-DSA-44",
+		},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			acc := newPQAccount()
+			code, err := newPQAccountsKapp(t, acc, true).UpdatePermission(pqOwnerAddress, pqOwnerAddress, update(c.permissions...))
+			assert.EqualError(t, err, c.want)
+			assert.Equal(t, transaction.Transaction_ParameterInvalid, code)
+			assert.Zero(t, acc.setPermsCalls)
+			assert.Empty(t, acc.storage)
+		})
+	}
+}
+
+func TestUpdatePermission_NamesTheFirstNewKeyWithoutBytes(t *testing.T) {
+	t.Parallel()
+
+	first, second := newPQKey(t, 1), newPQKey(t, 2)
+	for range 10 { // receipts carry the text: it must not depend on map order
+		acc := newPQAccount()
+		_, err := newPQAccountsKapp(t, acc, true).UpdatePermission(pqOwnerAddress, pqOwnerAddress,
+			update(ownerPermission(3, ed25519Signer(0x0a), second.byID(1), first.byID(1))))
+		require.EqualError(t, err, fmt.Sprintf("invalid signer public key: new key %x carries no public key", second.id))
+	}
 }
 
 func TestUpdatePermission_DroppedKeysLeaveTheDataTrie(t *testing.T) {
@@ -310,27 +475,32 @@ func TestUpdatePermission_DroppedKeysLeaveTheDataTrie(t *testing.T) {
 func TestUpdatePermission_CapsTheStoredKeysBeforeCheckingProofs(t *testing.T) {
 	t.Parallel()
 
-	perKey, _ := keyid.MLDSA44.PublicKeySize()
-	fits := core.MaxStoredPermissionKeyBytes / perKey
-	require.Equal(t, 24, fits)
+	acc := newPQAccount()
+	code, err := newPQAccountsKapp(t, acc, true).UpdatePermission(pqOwnerAddress, pqOwnerAddress, update(overCapPermissions(t)...))
+	assert.ErrorIs(t, err, ErrPermissionKeysTooLarge, "the cap is checked first, so no proof is verified")
+	assert.Equal(t, transaction.Transaction_ParameterInvalid, code)
+	assert.Zero(t, acc.setPermsCalls)
+	assert.Empty(t, acc.storage)
+}
 
-	permissions := make([]*transaction.AccPermission, 0)
-	signers := make([]*transaction.AccKey, 0)
-	for i := 0; i <= fits; i++ {
-		signer := newPQKey(t, byte(i+1)).withProof(1)
-		signer.Proof = nil // the cap is checked first, so no proof is ever verified
-		signers = append(signers, signer)
-		if len(signers) == core.MaxPermissionSigners || i == fits {
-			permissions = append(permissions, userPermission(signers...))
-			signers = make([]*transaction.AccKey, 0)
-		}
+func TestUpdatePermission_StoresKeysUpToTheCapCountingEachOnce(t *testing.T) {
+	t.Parallel()
+
+	fits := keysThatFit(t)
+	keys := make([]pqKey, fits)
+	signers := make([]*transaction.AccKey, 0, fits)
+	for i := range keys {
+		keys[i] = newPQKey(t, byte(i+1))
+		signers = append(signers, keys[i].withProof(1))
 	}
-	permissions = append(permissions, ownerPermission(1, ed25519Signer(0x0a)))
+	// the owner lists the first key again: it is stored once and counted once
+	permissions := append(userPermissions(signers), ownerPermission(1, ed25519Signer(0x0a), keys[0].byID(1)))
 
 	acc := newPQAccount()
-	_, err := newPQAccountsKapp(t, acc, true).UpdatePermission(pqOwnerAddress, pqOwnerAddress, update(permissions...))
-	assert.ErrorIs(t, err, ErrPermissionKeysTooLarge)
-	assert.Empty(t, acc.storage)
+	code, err := newPQAccountsKapp(t, acc, true).UpdatePermission(pqOwnerAddress, pqOwnerAddress, update(permissions...))
+	require.NoError(t, err)
+	require.Equal(t, transaction.Transaction_Ok, code)
+	assert.Len(t, acc.storage, fits)
 }
 
 func TestPQKeyStorageKey_IsUnderAProtectedPrefix(t *testing.T) {
@@ -342,7 +512,68 @@ func TestPQKeyStorageKey_IsUnderAProtectedPrefix(t *testing.T) {
 	assert.Len(t, key, 10+32)
 }
 
-func TestUpdatePermission_DropsSeveralKeysInKeyOrder(t *testing.T) {
+func TestUpdatePermission_TheCapCountsTheKeysAlreadyStored(t *testing.T) {
+	t.Parallel()
+
+	fits := keysThatFit(t)
+	keys := make([]pqKey, fits+1)
+	for i := range keys {
+		keys[i] = newPQKey(t, byte(i+1))
+	}
+	register := make([]*transaction.AccKey, 0, fits)
+	for _, k := range keys[:fits-1] {
+		register = append(register, k.withProof(1))
+	}
+	acc := newPQAccount()
+	accKapp := newPQAccountsKapp(t, acc, true)
+	_, err := accKapp.UpdatePermission(pqOwnerAddress, pqOwnerAddress,
+		update(append(userPermissions(register), ownerPermission(1, ed25519Signer(0x0a)))...))
+	require.NoError(t, err)
+
+	// 23 stored and one new fit
+	listing := make([]*transaction.AccKey, 0, fits+1)
+	for _, k := range keys[:fits-1] {
+		listing = append(listing, k.byID(1))
+	}
+	listing = append(listing, keys[fits-1].withProof(1))
+	_, err = accKapp.UpdatePermission(pqOwnerAddress, pqOwnerAddress,
+		update(append(userPermissions(listing), ownerPermission(1, ed25519Signer(0x0a)))...))
+	require.NoError(t, err)
+	require.Len(t, acc.storage, fits)
+
+	// 24 stored and one new don't, though only one key is written
+	listing[fits-1] = keys[fits-1].byID(1)
+	listing = append(listing, keys[fits].withProof(1))
+	setPerms := acc.setPermsCalls
+	_, err = accKapp.UpdatePermission(pqOwnerAddress, pqOwnerAddress,
+		update(append(userPermissions(listing), ownerPermission(1, ed25519Signer(0x0a)))...))
+	assert.EqualError(t, err, "stored permission keys too large: 32800 bytes, the limit is 32768")
+	assert.Equal(t, setPerms, acc.setPermsCalls)
+	assert.Len(t, acc.storage, fits)
+}
+
+func TestDroppedPermissionKeys_AreTheUnlistedStoredKeysInKeyOrder(t *testing.T) {
+	t.Parallel()
+
+	stored := make(map[string]keyid.Algorithm)
+	listed := make(map[string]keyid.Algorithm)
+	for _, b := range []byte{0x90, 0x10, 0xf0, 0x30, 0x70, 0x50, 0xd0, 0xb0} {
+		stored[string(bytes.Repeat([]byte{b}, 32))] = keyid.MLDSA44
+	}
+	listed[string(bytes.Repeat([]byte{0x30}, 32))] = keyid.MLDSA44
+	listed[string(bytes.Repeat([]byte{0xd0}, 32))] = keyid.MLDSA44
+	listed[string(bytes.Repeat([]byte{0x0a}, 32))] = keyid.Ed25519
+
+	want := make([][]byte, 0)
+	for _, b := range []byte{0x10, 0x50, 0x70, 0x90, 0xb0, 0xf0} {
+		want = append(want, bytes.Repeat([]byte{b}, 32))
+	}
+	for range 20 { // map order changes between runs; the result must not
+		assert.Equal(t, want, droppedPermissionKeys(stored, listed))
+	}
+}
+
+func TestUpdatePermission_DropsEveryUnlistedKey(t *testing.T) {
 	t.Parallel()
 
 	a, b := newPQKey(t, 1), newPQKey(t, 2)
@@ -353,17 +584,9 @@ func TestUpdatePermission_DropsSeveralKeysInKeyOrder(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, acc.storage, 2)
 
-	removed := make([][]byte, 0)
-	save := acc.stub.SaveKeyValueCalled
-	acc.stub.SaveKeyValueCalled = func(key, value []byte) error {
-		removed = append(removed, key)
-		return save(key, value)
-	}
 	_, err = accKapp.UpdatePermission(pqOwnerAddress, pqOwnerAddress, update(ownerPermission(1, ed25519Signer(0x0a))))
 	require.NoError(t, err)
 	assert.Empty(t, acc.storage)
-	require.Len(t, removed, 2)
-	assert.Negative(t, bytes.Compare(removed[0], removed[1]))
 }
 
 func TestUpdatePermission_ReportsADataTrieWriteError(t *testing.T) {
