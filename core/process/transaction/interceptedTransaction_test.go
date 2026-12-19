@@ -1339,3 +1339,85 @@ func TestInterceptedTransaction_CheckValidity_TxFieldsNilPointerShouldNotPanic(t
 	err = intx.CheckValidity()
 	assert.Equal(t, common.ErrInvalidTransactionType, err)
 }
+
+// A transaction that carries the field-9 signature envelope is still refused at the
+// interceptor, whether PQSignaturesV1 is on or off: KLC-3128 only adds the field, and the
+// envelope is checked and admitted by KLC-2923. Before the field existed the same bytes
+// were an unknown field, refused the same way: an empty field 2 fails the signature check,
+// and whatever reaches the size check fails it because field 9 is not cleared there.
+func TestInterceptedTransaction_SignatureEnvelopeStillRefused(t *testing.T) {
+	t.Parallel()
+
+	chainID := []byte("chain")
+	newTx := func() *dataTransaction.Transaction {
+		tx := dataTransaction.NewBaseTransaction(senderAddress, 0, [][]byte{[]byte("data")}, 1, 100)
+		tx.Signature = append(tx.Signature, sigOk)
+		_ = tx.SetChainID(chainID)
+		require.NoError(t, AddTransfer(tx, createMockPubkeyConverter(), senderAddress, recvAddress, token, 10))
+		return tx
+	}
+	envelope := []*dataTransaction.TxSignature{{
+		Algorithm: dataTransaction.SignatureAlgorithm_SigMLDSA44,
+		KeyId:     make([]byte, 32),
+		Signature: make([]byte, 2420),
+	}}
+
+	for _, pqOn := range []bool{false, true} {
+		forks := &mock.ForkControllerStub{PQSignaturesV1Value: pqOn}
+
+		control, err := createInterceptedProtoTxFromPlainTxWithFork(newTx(), createFreeTxFeeHandler(), chainID, 1, forks)
+		require.NoError(t, err)
+		require.NoError(t, control.CheckValidity(), "PQSignaturesV1=%v: the same transaction without field 9 is valid", pqOn)
+
+		withEnvelope := newTx()
+		withEnvelope.Signatures = envelope
+		txi, err := createInterceptedProtoTxFromPlainTxWithFork(withEnvelope, createFreeTxFeeHandler(), chainID, 1, forks)
+		require.NoError(t, err)
+		require.ErrorIs(t, txi.CheckValidity(), common.ErrInvalidTransactionSize, "PQSignaturesV1=%v: field 2 and field 9", pqOn)
+
+		onlyEnvelope := newTx()
+		onlyEnvelope.Signature = nil
+		onlyEnvelope.Signatures = envelope
+		txi, err = createInterceptedProtoTxFromPlainTxWithFork(onlyEnvelope, createFreeTxFeeHandler(), chainID, 1, forks)
+		require.NoError(t, err)
+		require.ErrorIs(t, txi.CheckValidity(), common.ErrNoSignatures, "PQSignaturesV1=%v: field 9 alone", pqOn)
+
+		// With the signature check disabled, field 9 alone reaches the size check and fails it.
+		txi, err = newInterceptedProtoTxWithoutSigCheck(onlyEnvelope, chainID, forks)
+		require.NoError(t, err)
+		require.ErrorIs(t, txi.CheckValidity(), common.ErrInvalidTransactionSize,
+			"PQSignaturesV1=%v: field 9 alone, signature check disabled", pqOn)
+
+		unsigned := newTx()
+		unsigned.Signature = nil
+		txi, err = newInterceptedProtoTxWithoutSigCheck(unsigned, chainID, forks)
+		require.NoError(t, err)
+		require.NoError(t, txi.CheckValidity(), "PQSignaturesV1=%v: no signatures at all, signature check disabled", pqOn)
+	}
+}
+
+// newInterceptedProtoTxWithoutSigCheck builds an intercepted transaction whose signer reports
+// a signature size of 0, which turns the signature check off.
+func newInterceptedProtoTxWithoutSigCheck(tx *dataTransaction.Transaction, chainID []byte, forks core.ForkController) (*transaction.InterceptedTransaction, error) {
+	marshalizer := &mock.ProtoMarshalizerMock{}
+	txBuff, err := marshalizer.Marshal(tx)
+	if err != nil {
+		return nil, err
+	}
+
+	return transaction.NewInterceptedTransaction(&transaction.InterceptedTransactionArgs{
+		txBuff,
+		marshalizer,
+		marshalizer,
+		mock.HasherMock{},
+		createKeyGenMock(),
+		&cryptoMock.SignerMock{SigSizeStub: func() int { return 0 }},
+		&mock.PubkeyConverterStub{LenCalled: func() int { return 32 }},
+		&mock.WhiteListHandlerStub{},
+		chainID,
+		mock.HasherMock{},
+		createFreeTxFeeHandler(),
+		versioning.NewTxVersionChecker(1),
+		forks,
+	})
+}

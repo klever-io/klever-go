@@ -2385,6 +2385,13 @@ const docTemplatenode = `{
                         }
                     }
                 },
+                "Signatures": {
+                    "description": "Signatures is the signature envelope (PQSignaturesV1). Like field 2 it is outside the\ntransaction hash, which covers RawData only. A transaction uses field 2 or field 9, never both.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/transaction.TxSignature"
+                    }
+                },
                 "hash": {
                     "type": "string"
                 },
@@ -2641,6 +2648,9 @@ const docTemplatenode = `{
                     "type": "integer"
                 },
                 "kdaFpr": {
+                    "type": "integer"
+                },
+                "pqsignaturesV1": {
                     "type": "integer"
                 },
                 "processorFlowITOPrice": {
@@ -3925,6 +3935,32 @@ const docTemplatenode = `{
                 }
             }
         },
+        "transaction.SignatureAlgorithm": {
+            "type": "integer",
+            "format": "int32",
+            "enum": [
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8
+            ],
+            "x-enum-varnames": [
+                "SignatureAlgorithm_SigEd25519",
+                "SignatureAlgorithm_SigMLDSA44",
+                "SignatureAlgorithm_SigMLDSA65",
+                "SignatureAlgorithm_SigMLDSA87",
+                "SignatureAlgorithm_SigFNDSA512",
+                "SignatureAlgorithm_SigFNDSA1024",
+                "SignatureAlgorithm_SigSLHDSASHA2128s",
+                "SignatureAlgorithm_SigWebAuthnES256",
+                "SignatureAlgorithm_SigFalcon512Round3"
+            ]
+        },
         "transaction.TXContract": {
             "type": "object",
             "properties": {
@@ -4031,6 +4067,13 @@ const docTemplatenode = `{
                             "type": "integer",
                             "format": "int32"
                         }
+                    }
+                },
+                "Signatures": {
+                    "description": "Signatures is the signature envelope (PQSignaturesV1). Like field 2 it is outside the\ntransaction hash, which covers RawData only. A transaction uses field 2 or field 9, never both.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/transaction.TxSignature"
                     }
                 }
             }
@@ -4269,6 +4312,34 @@ const docTemplatenode = `{
                 "Transaction_KDATransferNotAllowed",
                 "Transaction_Fail"
             ]
+        },
+        "transaction.TxSignature": {
+            "type": "object",
+            "properties": {
+                "algorithm": {
+                    "$ref": "#/definitions/transaction.SignatureAlgorithm"
+                },
+                "keyId": {
+                    "description": "the permission signer's key id, so no trial verification",
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
+                },
+                "publicKey": {
+                    "description": "rejected until fork B; then only for a PQ-native first spend",
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
+                },
+                "signature": {
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
+                }
+            }
         },
         "transaction.sendTXRequest": {
             "type": "object",

@@ -34,6 +34,7 @@ type EnableEpochs struct {
 	FixAuditChangesV5       uint32 `yaml:"fixAuditChangesV5"`
 	FixAuditChangesV6       uint32 `yaml:"fixAuditChangesV6"`
 	FixAuditChangesV7       uint32 `yaml:"fixAuditChangesV7"`
+	PQSignaturesV1          uint32 `yaml:"pqSignaturesV1"`
 }
 
 // Validate checks that the configured activation epochs are mutually consistent. It runs
@@ -81,6 +82,16 @@ func (e EnableEpochs) Validate() error {
 		return fmt.Errorf("fixAuditChangesV7 (%d) must be after fixAuditChangesV6 (%d), "+
 			"otherwise the V7 changes apply retroactively to blocks committed under V6 rules",
 			e.FixAuditChangesV7, e.FixAuditChangesV6)
+	}
+
+	// pqSignaturesV1 must be strictly after fixAuditChangesV7: v1.8.0 ships it after the
+	// v1.7 forks, and sharing or preceding V7's epoch would admit signature envelopes and
+	// post-quantum permission keys into blocks already committed under the V7 rules. A V7
+	// left at the placeholder is not a real schedule, so it is not checked.
+	if e.FixAuditChangesV7 != 0 && e.PQSignaturesV1 <= e.FixAuditChangesV7 {
+		return fmt.Errorf("pqSignaturesV1 (%d) must be after fixAuditChangesV7 (%d), "+
+			"otherwise signature envelopes apply retroactively to blocks committed under V7 rules",
+			e.PQSignaturesV1, e.FixAuditChangesV7)
 	}
 
 	return nil

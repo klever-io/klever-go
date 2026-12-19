@@ -98,6 +98,11 @@ type ForkController interface {
 	// notifier's current one, for callers that run before the notifier has been advanced
 	// to the header's epoch.
 	FixAuditChangesV7InEpoch(epoch uint32) bool
+	PQSignaturesV1() bool
+	// PQSignaturesV1InEpoch reports the gate for an explicit epoch instead of the
+	// notifier's current one, for callers that run before the notifier has been advanced
+	// to the header's epoch.
+	PQSignaturesV1InEpoch(epoch uint32) bool
 	IsInterfaceNil() bool
 }
 

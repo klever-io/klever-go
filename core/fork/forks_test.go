@@ -51,6 +51,7 @@ func TestForkController_FlagsToggleAtConfiguredEpoch(t *testing.T) {
 		FixAuditChangesV5:       14,
 		FixAuditChangesV6:       15,
 		FixAuditChangesV7:       16,
+		PQSignaturesV1:          17,
 	}
 	fc := &forkController{enableEpochs: cfg}
 
@@ -75,6 +76,7 @@ func TestForkController_FlagsToggleAtConfiguredEpoch(t *testing.T) {
 		{"FixAuditChangesV5", cfg.FixAuditChangesV5, fc.FixAuditChangesV5},
 		{"FixAuditChangesV6", cfg.FixAuditChangesV6, fc.FixAuditChangesV6},
 		{"FixAuditChangesV7", cfg.FixAuditChangesV7, fc.FixAuditChangesV7},
+		{"PQSignaturesV1", cfg.PQSignaturesV1, fc.PQSignaturesV1},
 	}
 
 	maxEpoch := uint32(0)
@@ -98,6 +100,7 @@ func TestForkController_InEpochGatesIgnoreConfirmedEpoch(t *testing.T) {
 		FixAuditChangesV5: 14,
 		FixAuditChangesV6: 15,
 		FixAuditChangesV7: 16,
+		PQSignaturesV1:    17,
 	}
 	fc := &forkController{enableEpochs: cfg}
 	fc.EpochConfirmed(0)
@@ -111,4 +114,7 @@ func TestForkController_InEpochGatesIgnoreConfirmedEpoch(t *testing.T) {
 	require.True(t, fc.FixAuditChangesV6InEpoch(15))
 	require.False(t, fc.FixAuditChangesV7InEpoch(15))
 	require.True(t, fc.FixAuditChangesV7InEpoch(16))
+	require.False(t, fc.PQSignaturesV1())
+	require.False(t, fc.PQSignaturesV1InEpoch(16))
+	require.True(t, fc.PQSignaturesV1InEpoch(17))
 }

@@ -6,6 +6,31 @@ option go_package = "./;transaction";
 
 import "google/protobuf/any.proto";
 
+// SignatureAlgorithm names a signer's algorithm in TxSignature and AccKey. The values are the
+// registry ids of crypto/signing/keyid, which stays the consensus source; a test pins the two
+// together. Proto3 enums are open, so an id outside this list still decodes: keyid.IsKnown and
+// the PQSignaturesV1 gate reject it, not the decoder.
+enum SignatureAlgorithm {
+    SigEd25519         = 0;
+    SigMLDSA44         = 1;
+    SigMLDSA65         = 2;
+    SigMLDSA87         = 3;
+    SigFNDSA512        = 4;
+    SigFNDSA1024       = 5;
+    SigSLHDSASHA2128s  = 6;
+    SigWebAuthnES256   = 7;
+    SigFalcon512Round3 = 8;
+}
+
+// TxSignature is one signer's entry in the field-9 signature envelope (PQSignaturesV1).
+// Fields 5 and 6 are kept for the WebAuthn authenticator and client data (phase 4).
+message TxSignature {
+    SignatureAlgorithm algorithm = 1 [json_name = "algorithm"];
+    bytes              keyId     = 2 [json_name = "keyId"];     // the permission signer's key id, so no trial verification
+    bytes              signature = 3 [json_name = "signature"];
+    bytes              publicKey = 4 [json_name = "publicKey"]; // rejected until fork B; then only for a PQ-native first spend
+}
+
 // TXContract available
 message TXContract {
     enum ContractType {
@@ -164,4 +189,7 @@ message Transaction {
     uint64           Block             = 6 [json_name = "block"];
     uint64           GasLimit          = 7 [json_name = "gasLimit"];
     uint64           GasMultiplier     = 8 [json_name = "gasMultiplier"];
+    // Signatures is the signature envelope (PQSignaturesV1). Like field 2 it is outside the
+    // transaction hash, which covers RawData only. A transaction uses field 2 or field 9, never both.
+    repeated TxSignature Signatures    = 9 [json_name = "signatures,omitempty"];
 }

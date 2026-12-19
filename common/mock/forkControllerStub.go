@@ -21,6 +21,7 @@ type ForkControllerStub struct {
 	FixAuditChangesV5Value       bool
 	FixAuditChangesV6Value       bool
 	FixAuditChangesV7Value       bool
+	PQSignaturesV1Value          bool
 	EpochConfirmedCalled         bool
 	LastConfirmedEpoch           uint32
 
@@ -36,6 +37,9 @@ type ForkControllerStub struct {
 	// FixAuditChangesV7InEpoch. When nil the stub falls back to FixAuditChangesV7Value, so
 	// the epoch-aware gate matches the boolean one for tests that only set the latter.
 	FixAuditChangesV7Epoch *uint32
+	// PQSignaturesV1Epoch, when non-nil, is the activation epoch answered by
+	// PQSignaturesV1InEpoch. When nil the stub falls back to PQSignaturesV1Value.
+	PQSignaturesV1Epoch *uint32
 }
 
 func NewForkControllerStub() *ForkControllerStub {
@@ -82,6 +86,8 @@ func (s *ForkControllerStub) SetFork(forkName string, value bool) *ForkControlle
 		s.FixAuditChangesV6Value = value
 	case "FixAuditChangesV7":
 		s.FixAuditChangesV7Value = value
+	case "PQSignaturesV1":
+		s.PQSignaturesV1Value = value
 	}
 
 	return s
@@ -106,6 +112,7 @@ func (s *ForkControllerStub) SetAll(value bool) {
 	s.FixAuditChangesV5Value = value
 	s.FixAuditChangesV6Value = value
 	s.FixAuditChangesV7Value = value
+	s.PQSignaturesV1Value = value
 	s.LastConfirmedEpoch = 0
 }
 
@@ -131,6 +138,8 @@ func (s *ForkControllerStub) SetByConfig(config config.EnableEpochs) {
 	s.FixAuditChangesV6Epoch = &config.FixAuditChangesV6
 	s.FixAuditChangesV7Value = config.FixAuditChangesV7 == 0
 	s.FixAuditChangesV7Epoch = &config.FixAuditChangesV7
+	s.PQSignaturesV1Value = config.PQSignaturesV1 == 0
+	s.PQSignaturesV1Epoch = &config.PQSignaturesV1
 	s.LastConfirmedEpoch = 0
 }
 
@@ -247,6 +256,21 @@ func (s *ForkControllerStub) FixAuditChangesV7InEpoch(epoch uint32) bool {
 	}
 
 	return epoch >= *s.FixAuditChangesV7Epoch
+}
+
+// PQSignaturesV1 returns the stubbed value
+func (s *ForkControllerStub) PQSignaturesV1() bool {
+	return s.PQSignaturesV1Value
+}
+
+// PQSignaturesV1InEpoch returns the stubbed value for an explicit epoch, using the
+// configured activation epoch when one was set and the boolean value otherwise
+func (s *ForkControllerStub) PQSignaturesV1InEpoch(epoch uint32) bool {
+	if s.PQSignaturesV1Epoch == nil {
+		return s.PQSignaturesV1Value
+	}
+
+	return epoch >= *s.PQSignaturesV1Epoch
 }
 
 // EpochConfirmed records that the method was called and stores the epoch

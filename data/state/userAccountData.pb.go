@@ -68,9 +68,15 @@ func (Permission_PermissionType) EnumDescriptor() ([]byte, []int) {
 }
 
 type Key struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Address       []byte                 `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"`
-	Weight        int64                  `protobuf:"varint,2,opt,name=weight,proto3" json:"weight,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Address []byte                 `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"`
+	Weight  int64                  `protobuf:"varint,2,opt,name=weight,proto3" json:"weight,omitempty"`
+	// algorithm is a crypto/signing/keyid registry id, kept as uint32 in state (the wire
+	// AccKey uses the SignatureAlgorithm enum; both encode to the same varint). 0 is ed25519,
+	// where address is the public key and publicKey is empty. Zero fields are not encoded,
+	// so existing signers keep their bytes and the state root does not move.
+	Algorithm     uint32 `protobuf:"varint,3,opt,name=algorithm,proto3" json:"algorithm,omitempty"`
+	PublicKey     []byte `protobuf:"bytes,4,opt,name=publicKey,proto3" json:"publicKey,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -117,6 +123,20 @@ func (x *Key) GetWeight() int64 {
 		return x.Weight
 	}
 	return 0
+}
+
+func (x *Key) GetAlgorithm() uint32 {
+	if x != nil {
+		return x.Algorithm
+	}
+	return 0
+}
+
+func (x *Key) GetPublicKey() []byte {
+	if x != nil {
+		return x.PublicKey
+	}
+	return nil
 }
 
 type Permission struct {
@@ -375,10 +395,12 @@ var File_userAccountData_proto protoreflect.FileDescriptor
 
 const file_userAccountData_proto_rawDesc = "" +
 	"\n" +
-	"\x15userAccountData.proto\x12\x05proto\"7\n" +
+	"\x15userAccountData.proto\x12\x05proto\"s\n" +
 	"\x03Key\x12\x18\n" +
 	"\aaddress\x18\x01 \x01(\fR\aaddress\x12\x16\n" +
-	"\x06weight\x18\x02 \x01(\x03R\x06weight\"\x85\x02\n" +
+	"\x06weight\x18\x02 \x01(\x03R\x06weight\x12\x1c\n" +
+	"\talgorithm\x18\x03 \x01(\rR\talgorithm\x12\x1c\n" +
+	"\tpublicKey\x18\x04 \x01(\fR\tpublicKey\"\x85\x02\n" +
 	"\n" +
 	"Permission\x12\x0e\n" +
 	"\x02ID\x18\x01 \x01(\x05R\x02id\x124\n" +
