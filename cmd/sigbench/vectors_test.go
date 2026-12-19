@@ -133,3 +133,79 @@ func TestMLDSA44Vectors_CIRCLSignsTheSameBytes(t *testing.T) {
 		}
 	}
 }
+
+// repairs turns each invalid row back into a good signature, to show the row is one defect away
+// from valid: a row that fails for some other reason would let a lax verifier pass it
+var repairs = map[string]func(t *testing.T, bad, good signatureRow, context string) bool{
+	"signed with the empty context": func(t *testing.T, bad, _ signatureRow, _ string) bool {
+		return circlVerify(t, bad, "")
+	},
+	"signed with another context (\"klever-tx-v2\")": func(t *testing.T, bad, _ signatureRow, _ string) bool {
+		return circlVerify(t, bad, "klever-tx-v2")
+	},
+	"one bit of the signature flipped": func(t *testing.T, bad, good signatureRow, _ string) bool {
+		return oneBitApart(t, bad.Signature, good.Signature)
+	},
+	"one bit of the message flipped": func(t *testing.T, bad, good signatureRow, context string) bool {
+		if !oneBitApart(t, bad.Message, good.Message) {
+			return false
+		}
+		bad.Message = good.Message
+		return circlVerify(t, bad, context)
+	},
+	"signature one byte short (2,419 bytes)": func(_ *testing.T, bad, good signatureRow, _ string) bool {
+		return bad.Signature == good.Signature[:len(good.Signature)-2]
+	},
+	"signature one byte long (2,421 bytes)": func(_ *testing.T, bad, good signatureRow, _ string) bool {
+		return bad.Signature == good.Signature+"00"
+	},
+	"verified against another seed's public key": func(t *testing.T, bad, good signatureRow, context string) bool {
+		bad.PublicKey = good.PublicKey
+		return circlVerify(t, bad, context)
+	},
+	"public key one byte short (1,311 bytes)": func(_ *testing.T, bad, good signatureRow, _ string) bool {
+		return bad.PublicKey == good.PublicKey[:len(good.PublicKey)-2] && bad.Signature == good.Signature
+	},
+	// CIRCL has no HashML-DSA mode; cmd/mldsavectors proves its construction instead, by
+	// rebuilding the pure signature through the same external-mu path
+	"HashML-DSA (SHA-512) signature, same key, message and context": func(_ *testing.T, bad, good signatureRow, _ string) bool {
+		return bad.PublicKey == good.PublicKey && bad.Message == good.Message && bad.Signature != good.Signature
+	},
+}
+
+// oneBitApart reports whether two hex strings of the same length differ in exactly one bit
+func oneBitApart(t *testing.T, a, b string) bool {
+	t.Helper()
+	x, y := unhex(t, "oneBitApart", "a", a), unhex(t, "oneBitApart", "b", b)
+	if len(x) != len(y) {
+		return false
+	}
+	bits := 0
+	for i := range x {
+		for d := x[i] ^ y[i]; d != 0; d &= d - 1 {
+			bits++
+		}
+	}
+	return bits == 1
+}
+
+func TestMLDSA44Vectors_InvalidRowsAreNearMisses(t *testing.T) {
+	var v signatureVectors
+	readJSON(t, signatureVectorsPath, &v)
+	good := v.Valid[1]
+	if v.Randomized[0].PublicKey != good.PublicKey || v.Randomized[0].Message != good.Message ||
+		v.Randomized[0].Signature == good.Signature {
+		t.Errorf("the randomized row must sign %s's key and message with another signature", good.Name)
+	}
+
+	for _, row := range v.Invalid {
+		repair, ok := repairs[row.Name]
+		if !ok {
+			t.Errorf("%s: no repair check for this row; add one", row.Name)
+			continue
+		}
+		if !repair(t, row, good, v.Context) {
+			t.Errorf("%s: repairing the one defect does not give a good signature", row.Name)
+		}
+	}
+}

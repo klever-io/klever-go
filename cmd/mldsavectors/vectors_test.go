@@ -16,8 +16,9 @@ const (
 	mldsaVectorsPath = "../../crypto/signing/keyid/testdata/mldsa44_signature_vectors.json"
 )
 
-// TestGenerate_MatchesCommittedFile keeps the committed vectors in step with the generator,
-// so a hand edit to the file (or a generator change) can't go unnoticed.
+// TestGenerate_MatchesCommittedFile keeps the committed vectors in step with the generator.
+// It keeps the published randomized row as is; the SHA-256 pin in crypto/signing/mldsa44
+// catches a change to that row.
 func TestGenerate_MatchesCommittedFile(t *testing.T) {
 	t.Parallel()
 
@@ -43,6 +44,13 @@ func TestGenerate_MakesARandomizedRowWhenThereIsNone(t *testing.T) {
 	again, err := generate(keyIDVectorsPath, first)
 	require.NoError(t, err)
 	assert.Equal(t, string(first), string(again), "a rerun keeps the randomized row")
+}
+
+func TestGenerate_RefusesToDropThePublishedRandomizedRow(t *testing.T) {
+	t.Parallel()
+
+	_, err := generate(keyIDVectorsPath, []byte(`{"randomized":[]}`))
+	assert.ErrorContains(t, err, "append-only")
 }
 
 func TestGenerate_RejectsBadInput(t *testing.T) {

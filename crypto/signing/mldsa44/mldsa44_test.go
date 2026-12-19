@@ -2,6 +2,7 @@ package mldsa44_test
 
 import (
 	"crypto/mldsa"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -15,6 +16,23 @@ import (
 )
 
 const vectorsPath = "../keyid/testdata/mldsa44_signature_vectors.json"
+
+// vectorFileSHA256 pins the shared vector file: its rows are append-only once published, and
+// the generator test keeps the randomized row as it finds it. After regenerating the file on
+// purpose, run the CIRCL check (cd cmd/sigbench && go test -run MLDSA44Vectors .) and update
+// this value in the same change.
+const vectorFileSHA256 = "0fddaf6d04490e746293cef3d4f4a46cedcbc8a03f7de5dfced721d98028fef4"
+
+func TestVerify_VectorFileIsPinned(t *testing.T) {
+	t.Parallel()
+
+	data, err := os.ReadFile(vectorsPath)
+	require.NoError(t, err)
+	sum := sha256.Sum256(data)
+	assert.Equal(t, vectorFileSHA256, hex.EncodeToString(sum[:]),
+		"mldsa44_signature_vectors.json changed: regenerate it with cmd/mldsavectors, run the CIRCL check "+
+			"in cmd/sigbench and update vectorFileSHA256 together")
+}
 
 type vector struct {
 	Name      string `json:"name"`
