@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"testing"
 
@@ -285,6 +286,11 @@ func TestVerifyPermissionEnvelope_RefusesSurplusSignatures(t *testing.T) {
 		{name: "threshold 0, one signature", permission: permission(0, 1, 1), signers: []permissionSigner{first}, wantWeight: 1},
 		{name: "threshold 0, two signatures", permission: permission(0, 1, 1), signers: []permissionSigner{first, second}, wantErr: process.ErrSurplusSignatures},
 		{name: "one zero-weight signature is left to the threshold check", permission: permission(1, 0), signers: []permissionSigner{first}, wantWeight: 0},
+		{name: "a negative-weight signer is never needed", permission: permission(1, 2, -1), signers: []permissionSigner{first, second}, wantErr: process.ErrSurplusSignatures},
+		// pre-FixAuditChangesV3 weight sums could wrap: removing the weight-1 signer still leaves
+		// MaxInt64 - 1, even though dropping the lightest (-1) wraps below the threshold
+		{name: "a surplus signer hidden by an int64 wrap", permission: permission(5, math.MaxInt64, 1, -1), signers: []permissionSigner{first, second, third},
+			wantErr: process.ErrSurplusSignatures},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

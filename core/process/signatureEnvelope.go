@@ -252,26 +252,25 @@ func envelopeSigners(permission *state.Permission, envelope []*transaction.TxSig
 }
 
 // checkNoSurplusSignatures refuses an envelope that still reaches the threshold without one of its
-// signers. Dropping the lightest signer keeps the most weight, so it is the only one to test. The
-// rule bounds an envelope, and the fee per signature, to what the threshold needs, and it runs
-// before any signature is verified. One signature is never surplus: an envelope can't be empty.
-// That matters for permissions written before FixAuditChangesV3, which may hold a threshold or
-// weights of zero or below.
+// signers. Each signer is tested, with the same wrapping int64 sum CheckPermissionThreshold uses:
+// permissions written before FixAuditChangesV3 may hold weights of zero or below, and weight sums
+// that overflowed, so shortcuts such as "drop the lightest" are not exact. One signature is never
+// surplus, because an envelope can't be empty. The rule runs before any signature is verified.
 func checkNoSurplusSignatures(permission *state.Permission, signers []envelopeSigner) error {
 	if len(signers) < 2 {
 		return nil
 	}
 
 	var total int64
-	lightest := signers[0].key.Weight
 	for _, signer := range signers {
 		total += signer.key.Weight
-		lightest = min(lightest, signer.key.Weight)
 	}
 
-	if total-lightest >= permission.Threshold {
-		return fmt.Errorf("%w: weight %d without the lightest signer (%d) still reaches the threshold %d",
-			ErrSurplusSignatures, total-lightest, lightest, permission.Threshold)
+	for _, signer := range signers {
+		if total-signer.key.Weight >= permission.Threshold {
+			return fmt.Errorf("%w: weight %d without a signer of weight %d still reaches the threshold %d",
+				ErrSurplusSignatures, total-signer.key.Weight, signer.key.Weight, permission.Threshold)
+		}
 	}
 
 	return nil

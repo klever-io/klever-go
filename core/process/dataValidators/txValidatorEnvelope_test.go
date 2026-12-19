@@ -67,11 +67,13 @@ func TestTxValidator_SignatureEnvelope(t *testing.T) {
 	wrongSize := entry(second, secondKey)
 	wrongSize.Signature = wrongSize.Signature[:63]
 
+	// thresholds of zero exist in permissions written before FixAuditChangesV3
+	zero, one := int64(0), int64(1)
 	scenarios := []struct {
 		name            string
 		pq              bool
 		secondAlgorithm keyid.Algorithm
-		threshold       int64 // 2 when unset
+		threshold       *int64 // 2 when nil
 		legacy          [][]byte
 		envelope        []*transaction.TxSignature
 		wantErr         error
@@ -85,9 +87,12 @@ func TestTxValidator_SignatureEnvelope(t *testing.T) {
 		{name: "wrong algorithm", pq: true, envelope: []*transaction.TxSignature{entry(first, firstKey), wrongAlgorithm}, wantErr: process.ErrSignatureAlgorithmNotEnabled},
 		{name: "wrong size", pq: true, envelope: []*transaction.TxSignature{entry(first, firstKey), wrongSize}, wantErr: common.ErrInvalidSignatureLength},
 		{name: "below threshold", pq: true, envelope: []*transaction.TxSignature{entry(first, firstKey)}, wantErr: common.ErrSignatureThreshold},
-		{name: "a signature the threshold doesn't need", pq: true, threshold: 1, envelope: []*transaction.TxSignature{entry(first, firstKey), entry(second, secondKey)},
+		{name: "a signature the threshold doesn't need", pq: true, threshold: &one, envelope: []*transaction.TxSignature{entry(first, firstKey), entry(second, secondKey)},
 			wantErr: process.ErrSurplusSignatures},
-		{name: "a signature the threshold doesn't need, legacy", pq: true, threshold: 1, legacy: [][]byte{sign(firstKey), sign(secondKey)}},
+		{name: "a signature the threshold doesn't need, legacy", pq: true, threshold: &one, legacy: [][]byte{sign(firstKey), sign(secondKey)}},
+		{name: "threshold 0, one signature", pq: true, threshold: &zero, envelope: []*transaction.TxSignature{entry(first, firstKey)}},
+		{name: "threshold 0, two signatures", pq: true, threshold: &zero, envelope: []*transaction.TxSignature{entry(first, firstKey), entry(second, secondKey)},
+			wantErr: process.ErrSurplusSignatures},
 		{name: "signer registered under another algorithm, envelope", pq: true, secondAlgorithm: keyid.MLDSA44,
 			envelope: []*transaction.TxSignature{entry(first, firstKey), entry(second, secondKey)}, wantErr: common.ErrInvalidSignature},
 		{name: "signer registered under another algorithm, legacy", pq: true, secondAlgorithm: keyid.MLDSA44,
@@ -104,9 +109,9 @@ func TestTxValidator_SignatureEnvelope(t *testing.T) {
 			accounts := &mock.AccountsStub{
 				GetExistingAccountCalled: func(address []byte) (state.AccountHandler, error) {
 					acc, _ := state.NewUserAccount(address)
-					threshold := scenario.threshold
-					if threshold == 0 {
-						threshold = 2
+					threshold := int64(2)
+					if scenario.threshold != nil {
+						threshold = *scenario.threshold
 					}
 					acc.Permissions = []*state.Permission{{
 						Type:      state.Permission_Owner,
