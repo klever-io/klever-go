@@ -1,0 +1,87 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const (
+	keyIDVectorsPath = "../../crypto/signing/keyid/testdata/keyid_vectors.json"
+	mldsaVectorsPath = "../../crypto/signing/keyid/testdata/mldsa44_signature_vectors.json"
+)
+
+// TestGenerate_MatchesCommittedFile keeps the committed vectors in step with the generator,
+// so a hand edit to the file (or a generator change) can't go unnoticed.
+func TestGenerate_MatchesCommittedFile(t *testing.T) {
+	t.Parallel()
+
+	want, err := os.ReadFile(mldsaVectorsPath)
+	require.NoError(t, err)
+
+	got, err := generate(keyIDVectorsPath, want)
+	require.NoError(t, err)
+	assert.Equal(t, string(want), string(got))
+}
+
+func TestGenerate_MakesARandomizedRowWhenThereIsNone(t *testing.T) {
+	t.Parallel()
+
+	first, err := generate(keyIDVectorsPath, nil)
+	require.NoError(t, err)
+
+	var f file
+	require.NoError(t, json.Unmarshal(first, &f))
+	require.Len(t, f.Randomized, 1)
+	assert.Equal(t, randomizedRow, f.Randomized[0].Name)
+
+	again, err := generate(keyIDVectorsPath, first)
+	require.NoError(t, err)
+	assert.Equal(t, string(first), string(again), "a rerun keeps the randomized row")
+}
+
+func TestGenerate_RejectsBadInput(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(p, []byte(body), 0o600))
+		return p
+	}
+	_, err := generate(filepath.Join(dir, "missing.json"), nil)
+	assert.Error(t, err, "missing file")
+
+	_, err = generate(write("bad.json", "{"), nil)
+	assert.Error(t, err, "malformed JSON")
+
+	_, err = generate(write("empty.json", `{"vectors":[]}`), nil)
+	assert.ErrorContains(t, err, "is required")
+
+	_, err = generate(write("wrongalg.json", `{"vectors":[{"name":"`+seedRows[0]+`","algorithm":2}]}`), nil)
+	assert.ErrorContains(t, err, "is not ML-DSA-44")
+
+	_, err = generate(write("badseed.json", `{"vectors":[{"name":"`+seedRows[0]+`","algorithm":1,"seed":"zz"}]}`), nil)
+	assert.ErrorContains(t, err, "seed")
+
+	_, err = generate(write("shortseed.json", `{"vectors":[{"name":"`+seedRows[0]+`","algorithm":1,"seed":"00"}]}`), nil)
+	assert.ErrorContains(t, err, "seed")
+
+	_, err = generate(write("otherpk.json", `{"vectors":[{"name":"`+seedRows[0]+`","algorithm":1,"seed":"`+
+		strings.Repeat("00", 32)+`","publicKey":"00"}]}`), nil)
+	assert.ErrorContains(t, err, "does not generate the listed public key")
+
+	_, err = generate(keyIDVectorsPath, []byte("{"))
+	assert.ErrorContains(t, err, "existing vectors")
+
+	_, err = generate(keyIDVectorsPath, []byte(`{"randomized":[{"name":"`+randomizedRow+`","signature":"zz"}]}`))
+	assert.ErrorContains(t, err, "existing randomized row")
+
+	_, err = generate(keyIDVectorsPath, []byte(`{"randomized":[{"name":"`+randomizedRow+`","signature":"00"}]}`))
+	assert.ErrorContains(t, err, "existing randomized row", "a stored signature that no longer verifies")
+}

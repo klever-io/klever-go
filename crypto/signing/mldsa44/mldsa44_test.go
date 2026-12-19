@@ -1,0 +1,136 @@
+package mldsa44_test
+
+import (
+	"crypto/mldsa"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"testing"
+
+	"github.com/klever-io/klever-go/crypto/signing/keyid"
+	"github.com/klever-io/klever-go/crypto/signing/mldsa44"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const vectorsPath = "../keyid/testdata/mldsa44_signature_vectors.json"
+
+type vector struct {
+	Name      string `json:"name"`
+	PublicKey string `json:"publicKey"`
+	Message   string `json:"message"`
+	Signature string `json:"signature"`
+	Error     string `json:"error"`
+}
+
+type vectorFile struct {
+	Algorithm  uint32   `json:"algorithm"`
+	Context    string   `json:"context"`
+	Valid      []vector `json:"valid"`
+	Randomized []vector `json:"randomized"`
+	Invalid    []vector `json:"invalid"`
+}
+
+func loadVectors(t *testing.T) vectorFile {
+	t.Helper()
+
+	data, err := os.ReadFile(vectorsPath)
+	require.NoError(t, err)
+	var f vectorFile
+	require.NoError(t, json.Unmarshal(data, &f))
+	return f
+}
+
+func decode(t *testing.T, s string) []byte {
+	t.Helper()
+
+	b, err := hex.DecodeString(s)
+	require.NoError(t, err)
+	return b
+}
+
+func TestSizes_MatchTheStandardLibraryAndTheKeyIDRegistry(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, mldsa.MLDSA44().PublicKeySize(), mldsa44.PublicKeySize)
+	assert.Equal(t, mldsa.MLDSA44().SignatureSize(), mldsa44.SignatureSize)
+
+	size, ok := keyid.MLDSA44.PublicKeySize()
+	require.True(t, ok)
+	assert.Equal(t, size, mldsa44.PublicKeySize)
+}
+
+func TestVerify_SharedVectors(t *testing.T) {
+	t.Parallel()
+
+	f := loadVectors(t)
+	require.Equal(t, uint32(keyid.MLDSA44), f.Algorithm)
+	require.Equal(t, mldsa44.Context, f.Context)
+	require.NotEmpty(t, f.Valid)
+	require.NotEmpty(t, f.Randomized)
+	require.NotEmpty(t, f.Invalid)
+
+	for _, v := range append(append([]vector{}, f.Valid...), f.Randomized...) {
+		t.Run(v.Name, func(t *testing.T) {
+			t.Parallel()
+			assert.NoError(t, mldsa44.Verify(decode(t, v.PublicKey), decode(t, v.Message), decode(t, v.Signature)))
+		})
+	}
+
+	wantErr := map[string]error{
+		"invalid_signature":  mldsa44.ErrInvalidSignature,
+		"invalid_public_key": mldsa44.ErrInvalidPublicKey,
+	}
+	for _, v := range f.Invalid {
+		t.Run(v.Name, func(t *testing.T) {
+			t.Parallel()
+			want, ok := wantErr[v.Error]
+			require.True(t, ok, "unknown error class %q", v.Error)
+			assert.ErrorIs(t, mldsa44.Verify(decode(t, v.PublicKey), decode(t, v.Message), decode(t, v.Signature)), want)
+		})
+	}
+}
+
+func TestVerify_FreshKey(t *testing.T) {
+	t.Parallel()
+
+	key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	require.NoError(t, err)
+	publicKey := key.PublicKey().Bytes()
+	txHash := make([]byte, 32)
+
+	signature, err := key.Sign(nil, txHash, &mldsa.Options{Context: mldsa44.Context})
+	require.NoError(t, err)
+	assert.NoError(t, mldsa44.Verify(publicKey, txHash, signature))
+
+	t.Run("without the context", func(t *testing.T) {
+		t.Parallel()
+		withoutContext, err := key.Sign(nil, txHash, nil)
+		require.NoError(t, err)
+		assert.ErrorIs(t, mldsa44.Verify(publicKey, txHash, withoutContext), mldsa44.ErrInvalidSignature)
+	})
+	t.Run("another message", func(t *testing.T) {
+		t.Parallel()
+		assert.ErrorIs(t, mldsa44.Verify(publicKey, []byte("another hash"), signature), mldsa44.ErrInvalidSignature)
+	})
+	t.Run("no public key", func(t *testing.T) {
+		t.Parallel()
+		assert.ErrorIs(t, mldsa44.Verify(nil, txHash, signature), mldsa44.ErrInvalidPublicKey)
+	})
+	t.Run("no signature", func(t *testing.T) {
+		t.Parallel()
+		assert.ErrorIs(t, mldsa44.Verify(publicKey, txHash, nil), mldsa44.ErrInvalidSignature)
+	})
+}
+
+func ExampleVerify() {
+	key, _ := mldsa.NewPrivateKey(mldsa.MLDSA44(), make([]byte, mldsa.PrivateKeySize))
+	txHash := make([]byte, 32)
+
+	// wallets sign the transaction hash as is, with the context string
+	signature, _ := key.SignDeterministic(txHash, &mldsa.Options{Context: mldsa44.Context})
+
+	fmt.Println(mldsa44.Verify(key.PublicKey().Bytes(), txHash, signature))
+	// Output: <nil>
+}
