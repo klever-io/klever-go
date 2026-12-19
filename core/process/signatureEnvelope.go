@@ -253,8 +253,14 @@ func envelopeSigners(permission *state.Permission, envelope []*transaction.TxSig
 // checkNoSurplusSignatures refuses an envelope that still reaches the threshold without one of its
 // signers. Dropping the lightest signer keeps the most weight, so it is the only one to test. The
 // rule bounds an envelope, and the fee per signature, to what the threshold needs, and it runs
-// before any signature is verified.
+// before any signature is verified. One signature is never surplus: an envelope can't be empty.
+// That matters for permissions written before FixAuditChangesV3, which may hold a threshold or
+// weights of zero or below.
 func checkNoSurplusSignatures(permission *state.Permission, signers []envelopeSigner) error {
+	if len(signers) < 2 {
+		return nil
+	}
+
 	var total int64
 	lightest := signers[0].key.Weight
 	for _, signer := range signers {

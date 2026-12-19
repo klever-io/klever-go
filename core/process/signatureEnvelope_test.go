@@ -281,6 +281,10 @@ func TestVerifyPermissionEnvelope_RefusesSurplusSignatures(t *testing.T) {
 		{name: "a zero-weight signer adds nothing", permission: permission(1, 1, 0), signers: []permissionSigner{first, second}, wantErr: process.ErrSurplusSignatures},
 		{name: "below the threshold is left to the threshold check", permission: permission(3, 1, 1, 1), signers: []permissionSigner{first, second}, wantWeight: 2},
 		{name: "every signature needed past the threshold", permission: permission(3, 2, 2, 2), signers: []permissionSigner{first, second}, wantWeight: 4},
+		// permissions written before FixAuditChangesV3 may hold a threshold of zero or below
+		{name: "threshold 0, one signature", permission: permission(0, 1, 1), signers: []permissionSigner{first}, wantWeight: 1},
+		{name: "threshold 0, two signatures", permission: permission(0, 1, 1), signers: []permissionSigner{first, second}, wantErr: process.ErrSurplusSignatures},
+		{name: "one zero-weight signature is left to the threshold check", permission: permission(1, 0), signers: []permissionSigner{first}, wantWeight: 0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
