@@ -3308,8 +3308,13 @@ type AccKey struct {
 	Weight  int64                  `protobuf:"varint,2,opt,name=weight,proto3" json:"weight,omitempty"`
 	// algorithm and publicKey register a non-ed25519 signer (PQSignaturesV1). For ed25519,
 	// the zero value, address is the public key and publicKey stays empty, as before.
-	Algorithm     SignatureAlgorithm `protobuf:"varint,3,opt,name=algorithm,proto3,enum=proto.SignatureAlgorithm" json:"algorithm,omitempty"`
-	PublicKey     []byte             `protobuf:"bytes,4,opt,name=publicKey,proto3" json:"publicKey,omitempty"`
+	Algorithm SignatureAlgorithm `protobuf:"varint,3,opt,name=algorithm,proto3,enum=proto.SignatureAlgorithm" json:"algorithm,omitempty"`
+	PublicKey []byte             `protobuf:"bytes,4,opt,name=publicKey,proto3" json:"publicKey,omitempty"`
+	// proof is the new key's proof of possession: its signature over
+	// keyid.PossessionMessage(address), with the transaction context. It is required
+	// when the update adds a non-ed25519 key the account doesn't already store, and is
+	// never stored (PQSignaturesV1).
+	Proof         []byte `protobuf:"bytes,5,opt,name=proof,proto3" json:"proof,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3368,6 +3373,13 @@ func (x *AccKey) GetAlgorithm() SignatureAlgorithm {
 func (x *AccKey) GetPublicKey() []byte {
 	if x != nil {
 		return x.PublicKey
+	}
+	return nil
+}
+
+func (x *AccKey) GetProof() []byte {
+	if x != nil {
+		return x.Proof
 	}
 	return nil
 }
@@ -4005,12 +4017,13 @@ const file_contracts_proto_rawDesc = "" +
 	"\rMarketplaceID\x18\x01 \x01(\fR\rmarketplaceId\x12\x12\n" +
 	"\x04Name\x18\x02 \x01(\fR\x04name\x122\n" +
 	"\x0fReferralAddress\x18\x03 \x01(\fR\x19referralAddress,omitempty\x128\n" +
-	"\x12ReferralPercentage\x18\x04 \x01(\rR\x1creferralPercentage,omitempty\"\x91\x01\n" +
+	"\x12ReferralPercentage\x18\x04 \x01(\rR\x1creferralPercentage,omitempty\"\xa7\x01\n" +
 	"\x06AccKey\x12\x18\n" +
 	"\aaddress\x18\x01 \x01(\fR\aaddress\x12\x16\n" +
 	"\x06weight\x18\x02 \x01(\x03R\x06weight\x127\n" +
 	"\talgorithm\x18\x03 \x01(\x0e2\x19.proto.SignatureAlgorithmR\talgorithm\x12\x1c\n" +
-	"\tpublicKey\x18\x04 \x01(\fR\tpublicKey\"\x84\x02\n" +
+	"\tpublicKey\x18\x04 \x01(\fR\tpublicKey\x12\x14\n" +
+	"\x05proof\x18\x05 \x01(\fR\x05proof\"\x84\x02\n" +
 	"\rAccPermission\x12:\n" +
 	"\x04Type\x18\x02 \x01(\x0e2&.proto.AccPermission.AccPermissionTypeR\x04type\x12&\n" +
 	"\x0ePermissionName\x18\x03 \x01(\tR\x0epermissionName\x12\x1c\n" +

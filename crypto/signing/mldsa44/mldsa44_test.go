@@ -21,7 +21,7 @@ const vectorsPath = "../keyid/testdata/mldsa44_signature_vectors.json"
 // the generator test keeps the randomized row as it finds it. After regenerating the file on
 // purpose, run the CIRCL checks (cd cmd/sigbench && go test -run MLDSA44Vectors .) and update
 // this value in the same change.
-const vectorFileSHA256 = "476f825855ebe65ec3bea433a1ebe5dd15137981d23c1e6b9331c388abcdd6ab"
+const vectorFileSHA256 = "e477c9b50dc5151a47867d7f52479d239d5ff4ef5aeefb4652442f7129ad656b"
 
 func TestVerify_VectorFileIsPinned(t *testing.T) {
 	t.Parallel()
@@ -36,6 +36,7 @@ func TestVerify_VectorFileIsPinned(t *testing.T) {
 
 type vector struct {
 	Name      string `json:"name"`
+	KeyID     string `json:"keyId"`
 	PublicKey string `json:"publicKey"`
 	Message   string `json:"message"`
 	Signature string `json:"signature"`
@@ -48,6 +49,8 @@ type vectorFile struct {
 	Valid      []vector `json:"valid"`
 	Randomized []vector `json:"randomized"`
 	Invalid    []vector `json:"invalid"`
+	Possession []vector `json:"possession"`
+	BadProofs  []vector `json:"possessionInvalid"`
 }
 
 func loadVectors(t *testing.T) vectorFile {
@@ -151,4 +154,37 @@ func ExampleVerify() {
 
 	fmt.Println(mldsa44.Verify(key.PublicKey().Bytes(), txHash, signature))
 	// Output: <nil>
+}
+
+// TestVerify_PossessionVectors checks the proof rows against the key id and possession message
+// functions, so an SDK that passes them builds AccKey.proof the way registration checks it.
+func TestVerify_PossessionVectors(t *testing.T) {
+	t.Parallel()
+
+	f := loadVectors(t)
+	require.NotEmpty(t, f.Possession)
+	require.NotEmpty(t, f.BadProofs)
+
+	for _, v := range f.Possession {
+		t.Run(v.Name, func(t *testing.T) {
+			t.Parallel()
+			public := decode(t, v.PublicKey)
+			id, err := keyid.KeyID(keyid.MLDSA44, public)
+			require.NoError(t, err)
+			assert.Equal(t, v.KeyID, hex.EncodeToString(id))
+			message, err := keyid.PossessionMessage(id)
+			require.NoError(t, err)
+			assert.Equal(t, v.Message, hex.EncodeToString(message))
+			assert.NoError(t, mldsa44.Verify(public, message, decode(t, v.Signature)))
+		})
+	}
+	for _, v := range f.BadProofs {
+		t.Run(v.Name, func(t *testing.T) {
+			t.Parallel()
+			message, err := keyid.PossessionMessage(decode(t, v.KeyID))
+			require.NoError(t, err)
+			assert.Equal(t, v.Message, hex.EncodeToString(message))
+			assert.ErrorIs(t, mldsa44.Verify(decode(t, v.PublicKey), message, decode(t, v.Signature)), mldsa44.ErrInvalidSignature)
+		})
+	}
 }

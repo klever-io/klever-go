@@ -2900,6 +2900,7 @@ func TestIsProtectedStorageKey(t *testing.T) {
 	}{
 		{"kda balance key", []byte("KDA/FAKE"), true},
 		{"klv key", []byte("KLV/anything"), true},
+		{"permission public key (KLC-2925)", []byte("KLV-PQKEY/0123456789abcdef0123456789abcdef"), true},
 		{"kfi key", []byte("KFI/anything"), true},
 		{"bare klever key", []byte("KLEVERanything"), true},
 		{"vm internal key", []byte("KLEVERVM@box"), false},
