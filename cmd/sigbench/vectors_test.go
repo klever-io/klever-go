@@ -36,6 +36,8 @@ type signatureVectors struct {
 	Valid      []signatureRow `json:"valid"`
 	Randomized []signatureRow `json:"randomized"`
 	Invalid    []signatureRow `json:"invalid"`
+	Possession []signatureRow `json:"possession"`
+	BadProofs  []signatureRow `json:"possessionInvalid"`
 }
 
 func readJSON(t *testing.T, path string, v any) {
@@ -80,12 +82,16 @@ func TestMLDSA44Vectors_VerifyWithCIRCL(t *testing.T) {
 			len(v.Valid), len(v.Randomized), len(v.Invalid))
 	}
 
-	for _, row := range append(append([]signatureRow{}, v.Valid...), v.Randomized...) {
+	if len(v.Possession) == 0 || len(v.BadProofs) == 0 {
+		t.Fatal("expected possession and possessionInvalid rows")
+	}
+
+	for _, row := range append(append(append([]signatureRow{}, v.Valid...), v.Randomized...), v.Possession...) {
 		if !circlVerify(t, row, v.Context) {
 			t.Errorf("%s: CIRCL rejects a signature the file lists as valid", row.Name)
 		}
 	}
-	for _, row := range v.Invalid {
+	for _, row := range append(append([]signatureRow{}, v.Invalid...), v.BadProofs...) {
 		if circlVerify(t, row, v.Context) {
 			t.Errorf("%s: CIRCL accepts a signature the file lists as invalid (%s)", row.Name, row.Error)
 		}

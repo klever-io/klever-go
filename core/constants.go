@@ -250,6 +250,10 @@ const MaxAccountPermission = 20
 // MaxPermissionSigners define max number of signers in one account permission role
 const MaxPermissionSigners = 10
 
+// MaxStoredPermissionKeyBytes caps the non-ed25519 public keys an account stores for its
+// permissions, counting each key once (PQSignaturesV1). It holds 24 ML-DSA-44 keys.
+const MaxStoredPermissionKeyBytes = 32 * 1024
+
 // MaxDepositKDAs define max number of kdas allowed in deposits
 const MaxDepositKDAs = 20
 

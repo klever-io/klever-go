@@ -43,6 +43,7 @@ type keyIDFile struct {
 type vector struct {
 	Name      string `json:"name"`
 	KeyIDRow  string `json:"keyIdRow,omitempty"`
+	KeyID     string `json:"keyId,omitempty"`
 	PublicKey string `json:"publicKey"`
 	Message   string `json:"message"`
 	Signature string `json:"signature"`
@@ -61,6 +62,9 @@ type file struct {
 	Randomized   []vector `json:"randomized"`
 	InvalidNote  string   `json:"invalidNote"`
 	Invalid      []vector `json:"invalid"`
+	PossessNote  string   `json:"possessionNote"`
+	Possession   []vector `json:"possession"`
+	PossessBad   []vector `json:"possessionInvalid"`
 	IndependNote string   `json:"independentCheckNote"`
 }
 
@@ -232,6 +236,67 @@ func invalidRows(keys []key) ([]vector, error) {
 	}, nil
 }
 
+// possessionRows signs each key's possession message, and makes proofs that must fail: by another
+// key, over another key's message, and without the context
+func possessionRows(keys []key) ([]vector, []vector, error) {
+	valid := make([]vector, 0, len(keys))
+	messages := make([][]byte, 0, len(keys))
+	for _, k := range keys {
+		row, message, err := possessionRow(k)
+		if err != nil {
+			return nil, nil, err
+		}
+		valid = append(valid, row)
+		messages = append(messages, message)
+	}
+
+	k, other := keys[1], keys[2]
+	byOther, err := sign(other, messages[1], mldsa44.Context)
+	if err != nil {
+		return nil, nil, err
+	}
+	otherMessage, err := sign(k, messages[2], mldsa44.Context)
+	if err != nil {
+		return nil, nil, err
+	}
+	noContext, err := sign(k, messages[1], "")
+	if err != nil {
+		return nil, nil, err
+	}
+
+	keyID := valid[1].KeyID
+	invalid := []vector{
+		possessionInvalid("proof made by another seed's key", k, keyID, messages[1], byOther),
+		possessionInvalid("proof over another key's possession message", k, keyID, messages[1], otherMessage),
+		possessionInvalid("proof signed with the empty context", k, keyID, messages[1], noContext),
+	}
+	return valid, invalid, nil
+}
+
+func possessionRow(k key) (vector, []byte, error) {
+	id, err := keyid.KeyID(keyid.MLDSA44, k.public)
+	if err != nil {
+		return vector{}, nil, err
+	}
+	message, err := keyid.PossessionMessage(id)
+	if err != nil {
+		return vector{}, nil, err
+	}
+	proof, err := sign(k, message, mldsa44.Context)
+	if err != nil {
+		return vector{}, nil, err
+	}
+	row := row("proof of possession, "+k.row, k, message, proof, "")
+	row.KeyID = hex.EncodeToString(id)
+	return row, message, nil
+}
+
+func possessionInvalid(name string, k key, keyID string, message, signature []byte) vector {
+	r := row(name, k, message, signature, errSignature)
+	r.KeyID = keyID
+	return r
+}
+
 // sha512OID is the DER encoding of SHA-512's object identifier, as HashML-DSA puts it in M'
 var sha512OID = []byte{0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03}
 
@@ -289,6 +354,10 @@ func generate(keyIDPath string, existing []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	possession, possessionBad, err := possessionRows(keys)
+	if err != nil {
+		return nil, err
+	}
 
 	f := file{
 		Description: "KleverChain ML-DSA-44 transaction signature vectors (KLC-2925). Shared by klever-go, kos-rs, " +
@@ -309,8 +378,15 @@ func generate(keyIDPath string, existing []byte) ([]byte, error) {
 			"wrong size, wrong key, HashML-DSA) or invalid_public_key (wrong size). The HashML-DSA row signs " +
 			"SHA-512 of the message (FIPS 204 Algorithm 4); a verifier must never accept it.",
 		Invalid: invalid,
+		PossessNote: "Proofs of possession, carried in AccKey.proof when an UpdateAccountPermission adds the key. " +
+			"message is keyid.PossessionMessage(keyId) = BLAKE2b-256(\"" + keyid.PossessionDomain + "\" ‖ keyId); " +
+			"the key signs it like a transaction hash, with the context above. possession rows must verify, " +
+			"possessionInvalid rows must fail as invalid_signature.",
+		Possession: possession,
+		PossessBad: possessionBad,
 		IndependNote: "Checked by hand with github.com/cloudflare/circl whenever the file changes (cmd/sigbench, " +
-			"TestMLDSA44Vectors_*): it accepts every valid and randomized row, rejects every invalid row, finds each " +
+			"TestMLDSA44Vectors_*): it accepts every valid, randomized and possession row, rejects every invalid and " +
+			"possessionInvalid row, finds each " +
 			"invalid row but the HashML-DSA one a single defect away from a good signature, and re-signs each " +
 			"deterministic row to the same bytes. Neither CIRCL nor liboqs offers HashML-DSA, so that row has no " +
 			"second-implementation check: it is made by Go's external-mu signing, whose message representative is " +

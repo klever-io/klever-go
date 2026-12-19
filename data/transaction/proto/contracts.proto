@@ -381,6 +381,11 @@ message AccKey {
     // the zero value, address is the public key and publicKey stays empty, as before.
     SignatureAlgorithm algorithm = 3 [json_name = "algorithm"];
     bytes              publicKey = 4 [json_name = "publicKey"];
+    // proof is the new key's proof of possession: its signature over
+    // keyid.PossessionMessage(address), with the transaction context. It is required
+    // when the update adds a non-ed25519 key the account doesn't already store, and is
+    // never stored (PQSignaturesV1).
+    bytes              proof     = 5 [json_name = "proof"];
 }
 
 message AccPermission {

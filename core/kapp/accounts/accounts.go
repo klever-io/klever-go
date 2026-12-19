@@ -2134,13 +2134,24 @@ func (a *accountsKapp) validateSigners(pType transaction.AccPermission_AccPermis
 		if err != nil {
 			return 0, nil, err
 		}
-		stateSigners = append(stateSigners, &state.Key{
-			Address: append([]byte{}, signer.Address...),
-			Weight:  signer.Weight,
-		})
+		stateSigners = append(stateSigners, a.stateSigner(signer))
 	}
 
 	return weightSum, stateSigners, nil
+}
+
+// stateSigner is the stored form of a signer. Before PQSignaturesV1 it keeps only address and
+// weight, as v1.7 does with fields it doesn't know; from the fork on it keeps the algorithm too.
+// The public key never goes in the leaf: it lives in the account's data trie.
+func (a *accountsKapp) stateSigner(signer *transaction.AccKey) *state.Key {
+	key := &state.Key{
+		Address: append([]byte{}, signer.Address...),
+		Weight:  signer.Weight,
+	}
+	if a.forkController.PQSignaturesV1() {
+		key.Algorithm = uint32(signerAlgorithm(signer))
+	}
+	return key
 }
 
 func (a *accountsKapp) accumulateSignerWeight(weightSum, weight int64) (int64, error) {
@@ -2273,8 +2284,19 @@ func (a *accountsKapp) UpdatePermission(authorizer []byte, target []byte, tc *tr
 		permissions = append(permissions, a.createDefaultOwnerPermission(ownerAcc, len(permissions)))
 	}
 
+	// Check the non-ed25519 keys before anything changes
+	keyPlan, err := a.planUpdatePermissionKeys(ownerAcc, tc)
+	if err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidPermissionSigs, err.Error())
+		return transaction.Transaction_ParameterInvalid, err
+	}
+
 	// Update account permissions
 	ownerAcc.SetPermissions(permissions)
+
+	if err := keyPlan.apply(ownerAcc); err != nil {
+		return transaction.Transaction_SaveAccountError, err
+	}
 
 	if err := a.accountsCacher.UpdateUser(ownerAcc); err != nil {
 		return transaction.Transaction_SaveAccountError, err
