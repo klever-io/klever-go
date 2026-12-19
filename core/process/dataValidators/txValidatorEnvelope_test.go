@@ -84,6 +84,8 @@ func TestTxValidator_SignatureEnvelope(t *testing.T) {
 		{name: "wrong algorithm", pq: true, envelope: []*transaction.TxSignature{entry(first, firstKey), wrongAlgorithm}, wantErr: process.ErrSignatureAlgorithmNotEnabled},
 		{name: "wrong size", pq: true, envelope: []*transaction.TxSignature{entry(first, firstKey), wrongSize}, wantErr: common.ErrInvalidSignatureLength},
 		{name: "below threshold", pq: true, envelope: []*transaction.TxSignature{entry(first, firstKey)}, wantErr: common.ErrSignatureThreshold},
+		{name: "signer registered under another algorithm, envelope", pq: true, secondAlgorithm: keyid.MLDSA44,
+			envelope: []*transaction.TxSignature{entry(first, firstKey), entry(second, secondKey)}, wantErr: common.ErrInvalidSignature},
 		{name: "signer registered under another algorithm, legacy", pq: true, secondAlgorithm: keyid.MLDSA44,
 			legacy: [][]byte{sign(firstKey), sign(secondKey)}, wantErr: common.ErrInvalidSignature},
 	}

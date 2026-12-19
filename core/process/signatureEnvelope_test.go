@@ -301,3 +301,12 @@ func ExampleVerifyPermissionEnvelope() {
 	fmt.Println(weight, err)
 	// Output: 1 <nil>
 }
+
+func TestEnvelopeAlgorithms_AreRegistered(t *testing.T) {
+	t.Parallel()
+
+	for _, alg := range process.EnabledEnvelopeAlgorithms() {
+		assert.True(t, alg.IsKnown(), "%s is enabled in the envelope but not in the keyid registry", alg)
+	}
+	assert.Equal(t, []keyid.Algorithm{keyid.Ed25519}, process.EnabledEnvelopeAlgorithms(), "KLC-2923 enables ed25519 only")
+}
