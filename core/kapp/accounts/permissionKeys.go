@@ -18,9 +18,10 @@ import (
 //
 // The account leaf keeps each signer as Key{Address = key id, Weight, Algorithm}. The public
 // key lives once per account in the account's data trie, under pqKeyPrefix ‖ key id, for as
-// long as any permission lists it. An update carries a key's bytes and its proof of
-// possession only when it adds the key: the first listing of a key the account doesn't
-// store carries both, and every other listing names the key by its id alone.
+// long as any permission lists it. An update that adds a key carries its bytes and its proof
+// of possession on one of the key's listings; every other listing names the key by its id
+// alone. A stored key may be resent the same way: it is checked and not written again.
+// A stored key keeps its algorithm for as long as it is stored.
 
 // pqKeyPrefix starts with the protected "KLV" prefix, so no contract can write under it
 var pqKeyPrefix = []byte(kapps.ProtectedKLVKeyPrefix + "-PQKEY" + kapps.Sp)
@@ -30,13 +31,13 @@ var (
 	ErrSignerAlgorithmNotEnabled = errors.New("signer algorithm not enabled")
 	// ErrSignerAlgorithmMismatch signals one key id listed under two algorithms
 	ErrSignerAlgorithmMismatch = errors.New("signer listed under two algorithms")
-	// ErrUnexpectedSignerKeyBytes signals a public key or proof where the key must be named by id only
+	// ErrUnexpectedSignerKeyBytes signals a public key or proof on an ed25519 signer, or on a second listing of a key
 	ErrUnexpectedSignerKeyBytes = errors.New("unexpected signer public key or proof")
 	// ErrInvalidSignerPublicKey signals a new key whose bytes are missing, the wrong size, or not its key id
 	ErrInvalidSignerPublicKey = errors.New("invalid signer public key")
 	// ErrPermissionKeysTooLarge signals stored permission keys above core.MaxStoredPermissionKeyBytes
 	ErrPermissionKeysTooLarge = errors.New("stored permission keys too large")
-	// ErrInvalidSignerProof signals a new key whose proof of possession doesn't verify
+	// ErrInvalidSignerProof signals carried key bytes whose proof of possession doesn't verify
 	ErrInvalidSignerProof = errors.New("invalid signer proof of possession")
 )
 
@@ -63,19 +64,23 @@ func (a *accountsKapp) signerAlgorithmEnabled(alg keyid.Algorithm) bool {
 	}
 }
 
-// newPermissionKey is a key an update adds, with the proof to check once every cheaper rule passed
-type newPermissionKey struct {
+// listedKey is a key whose bytes an update carries, with the proof to check once every cheaper
+// rule passed. A key the account already stores is checked the same way but not written again.
+type listedKey struct {
 	keyID     []byte
 	algorithm keyid.Algorithm
 	publicKey []byte
 	proof     []byte
+	stored    bool
 }
 
 // permissionKeyPlan is the data-trie change an update makes, built before anything is written
 type permissionKeyPlan struct {
 	stored     map[string]keyid.Algorithm // non-ed25519 keys the account holds today
 	listed     map[string]keyid.Algorithm // every signer the update lists, by address
-	added      []newPermissionKey
+	order      [][]byte                   // non-ed25519 addresses in the order first listed
+	withBytes  map[string]bool            // keys whose bytes the update carries
+	carried    []listedKey
 	removed    [][]byte
 	storedSize int // bytes of the non-ed25519 keys held after the update
 }
@@ -104,12 +109,15 @@ func storedPermissionKeys(permissions []*state.Permission) map[string]keyid.Algo
 }
 
 // planPermissionKeys checks every signer of an update against the keys the account stores
-// and returns the data-trie change, without writing anything. The checks run cheapest
-// first: algorithm, sizes and key ids, then the storage cap, then the proofs.
+// and returns the data-trie change, without writing anything. The checks run in phases,
+// cheapest first: each signer's algorithm, sizes and key id in listing order, then new keys
+// without bytes in listing order, then the storage cap, then the proofs. Every node reports
+// the same error, since receipts carry its text.
 func (a *accountsKapp) planPermissionKeys(current []*state.Permission, update []*transaction.AccPermission) (*permissionKeyPlan, error) {
 	plan := &permissionKeyPlan{
-		stored: storedPermissionKeys(current),
-		listed: make(map[string]keyid.Algorithm),
+		stored:    storedPermissionKeys(current),
+		listed:    make(map[string]keyid.Algorithm),
+		withBytes: make(map[string]bool),
 	}
 
 	for _, p := range update {
@@ -120,13 +128,16 @@ func (a *accountsKapp) planPermissionKeys(current []*state.Permission, update []
 		}
 	}
 
+	if err := plan.checkNewKeysCarryBytes(); err != nil {
+		return nil, err
+	}
 	plan.removed = droppedPermissionKeys(plan.stored, plan.listed)
 	if plan.storedSize > core.MaxStoredPermissionKeyBytes {
 		return nil, fmt.Errorf("%w: %d bytes, the limit is %d",
 			ErrPermissionKeysTooLarge, plan.storedSize, core.MaxStoredPermissionKeyBytes)
 	}
 
-	for _, key := range plan.added {
+	for _, key := range plan.carried {
 		if err := verifyPossession(key); err != nil {
 			return nil, err
 		}
@@ -144,52 +155,44 @@ func (a *accountsKapp) planSigner(plan *permissionKeyPlan, signer *transaction.A
 	if alg != keyid.Ed25519 && !a.signerAlgorithmEnabled(alg) {
 		return fmt.Errorf("%w: %s", ErrSignerAlgorithmNotEnabled, alg)
 	}
-
-	if listedAlg, seen := plan.listed[address]; seen {
-		return checkRelistedSigner(listedAlg, alg, hasBytes)
+	// A stored key keeps its algorithm, so one update can't silently turn it into another kind
+	// of signer and orphan its stored bytes. Changing it takes two explicit updates: one that
+	// drops the key, then one that lists the id again.
+	if storedAlg, stored := plan.stored[address]; stored && storedAlg != alg {
+		return fmt.Errorf("%w: stored as %s, listed as %s", ErrSignerAlgorithmMismatch, storedAlg, alg)
 	}
-	plan.listed[address] = alg
+	if listedAlg, seen := plan.listed[address]; seen && listedAlg != alg {
+		return fmt.Errorf("%w: %s and %s", ErrSignerAlgorithmMismatch, listedAlg, alg)
+	}
 
 	if alg == keyid.Ed25519 {
+		plan.listed[address] = alg
 		if hasBytes {
 			return fmt.Errorf("%w: an ed25519 signer is its address", ErrUnexpectedSignerKeyBytes)
 		}
 		return nil
 	}
 
-	size, _ := alg.PublicKeySize() // enabled algorithms have a pinned size
-	plan.storedSize += size
-
-	if storedAlg, stored := plan.stored[address]; stored {
-		return checkStoredSigner(storedAlg, alg, hasBytes)
+	if _, seen := plan.listed[address]; !seen {
+		plan.listed[address] = alg
+		plan.order = append(plan.order, signer.GetAddress())
+		size, _ := alg.PublicKeySize() // enabled algorithms have a pinned size
+		plan.storedSize += size
 	}
-	return planNewKey(plan, alg, signer)
+	if !hasBytes {
+		return nil
+	}
+	return plan.planKeyBytes(alg, signer)
 }
 
-// checkRelistedSigner checks a signer the update already listed in another permission
-func checkRelistedSigner(listedAlg, alg keyid.Algorithm, hasBytes bool) error {
-	if listedAlg != alg {
-		return fmt.Errorf("%w: %s and %s", ErrSignerAlgorithmMismatch, listedAlg, alg)
+// planKeyBytes checks the bytes an update carries for a key, at most once per update
+func (plan *permissionKeyPlan) planKeyBytes(alg keyid.Algorithm, signer *transaction.AccKey) error {
+	address := string(signer.GetAddress())
+	if plan.withBytes[address] {
+		return fmt.Errorf("%w: a key's bytes appear once per update", ErrUnexpectedSignerKeyBytes)
 	}
-	if hasBytes {
-		return fmt.Errorf("%w: a key's bytes go with its first listing only", ErrUnexpectedSignerKeyBytes)
-	}
-	return nil
-}
+	plan.withBytes[address] = true
 
-// checkStoredSigner checks a non-ed25519 signer the account already stores
-func checkStoredSigner(storedAlg, alg keyid.Algorithm, hasBytes bool) error {
-	if storedAlg != alg {
-		return fmt.Errorf("%w: stored as %s, listed as %s", ErrSignerAlgorithmMismatch, storedAlg, alg)
-	}
-	if hasBytes {
-		return fmt.Errorf("%w: the account already stores this key, name it by key id", ErrUnexpectedSignerKeyBytes)
-	}
-	return nil
-}
-
-// planNewKey checks the bytes of a key the account doesn't store yet
-func planNewKey(plan *permissionKeyPlan, alg keyid.Algorithm, signer *transaction.AccKey) error {
 	id, err := keyid.KeyID(alg, signer.GetPublicKey())
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidSignerPublicKey, err)
@@ -198,17 +201,30 @@ func planNewKey(plan *permissionKeyPlan, alg keyid.Algorithm, signer *transactio
 		return fmt.Errorf("%w: the address is not the key id of the public key", ErrInvalidSignerPublicKey)
 	}
 
-	plan.added = append(plan.added, newPermissionKey{
+	_, stored := plan.stored[address]
+	plan.carried = append(plan.carried, listedKey{
 		keyID:     id,
 		algorithm: alg,
 		publicKey: bytes.Clone(signer.GetPublicKey()),
 		proof:     signer.GetProof(),
+		stored:    stored,
 	})
 	return nil
 }
 
-// verifyPossession checks a new key's signature over its possession message
-func verifyPossession(key newPermissionKey) error {
+// checkNewKeysCarryBytes refuses a key the account doesn't store when no listing carries its bytes
+func (plan *permissionKeyPlan) checkNewKeysCarryBytes() error {
+	for _, address := range plan.order {
+		_, stored := plan.stored[string(address)]
+		if !stored && !plan.withBytes[string(address)] {
+			return fmt.Errorf("%w: new key %x carries no public key", ErrInvalidSignerPublicKey, address)
+		}
+	}
+	return nil
+}
+
+// verifyPossession checks a carried key's signature over its possession message
+func verifyPossession(key listedKey) error {
 	message, err := keyid.PossessionMessage(key.keyID)
 	if err != nil {
 		return err
@@ -219,12 +235,12 @@ func verifyPossession(key newPermissionKey) error {
 	return nil
 }
 
-// droppedPermissionKeys returns, in a fixed order, the stored keys the update no longer lists
-// as non-ed25519 signers
+// droppedPermissionKeys returns, in a fixed order, the stored keys the update no longer lists.
+// A stored key can only be listed under its own algorithm, so a listed key is still held.
 func droppedPermissionKeys(stored, listed map[string]keyid.Algorithm) [][]byte {
 	dropped := make([][]byte, 0)
 	for id := range stored {
-		if alg, ok := listed[id]; !ok || alg == keyid.Ed25519 {
+		if _, ok := listed[id]; !ok {
 			dropped = append(dropped, []byte(id))
 		}
 	}
@@ -234,7 +250,10 @@ func droppedPermissionKeys(stored, listed map[string]keyid.Algorithm) [][]byte {
 
 // apply writes the plan to the account's data trie: new keys first, then removals
 func (plan *permissionKeyPlan) apply(acc state.UserAccountHandler) error {
-	for _, key := range plan.added {
+	for _, key := range plan.carried {
+		if key.stored {
+			continue // resent bytes of a stored key: checked, already there
+		}
 		if err := acc.SaveKeyValue(pqKeyStorageKey(key.keyID), key.publicKey); err != nil {
 			return err
 		}
