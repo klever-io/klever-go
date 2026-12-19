@@ -3,7 +3,7 @@
 // no compatibility before 1.0.
 module github.com/klever-io/klever-go/cmd/sigbench
 
-go 1.27
+go 1.27.5
 
 require (
 	// falcon.round3/fndsa is go-fn-dsa v0.2.0, whose hash id 0xFFFFFFFF is the

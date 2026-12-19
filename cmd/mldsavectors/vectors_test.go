@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/asn1"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -92,4 +93,12 @@ func TestGenerate_RejectsBadInput(t *testing.T) {
 
 	_, err = generate(keyIDVectorsPath, []byte(`{"randomized":[{"name":"`+randomizedRow+`","signature":"00"}]}`))
 	assert.ErrorContains(t, err, "existing randomized row", "a stored signature that no longer verifies")
+}
+
+func TestSHA512OID_IsTheDEREncoding(t *testing.T) {
+	t.Parallel()
+
+	want, err := asn1.Marshal(asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 3})
+	require.NoError(t, err)
+	assert.Equal(t, want, sha512OID)
 }

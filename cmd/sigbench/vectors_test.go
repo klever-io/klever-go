@@ -166,8 +166,8 @@ var repairs = map[string]func(t *testing.T, bad, good signatureRow, context stri
 	"public key one byte short (1,311 bytes)": func(_ *testing.T, bad, good signatureRow, _ string) bool {
 		return bad.PublicKey == good.PublicKey[:len(good.PublicKey)-2] && bad.Signature == good.Signature
 	},
-	// CIRCL has no HashML-DSA mode; cmd/mldsavectors proves its construction instead, by
-	// rebuilding the pure signature through the same external-mu path
+	// CIRCL has no HashML-DSA mode, so this only checks the row's shape: no second implementation
+	// confirms the signature. cmd/mldsavectors checks its external-mu path on the pure signature.
 	"HashML-DSA (SHA-512) signature, same key, message and context": func(_ *testing.T, bad, good signatureRow, _ string) bool {
 		return bad.PublicKey == good.PublicKey && bad.Message == good.Message && bad.Signature != good.Signature
 	},
