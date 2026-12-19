@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/mldsa"
+	"crypto/sha3"
+	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -58,7 +61,6 @@ type file struct {
 	Randomized   []vector `json:"randomized"`
 	InvalidNote  string   `json:"invalidNote"`
 	Invalid      []vector `json:"invalid"`
-	PendingNote  string   `json:"pendingNote"`
 	IndependNote string   `json:"independentCheckNote"`
 }
 
@@ -157,7 +159,7 @@ func validRows(keys []key) ([]vector, error) {
 }
 
 // randomizedRows keeps the randomized signature already published, after checking that it
-// still verifies, or makes one when there is none
+// still verifies. It makes one only when there is no existing file.
 func randomizedRows(k key, existing []byte) ([]vector, error) {
 	message := messages[1]
 	if len(existing) > 0 {
@@ -178,6 +180,7 @@ func randomizedRows(k key, existing []byte) ([]vector, error) {
 			}
 			return []vector{row(randomizedRow, k, message, signature, "")}, nil
 		}
+		return nil, fmt.Errorf("existing vectors have no row %q: published rows are append-only", randomizedRow)
 	}
 
 	signature, err := k.private.Sign(nil, message, &mldsa.Options{Context: mldsa44.Context})
@@ -211,6 +214,11 @@ func invalidRows(keys []key) ([]vector, error) {
 
 	shortKey := key{row: k.row, public: k.public[:mldsa44.PublicKeySize-1]}
 
+	preHashed, err := signHashMLDSA(k, message, mldsa44.Context, good)
+	if err != nil {
+		return nil, err
+	}
+
 	return []vector{
 		row("signed with the empty context", k, message, noContext, errSignature),
 		row("signed with another context (\"klever-tx-v2\")", k, message, otherContext, errSignature),
@@ -220,7 +228,45 @@ func invalidRows(keys []key) ([]vector, error) {
 		row("signature one byte long (2,421 bytes)", k, message, append(bytes.Clone(good), 0), errSignature),
 		row("verified against another seed's public key", other, message, good, errSignature),
 		row("public key one byte short (1,311 bytes)", shortKey, message, good, errPublicKey),
+		row("HashML-DSA (SHA-512) signature, same key, message and context", k, message, preHashed, errSignature),
 	}, nil
+}
+
+// sha512OID is the DER encoding of SHA-512's object identifier, as HashML-DSA puts it in M'
+var sha512OID = []byte{0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03}
+
+// externalMu is FIPS 204's message representative mu = SHAKE256(SHAKE256(pk, 64) || M', 64)
+func externalMu(publicKey, mPrime []byte) []byte {
+	h := sha3.NewSHAKE256()
+	_, _ = h.Write(sha3.SumSHAKE256(publicKey, 64))
+	_, _ = h.Write(mPrime)
+	mu := make([]byte, 64)
+	_, _ = h.Read(mu)
+	return mu
+}
+
+// signHashMLDSA makes a deterministic HashML-DSA signature with SHA-512 (FIPS 204 Algorithm 4),
+// through crypto/mldsa's external-mu signing. To show the mu is built right, it first rebuilds the
+// pure signature, M' = 0 || len(ctx) || ctx || M, and checks it matches pure.
+func signHashMLDSA(k key, message []byte, context string, pure []byte) ([]byte, error) {
+	if len(context) > 255 {
+		return nil, fmt.Errorf("context is %d bytes, FIPS 204 allows 255", len(context))
+	}
+	header := []byte{0, byte(len(context))} //nolint:gosec // G115: bounded to 255 just above
+	header = append(header, context...)
+
+	rebuilt, err := k.private.SignDeterministic(externalMu(k.public, append(bytes.Clone(header), message...)), crypto.MLDSAMu)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(rebuilt, pure) {
+		return nil, fmt.Errorf("external mu does not reproduce the pure signature")
+	}
+
+	digest := sha512.Sum512(message)
+	header[0] = 1
+	mPrime := append(append(header, sha512OID...), digest[:]...)
+	return k.private.SignDeterministic(externalMu(k.public, mPrime), crypto.MLDSAMu)
 }
 
 // generate builds the vectors from the key id vectors at keyIDPath. existing is the file being
@@ -260,13 +306,13 @@ func generate(keyIDPath string, existing []byte) ([]byte, error) {
 		RandomNote: "A hedged (randomized) signature. Signers needn't reproduce it; verifiers must accept it.",
 		Randomized: randomized,
 		InvalidNote: "Each must fail. error is the class: invalid_signature (wrong context, altered bytes, " +
-			"wrong size, wrong key) or invalid_public_key (wrong size).",
+			"wrong size, wrong key, HashML-DSA) or invalid_public_key (wrong size). The HashML-DSA row signs " +
+			"SHA-512 of the message (FIPS 204 Algorithm 4); a verifier must never accept it.",
 		Invalid: invalid,
-		PendingNote: "No HashML-DSA row: Go's crypto/mldsa can't make one. A verifier must never accept HashML-DSA, " +
-			"because it signs a different message representative.",
-		IndependNote: "Checked with github.com/cloudflare/circl in cmd/sigbench: it accepts every valid and " +
-			"randomized row, rejects every invalid row, and re-signs each deterministic row to the same bytes " +
-			"(TestMLDSA44Vectors_VerifyWithCIRCL, TestMLDSA44Vectors_CIRCLSignsTheSameBytes).",
+		IndependNote: "Checked by hand with github.com/cloudflare/circl whenever the file changes (cmd/sigbench, " +
+			"TestMLDSA44Vectors_*): it accepts every valid and randomized row, rejects every invalid row, finds each " +
+			"invalid row one defect away from a good signature, and re-signs each deterministic row to the same bytes. " +
+			"crypto/signing/mldsa44 pins the file's SHA-256, so a change can't land unnoticed.",
 	}
 
 	out, err := json.MarshalIndent(f, "", "  ")
