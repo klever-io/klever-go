@@ -45,16 +45,15 @@ func TestSignatureAlgorithm_PinnedToKeyIDRegistry(t *testing.T) {
 	t.Run("every keyid id has an enum value", func(t *testing.T) {
 		t.Parallel()
 
-		known := 0
-		for id := uint32(0); id <= math.MaxUint8; id++ {
-			if !keyid.Algorithm(id).IsKnown() {
-				continue
-			}
-			known++
-			_, ok := transaction.SignatureAlgorithm_name[int32(id)]
-			require.True(t, ok, "keyid %s (%d) has no SignatureAlgorithm value", keyid.Algorithm(id), id)
+		// iterate the registry itself: keyid.Algorithm is a uint32, so scanning a range of ids
+		// could miss one registered outside it
+		known := keyid.Known()
+		for _, alg := range known {
+			require.LessOrEqual(t, uint32(alg), uint32(math.MaxInt32), "keyid %s (%d) does not fit the proto enum", alg, uint32(alg))
+			_, ok := transaction.SignatureAlgorithm_name[int32(alg)] // #nosec G115 -- checked above
+			require.True(t, ok, "keyid %s (%d) has no SignatureAlgorithm value", alg, uint32(alg))
 		}
-		require.Equal(t, len(signatureAlgorithmPins), known)
+		require.Len(t, known, len(signatureAlgorithmPins))
 	})
 }
 
