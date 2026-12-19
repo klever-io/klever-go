@@ -77,8 +77,9 @@ func NewFileLogging(workingDir string, defaultLogsPath string, logFilePrefix str
 		MaxBackups:        defaultMaxBackups,
 		MaxFileSize:       defaultFileSize,
 	}
-	// maxBackups only arrives with SetFileRotation, so do not prune with the default here
-	fl.openLogFile()
+	// prune with the default first: SetFileRotation may never run if startup fails before it,
+	// and a restart loop would then add one file per restart; it trims further to the configured value
+	fl.recreateLogFile()
 
 	//we need this function as to call file.Close() when the code panics and the defer func associated
 	//with the file pointer in the main func will never be reached
@@ -162,8 +163,26 @@ func (fl *fileLogging) checkAndRemove(keep int) error {
 		return nil
 	}
 
+	// file names carry local wall-clock time, so after a clock step back the file being written
+	// can sort older than files from a previous run: never remove it, but count it as kept
+	current := fl.currentFileName()
+	removable := make([]logInfo, 0, len(files))
+	for _, file := range files {
+		if file.name == current {
+			keep--
+			continue
+		}
+		removable = append(removable, file)
+	}
+	if keep < 0 {
+		keep = 0
+	}
+	if len(removable) <= keep {
+		return nil
+	}
+
 	// files are sorted newest first
-	for _, file := range files[keep:] {
+	for _, file := range removable[keep:] {
 		errRemove := os.Remove(filepath.Join(fl.workingDir, fl.defaultLogsPath, file.name))
 		if errRemove != nil && !os.IsNotExist(errRemove) {
 			log.Warn("error removing old log file", "file", file.name, "error", errRemove)
@@ -171,6 +190,17 @@ func (fl *fileLogging) checkAndRemove(keep int) error {
 	}
 
 	return nil
+}
+
+func (fl *fileLogging) currentFileName() string {
+	fl.mutFile.Lock()
+	defer fl.mutFile.Unlock()
+
+	if fl.currentFile == nil {
+		return ""
+	}
+
+	return filepath.Base(fl.currentFile.Name())
 }
 
 func (fl *fileLogging) autoRecreateFile(ctx context.Context) {

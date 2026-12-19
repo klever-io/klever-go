@@ -181,9 +181,9 @@ func TestFileLogging_StartupShouldPruneWithConfiguredMaxBackups(t *testing.T) {
 		maxBackups int
 		expected   int
 	}{
-		{name: "limit above the default keeps every file", onDisk: 30, maxBackups: 100, expected: 31},
+		{name: "limit above the default keeps the startup default", onDisk: 30, maxBackups: 100, expected: defaultMaxBackups},
 		{name: "limit below the default prunes down to it", onDisk: 30, maxBackups: 5, expected: 5},
-		{name: "non-positive limit never prunes", onDisk: 30, maxBackups: 0, expected: 31},
+		{name: "non-positive limit keeps the startup default", onDisk: 30, maxBackups: 0, expected: defaultMaxBackups},
 	}
 
 	for _, tc := range testCases {
@@ -207,4 +207,52 @@ func TestFileLogging_StartupShouldPruneWithConfiguredMaxBackups(t *testing.T) {
 			require.Equal(t, tc.expected, len(files))
 		})
 	}
+}
+
+func TestNewFileLogging_RestartLoopShouldNotGrowPastDefaultMaxBackups(t *testing.T) {
+	t.Parallel()
+
+	// a node that fails before SetFileRotation (bad config) restarts over and over
+	dir := t.TempDir()
+	createOldLogFiles(t, filepath.Join(dir, logsDirectory), "klever-go", 30)
+
+	fl, err := NewFileLogging(dir, logsDirectory, "klever-go")
+	require.Nil(t, err)
+	_ = fl.Close()
+
+	files, err := fl.oldLogFiles()
+	require.Nil(t, err)
+	require.Equal(t, defaultMaxBackups, len(files))
+}
+
+func TestFileLogging_CheckAndRemoveShouldNeverRemoveTheCurrentFile(t *testing.T) {
+	t.Parallel()
+
+	// files from a previous run named in the future (clock went back: TZ change, DST, NTP step)
+	// sort newer than the file the node is writing to now
+	dir := t.TempDir()
+	logsDir := filepath.Join(dir, logsDirectory)
+	err := os.MkdirAll(logsDir, os.ModePerm)
+	require.Nil(t, err)
+	start := time.Now().Add(48 * time.Hour)
+	for i := 0; i < 8; i++ {
+		name := "klever-go-" + start.Add(time.Duration(i)*time.Hour).Format(backupTimeFormat) + ".log"
+		err = os.WriteFile(filepath.Join(logsDir, name), []byte("log"), 0600)
+		require.Nil(t, err)
+	}
+
+	fl, err := NewFileLogging(dir, logsDirectory, "klever-go")
+	require.Nil(t, err)
+	defer func() {
+		_ = fl.Close()
+	}()
+
+	err = fl.SetFileRotation(time.Hour, time.Minute, 5, defaultFileSize)
+	require.Nil(t, err)
+
+	_, err = os.Stat(fl.currentFile.Name())
+	require.Nil(t, err, "the file being written must not be removed")
+	files, err := fl.oldLogFiles()
+	require.Nil(t, err)
+	require.Equal(t, 5, len(files))
 }
