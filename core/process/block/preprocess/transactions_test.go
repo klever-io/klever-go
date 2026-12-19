@@ -1393,6 +1393,10 @@ func TestTransactions_RestoreBlockDataIntoPoolsKeepsGas(t *testing.T) {
 		GasMultiplier: 4,
 		Block:         7,
 		Result:        transaction.Transaction_FAILED,
+		Signatures: []*transaction.TxSignature{{
+			KeyId:     bytes.Repeat([]byte{1}, 32),
+			Signature: bytes.Repeat([]byte{2}, 64),
+		}},
 	}
 	txBuff, err := marshalizer.Marshal(storedTx)
 	require.NoError(t, err)
@@ -1430,6 +1434,7 @@ func TestTransactions_RestoreBlockDataIntoPoolsKeepsGas(t *testing.T) {
 
 	require.NotNil(t, restored)
 	assert.Equal(t, uint64(123), restored.GasLimit)
+	assert.True(t, proto.Equal(storedTx.Signatures[0], restored.Signatures[0]), "the signature envelope survives a restore")
 	assert.Equal(t, uint64(4), restored.GasMultiplier)
 	assert.Equal(t, uint64(0), restored.Block)
 	assert.Equal(t, transaction.Transaction_SUCCESS, restored.Result)
