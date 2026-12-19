@@ -71,6 +71,7 @@ func TestTxValidator_SignatureEnvelope(t *testing.T) {
 		name            string
 		pq              bool
 		secondAlgorithm keyid.Algorithm
+		threshold       int64 // 2 when unset
 		legacy          [][]byte
 		envelope        []*transaction.TxSignature
 		wantErr         error
@@ -84,6 +85,9 @@ func TestTxValidator_SignatureEnvelope(t *testing.T) {
 		{name: "wrong algorithm", pq: true, envelope: []*transaction.TxSignature{entry(first, firstKey), wrongAlgorithm}, wantErr: process.ErrSignatureAlgorithmNotEnabled},
 		{name: "wrong size", pq: true, envelope: []*transaction.TxSignature{entry(first, firstKey), wrongSize}, wantErr: common.ErrInvalidSignatureLength},
 		{name: "below threshold", pq: true, envelope: []*transaction.TxSignature{entry(first, firstKey)}, wantErr: common.ErrSignatureThreshold},
+		{name: "a signature the threshold doesn't need", pq: true, threshold: 1, envelope: []*transaction.TxSignature{entry(first, firstKey), entry(second, secondKey)},
+			wantErr: process.ErrSurplusSignatures},
+		{name: "a signature the threshold doesn't need, legacy", pq: true, threshold: 1, legacy: [][]byte{sign(firstKey), sign(secondKey)}},
 		{name: "signer registered under another algorithm, envelope", pq: true, secondAlgorithm: keyid.MLDSA44,
 			envelope: []*transaction.TxSignature{entry(first, firstKey), entry(second, secondKey)}, wantErr: common.ErrInvalidSignature},
 		{name: "signer registered under another algorithm, legacy", pq: true, secondAlgorithm: keyid.MLDSA44,
@@ -100,9 +104,13 @@ func TestTxValidator_SignatureEnvelope(t *testing.T) {
 			accounts := &mock.AccountsStub{
 				GetExistingAccountCalled: func(address []byte) (state.AccountHandler, error) {
 					acc, _ := state.NewUserAccount(address)
+					threshold := scenario.threshold
+					if threshold == 0 {
+						threshold = 2
+					}
 					acc.Permissions = []*state.Permission{{
 						Type:      state.Permission_Owner,
-						Threshold: 2,
+						Threshold: threshold,
 						Signers: []*state.Key{
 							{Address: first, Weight: 1},
 							{Address: second, Weight: 1, Algorithm: uint32(scenario.secondAlgorithm)},

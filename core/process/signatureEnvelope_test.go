@@ -246,6 +246,65 @@ func TestVerifyPermissionEnvelope(t *testing.T) {
 	})
 }
 
+// An envelope carries only the signatures its permission's threshold needs: the fee is per
+// signature, and a relayer must not be able to pad a tx after it was signed.
+func TestVerifyPermissionEnvelope_RefusesSurplusSignatures(t *testing.T) {
+	t.Parallel()
+
+	keyGen := signing.NewKeyGenerator(ed25519.NewEd25519())
+	signer := &singlesig.Ed25519Signer{}
+	txHash := []byte("tx hash")
+	first := newPermissionSigner(t, 1)
+	second := newPermissionSigner(t, 2)
+	third := newPermissionSigner(t, 3)
+
+	permission := func(threshold int64, weights ...int64) *state.Permission {
+		p := &state.Permission{Threshold: threshold}
+		for i, s := range []permissionSigner{first, second, third}[:len(weights)] {
+			p.Signers = append(p.Signers, &state.Key{Address: s.address, Weight: weights[i]})
+		}
+		return p
+	}
+
+	tests := []struct {
+		name       string
+		permission *state.Permission
+		signers    []permissionSigner
+		wantWeight int64
+		wantErr    error
+	}{
+		{name: "2-of-3 signed by two", permission: permission(2, 1, 1, 1), signers: []permissionSigner{first, third}, wantWeight: 2},
+		{name: "2-of-3 signed by all three", permission: permission(2, 1, 1, 1), signers: []permissionSigner{first, second, third}, wantErr: process.ErrSurplusSignatures},
+		{name: "a heavy signer alone", permission: permission(2, 2, 1, 1), signers: []permissionSigner{first}, wantWeight: 2},
+		{name: "two light signers instead of the heavy one", permission: permission(2, 2, 1, 1), signers: []permissionSigner{second, third}, wantWeight: 2},
+		{name: "a light signer next to the heavy one", permission: permission(2, 2, 1, 1), signers: []permissionSigner{third, first}, wantErr: process.ErrSurplusSignatures},
+		{name: "a zero-weight signer adds nothing", permission: permission(1, 1, 0), signers: []permissionSigner{first, second}, wantErr: process.ErrSurplusSignatures},
+		{name: "below the threshold is left to the threshold check", permission: permission(3, 1, 1, 1), signers: []permissionSigner{first, second}, wantWeight: 2},
+		{name: "every signature needed past the threshold", permission: permission(3, 2, 2, 2), signers: []permissionSigner{first, second}, wantWeight: 4},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, weight, err := process.VerifyPermissionEnvelope(keyGen, signer, tc.permission, envelopeEntries(t, txHash, tc.signers...), txHash)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantWeight, weight)
+		})
+	}
+
+	t.Run("refused before any signature is verified", func(t *testing.T) {
+		t.Parallel()
+
+		entries := envelopeEntries(t, []byte("other hash"), first, second, third)
+		_, _, err := process.VerifyPermissionEnvelope(keyGen, signer, permission(2, 1, 1, 1), entries, txHash)
+		assert.ErrorIs(t, err, process.ErrSurplusSignatures)
+	})
+}
+
 // TestLegacySignatures_IgnoreNonEd25519Signers covers the KLC-2928 finding: a post-quantum signer
 // whose key id happens to be a valid ed25519 point must add no weight through the legacy field,
 // even when someone holds the matching ed25519 private key.

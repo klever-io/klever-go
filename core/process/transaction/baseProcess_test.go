@@ -495,6 +495,8 @@ func TestValidatePermission_SignatureEnvelope(t *testing.T) {
 			},
 		}
 	}
+	oneOfTwo := permission(keyid.Ed25519)
+	oneOfTwo.Threshold = 1
 	wrongAlgorithm := entry(second, secondKey)
 	wrongAlgorithm.Algorithm = dt.SignatureAlgorithm_SigMLDSA44
 	wrongSize := entry(second, secondKey)
@@ -527,6 +529,10 @@ func TestValidatePermission_SignatureEnvelope(t *testing.T) {
 			wantErr: common.ErrInvalidSignatureLength},
 		{name: "below threshold", pq: true, envelope: []*dt.TxSignature{entry(first, firstKey)}, permission: permission(keyid.Ed25519),
 			wantErr: common.ErrSignatureThreshold},
+		{name: "a signature the threshold doesn't need", pq: true, envelope: []*dt.TxSignature{entry(first, firstKey), entry(second, secondKey)},
+			permission: oneOfTwo, wantErr: process.ErrSurplusSignatures},
+		{name: "a signature the threshold doesn't need, legacy", pq: true, legacy: [][]byte{sign(firstKey), sign(secondKey)},
+			permission: oneOfTwo, wantSigned: [][]byte{first, []byte("1"), second, []byte("1")}},
 		{name: "signer registered under another algorithm, envelope", pq: true, envelope: []*dt.TxSignature{entry(first, firstKey), entry(second, secondKey)},
 			permission: permission(keyid.MLDSA44), wantErr: common.ErrInvalidSignature},
 		{name: "signer registered under another algorithm, legacy", pq: true, legacy: [][]byte{sign(firstKey), sign(secondKey)},

@@ -33,6 +33,10 @@ var ErrInvalidSignatureEnvelope = errors.New("invalid signature envelope")
 // a PQ-native account's first spend may do, from fork B on
 var ErrEnvelopePublicKeyNotAccepted = errors.New("signature envelope public key not accepted")
 
+// ErrSurplusSignatures signals an envelope that still reaches the permission's threshold without
+// one of its signatures: an envelope carries only the signatures the threshold needs
+var ErrSurplusSignatures = errors.New("signature envelope carries a signature the threshold doesn't need")
+
 // ed25519SignatureSize is the exact length of an ed25519 signature (RFC 8032)
 const ed25519SignatureSize = 64
 
@@ -194,22 +198,22 @@ func VerifyPermissionEnvelope(
 		return nil, 0, err
 	}
 
+	signers, err := envelopeSigners(permission, envelope)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	err = checkNoSurplusSignatures(permission, signers)
+	if err != nil {
+		return nil, 0, err
+	}
+
 	var signedBy [][]byte
 	var signWeight int64
 
-	for _, entry := range envelope {
-		alg, info, err := envelopeAlgorithmOf(entry)
-		if err != nil {
-			return nil, 0, err
-		}
-
-		index := FindEnvelopeSigner(permission.Signers, alg, entry.KeyId)
-		if index < 0 {
-			return nil, 0, common.ErrInvalidSignature
-		}
-
-		signer := permission.Signers[index]
-		if info.verify(keyGen, singleSigner, signer, txHash, entry.Signature) != nil {
+	for i, entry := range envelope {
+		signer := signers[i].key
+		if signers[i].algorithm.verify(keyGen, singleSigner, signer, txHash, entry.Signature) != nil {
 			return nil, 0, common.ErrInvalidSignature
 		}
 
@@ -218,4 +222,50 @@ func VerifyPermissionEnvelope(
 	}
 
 	return signedBy, signWeight, nil
+}
+
+// envelopeSigner is an envelope entry's signer in the permission, with its algorithm's verifier
+type envelopeSigner struct {
+	key       *state.Key
+	algorithm envelopeAlgorithm
+}
+
+// envelopeSigners finds each entry's signer in the permission by key id and algorithm. An entry
+// that names no signer of the permission is common.ErrInvalidSignature.
+func envelopeSigners(permission *state.Permission, envelope []*transaction.TxSignature) ([]envelopeSigner, error) {
+	signers := make([]envelopeSigner, 0, len(envelope))
+	for _, entry := range envelope {
+		alg, info, err := envelopeAlgorithmOf(entry)
+		if err != nil {
+			return nil, err
+		}
+
+		index := FindEnvelopeSigner(permission.Signers, alg, entry.KeyId)
+		if index < 0 {
+			return nil, common.ErrInvalidSignature
+		}
+		signers = append(signers, envelopeSigner{key: permission.Signers[index], algorithm: info})
+	}
+
+	return signers, nil
+}
+
+// checkNoSurplusSignatures refuses an envelope that still reaches the threshold without one of its
+// signers. Dropping the lightest signer keeps the most weight, so it is the only one to test. The
+// rule bounds an envelope, and the fee per signature, to what the threshold needs, and it runs
+// before any signature is verified.
+func checkNoSurplusSignatures(permission *state.Permission, signers []envelopeSigner) error {
+	var total int64
+	lightest := signers[0].key.Weight
+	for _, signer := range signers {
+		total += signer.key.Weight
+		lightest = min(lightest, signer.key.Weight)
+	}
+
+	if total-lightest >= permission.Threshold {
+		return fmt.Errorf("%w: weight %d without the lightest signer (%d) still reaches the threshold %d",
+			ErrSurplusSignatures, total-lightest, lightest, permission.Threshold)
+	}
+
+	return nil
 }
