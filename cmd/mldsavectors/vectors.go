@@ -311,7 +311,10 @@ func generate(keyIDPath string, existing []byte) ([]byte, error) {
 		Invalid: invalid,
 		IndependNote: "Checked by hand with github.com/cloudflare/circl whenever the file changes (cmd/sigbench, " +
 			"TestMLDSA44Vectors_*): it accepts every valid and randomized row, rejects every invalid row, finds each " +
-			"invalid row one defect away from a good signature, and re-signs each deterministic row to the same bytes. " +
+			"invalid row but the HashML-DSA one a single defect away from a good signature, and re-signs each " +
+			"deterministic row to the same bytes. Neither CIRCL nor liboqs offers HashML-DSA, so that row has no " +
+			"second-implementation check: it is made by Go's external-mu signing, whose message representative is " +
+			"checked by rebuilding the pure signature the same way. " +
 			"crypto/signing/mldsa44 pins the file's SHA-256, so a change can't land unnoticed.",
 	}
 

@@ -19,9 +19,9 @@ const vectorsPath = "../keyid/testdata/mldsa44_signature_vectors.json"
 
 // vectorFileSHA256 pins the shared vector file: its rows are append-only once published, and
 // the generator test keeps the randomized row as it finds it. After regenerating the file on
-// purpose, run the CIRCL check (cd cmd/sigbench && go test -run MLDSA44Vectors .) and update
+// purpose, run the CIRCL checks (cd cmd/sigbench && go test -run MLDSA44Vectors .) and update
 // this value in the same change.
-const vectorFileSHA256 = "0fddaf6d04490e746293cef3d4f4a46cedcbc8a03f7de5dfced721d98028fef4"
+const vectorFileSHA256 = "476f825855ebe65ec3bea433a1ebe5dd15137981d23c1e6b9331c388abcdd6ab"
 
 func TestVerify_VectorFileIsPinned(t *testing.T) {
 	t.Parallel()
