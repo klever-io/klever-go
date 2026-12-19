@@ -1,0 +1,52 @@
+// Package mldsa44 verifies ML-DSA-44 (FIPS 204) signatures over transaction hashes, as the
+// field-9 signature envelope carries them under PQSignaturesV1 (keyid.MLDSA44, algorithm 1).
+//
+// Nodes only verify. Signatures are pure ML-DSA with the FIPS 204 context string Context;
+// HashML-DSA is never accepted, and the standard library verifier has no pre-hash mode. The
+// verifier is the Go standard library's crypto/mldsa (design decision 4, KLC-2878).
+package mldsa44
+
+import (
+	"crypto/mldsa"
+	"errors"
+	"fmt"
+)
+
+// Context is the FIPS 204 context string every ML-DSA transaction signature is made with. A
+// signature made with any other context, including the empty one, does not verify.
+const Context = "klever-tx-v1"
+
+// PublicKeySize is the length in bytes of an encoded ML-DSA-44 public key
+const PublicKeySize = 1312
+
+// SignatureSize is the length in bytes of an ML-DSA-44 signature
+const SignatureSize = 2420
+
+// ErrInvalidPublicKey signals a public key of the wrong size or one that does not decode
+var ErrInvalidPublicKey = errors.New("invalid ML-DSA-44 public key")
+
+// ErrInvalidSignature signals a signature of the wrong size or one that does not verify
+var ErrInvalidSignature = errors.New("invalid ML-DSA-44 signature")
+
+// Verify reports whether signature is a valid ML-DSA-44 signature of message by publicKey, made
+// with Context. Sizes are checked before anything is decoded.
+func Verify(publicKey []byte, message []byte, signature []byte) error {
+	if len(publicKey) != PublicKeySize {
+		return fmt.Errorf("%w: %d bytes, want %d", ErrInvalidPublicKey, len(publicKey), PublicKeySize)
+	}
+	if len(signature) != SignatureSize {
+		return fmt.Errorf("%w: %d bytes, want %d", ErrInvalidSignature, len(signature), SignatureSize)
+	}
+
+	key, err := mldsa.NewPublicKey(mldsa.MLDSA44(), publicKey)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidPublicKey, err)
+	}
+
+	err = mldsa.Verify(key, message, signature, &mldsa.Options{Context: Context})
+	if err != nil {
+		return ErrInvalidSignature
+	}
+
+	return nil
+}
