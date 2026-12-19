@@ -83,14 +83,9 @@ func (txProc *baseTxProcessor) validatePermission(tx *transaction.Transaction, p
 		return nil, err
 	}
 
-	signerKeys, err := process.LoadPermissionSignerKeys(txProc.keyGen, permission.Signers)
+	signedBy, signWeight, err := txProc.verifySignatures(tx, permission, txHash)
 	if err != nil {
-		return nil, fmt.Errorf("failed to load signer public keys: %w", fmt.Errorf("invalid signer address: %w", err))
-	}
-
-	signedBy, signWeight, err := process.VerifyPermissionSignatures(txProc.singleSigner, permission, signerKeys, tx.Signature, txHash)
-	if err != nil {
-		return nil, fmt.Errorf("signature verification failed: %w", err)
+		return nil, err
 	}
 
 	err = process.CheckPermissionThreshold(permission, signWeight)
@@ -99,6 +94,38 @@ func (txProc *baseTxProcessor) validatePermission(tx *transaction.Transaction, p
 	}
 
 	return signedBy, nil
+}
+
+// errSignatureVerificationFailedFormat wraps a signature error; the legacy message is unchanged
+const errSignatureVerificationFailedFormat = "signature verification failed: %w"
+
+// verifySignatures verifies the legacy signatures or the field-9 envelope, whichever the
+// transaction carries. The legacy path and its errors are unchanged.
+func (txProc *baseTxProcessor) verifySignatures(tx *transaction.Transaction, permission *state.Permission, txHash []byte) ([][]byte, int64, error) {
+	err := process.CheckSignatureFields(tx.Signature, tx.Signatures, txProc.forkController.PQSignaturesV1())
+	if err != nil {
+		return nil, 0, fmt.Errorf(errSignatureVerificationFailedFormat, err)
+	}
+
+	if len(tx.Signatures) > 0 {
+		signedBy, signWeight, err := process.VerifyPermissionEnvelope(txProc.keyGen, txProc.singleSigner, permission, tx.Signatures, txHash)
+		if err != nil {
+			return nil, 0, fmt.Errorf(errSignatureVerificationFailedFormat, err)
+		}
+		return signedBy, signWeight, nil
+	}
+
+	signerKeys, err := process.LoadPermissionSignerKeys(txProc.keyGen, permission.Signers)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to load signer public keys: %w", fmt.Errorf("invalid signer address: %w", err))
+	}
+
+	signedBy, signWeight, err := process.VerifyPermissionSignatures(txProc.singleSigner, permission, signerKeys, tx.Signature, txHash)
+	if err != nil {
+		return nil, 0, fmt.Errorf(errSignatureVerificationFailedFormat, err)
+	}
+
+	return signedBy, signWeight, nil
 }
 
 func (txProc *baseTxProcessor) checkTxValues(tx *transaction.Transaction, acntSnd state.UserAccountHandler, txHash []byte) error {

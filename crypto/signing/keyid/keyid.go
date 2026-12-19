@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sort"
 
 	"golang.org/x/crypto/blake2b"
 )
@@ -76,6 +77,17 @@ var registry = map[Algorithm]algorithmInfo{
 	SLHDSASHA2128s:  {name: "SLH-DSA-SHA2-128s", publicKeySize: 32},
 	WebAuthnES256:   {name: "WebAuthn-ES256"},
 	Falcon512Round3: {name: "Falcon-512-round3"},
+}
+
+// Known returns every registered algorithm id in ascending order. The slice is a
+// fresh copy on each call.
+func Known() []Algorithm {
+	ids := make([]Algorithm, 0, len(registry))
+	for alg := range registry {
+		ids = append(ids, alg)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
 }
 
 // IsKnown reports whether alg is in the registry.

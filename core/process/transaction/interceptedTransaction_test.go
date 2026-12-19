@@ -1345,54 +1345,134 @@ func TestInterceptedTransaction_CheckValidity_TxFieldsNilPointerShouldNotPanic(t
 // envelope is checked and admitted by KLC-2923. Before the field existed the same bytes
 // were an unknown field, refused the same way: an empty field 2 fails the signature check,
 // and whatever reaches the size check fails it because field 9 is not cleared there.
-func TestInterceptedTransaction_SignatureEnvelopeStillRefused(t *testing.T) {
+func TestInterceptedTransaction_SignatureEnvelopeRefusedBeforePQSignaturesV1(t *testing.T) {
 	t.Parallel()
 
 	chainID := []byte("chain")
-	newTx := func() *dataTransaction.Transaction {
+	newTx := newEnvelopeTestTx(t, chainID)
+	envelope := []*dataTransaction.TxSignature{ed25519EnvelopeEntry(bytes.Repeat([]byte{1}, 32))}
+	forks := &mock.ForkControllerStub{PQSignaturesV1Value: false}
+
+	control, err := createInterceptedProtoTxFromPlainTxWithFork(newTx(), createFreeTxFeeHandler(), chainID, 1, forks)
+	require.NoError(t, err)
+	require.NoError(t, control.CheckValidity(), "the same transaction without field 9 is valid")
+
+	withEnvelope := newTx()
+	withEnvelope.Signatures = envelope
+	txi, err := createInterceptedProtoTxFromPlainTxWithFork(withEnvelope, createFreeTxFeeHandler(), chainID, 1, forks)
+	require.NoError(t, err)
+	require.ErrorIs(t, txi.CheckValidity(), common.ErrInvalidTransactionSize, "field 2 and field 9")
+
+	onlyEnvelope := newTx()
+	onlyEnvelope.Signature = nil
+	onlyEnvelope.Signatures = envelope
+	txi, err = createInterceptedProtoTxFromPlainTxWithFork(onlyEnvelope, createFreeTxFeeHandler(), chainID, 1, forks)
+	require.NoError(t, err)
+	require.ErrorIs(t, txi.CheckValidity(), common.ErrNoSignatures, "field 9 alone")
+
+	// With the signature check disabled, field 9 alone reaches the size check and fails it.
+	txi, err = newInterceptedProtoTxWithoutSigCheck(onlyEnvelope, chainID, forks)
+	require.NoError(t, err)
+	require.ErrorIs(t, txi.CheckValidity(), common.ErrInvalidTransactionSize, "field 9 alone, signature check disabled")
+
+	unsigned := newTx()
+	unsigned.Signature = nil
+	txi, err = newInterceptedProtoTxWithoutSigCheck(unsigned, chainID, forks)
+	require.NoError(t, err)
+	require.NoError(t, txi.CheckValidity(), "no signatures at all, signature check disabled")
+}
+
+func TestInterceptedTransaction_SignatureEnvelopeUnderPQSignaturesV1(t *testing.T) {
+	t.Parallel()
+
+	chainID := []byte("chain")
+	newTx := newEnvelopeTestTx(t, chainID)
+	forks := &mock.ForkControllerStub{PQSignaturesV1Value: true}
+	keyA := bytes.Repeat([]byte{1}, 32)
+	keyB := bytes.Repeat([]byte{2}, 32)
+
+	withUnknownField := ed25519EnvelopeEntry(keyA)
+	withUnknownField.ProtoReflect().SetUnknown([]byte{0x2a, 0x01, 0x00}) // field 5, length 1
+
+	tooMany := make([]*dataTransaction.TxSignature, 0, core.MaxPermissionSigners+1)
+	for i := 0; i <= core.MaxPermissionSigners; i++ {
+		tooMany = append(tooMany, ed25519EnvelopeEntry(bytes.Repeat([]byte{byte(i + 1)}, 32)))
+	}
+
+	cases := []struct {
+		name     string
+		legacy   bool
+		envelope []*dataTransaction.TxSignature
+		want     error
+	}{
+		{name: "legacy signatures only", legacy: true},
+		{name: "envelope only", envelope: []*dataTransaction.TxSignature{ed25519EnvelopeEntry(keyA), ed25519EnvelopeEntry(keyB)}},
+		{name: "legacy and envelope", legacy: true, envelope: []*dataTransaction.TxSignature{ed25519EnvelopeEntry(keyA)}, want: process.ErrMixedSignatureFields},
+		{name: "neither", want: common.ErrNoSignatures},
+		{name: "same key id twice", envelope: []*dataTransaction.TxSignature{ed25519EnvelopeEntry(keyA), ed25519EnvelopeEntry(keyA)}, want: common.ErrDupSignature},
+		{name: "more entries than signers", envelope: tooMany, want: common.ErrExceedsMaxSignatures},
+		{name: "algorithm not enabled", envelope: []*dataTransaction.TxSignature{{
+			Algorithm: dataTransaction.SignatureAlgorithm_SigMLDSA44, KeyId: keyA, Signature: make([]byte, 2420),
+		}}, want: process.ErrSignatureAlgorithmNotEnabled},
+		{name: "wrong signature size", envelope: []*dataTransaction.TxSignature{{KeyId: keyA, Signature: make([]byte, 63)}}, want: common.ErrInvalidSignatureLength},
+		{name: "public key revealed", envelope: []*dataTransaction.TxSignature{{KeyId: keyA, Signature: make([]byte, 64), PublicKey: keyA}}, want: process.ErrEnvelopePublicKeyNotAccepted},
+		{name: "unknown field in an entry", envelope: []*dataTransaction.TxSignature{withUnknownField}, want: process.ErrInvalidSignatureEnvelope},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tx := newTx()
+			if !tc.legacy {
+				tx.Signature = nil
+			}
+			tx.Signatures = tc.envelope
+
+			txi, err := createInterceptedProtoTxFromPlainTxWithFork(tx, createFreeTxFeeHandler(), chainID, 1, forks)
+			require.NoError(t, err)
+
+			err = txi.CheckValidity()
+			if tc.want == nil {
+				require.NoError(t, err)
+				require.Equal(t, len(tc.envelope), len(txi.SignatureEnvelope()), "the size check restores the envelope")
+				return
+			}
+			require.ErrorIs(t, err, tc.want)
+		})
+	}
+
+	t.Run("signature check disabled, the envelope still clears the size check", func(t *testing.T) {
+		t.Parallel()
+
+		tx := newTx()
+		tx.Signature = nil
+		tx.Signatures = []*dataTransaction.TxSignature{ed25519EnvelopeEntry(keyA)}
+		txi, err := newInterceptedProtoTxWithoutSigCheck(tx, chainID, forks)
+		require.NoError(t, err)
+		require.NoError(t, txi.CheckValidity())
+	})
+}
+
+// newEnvelopeTestTx returns a builder of a valid transfer signed through the legacy field
+func newEnvelopeTestTx(t *testing.T, chainID []byte) func() *dataTransaction.Transaction {
+	return func() *dataTransaction.Transaction {
 		tx := dataTransaction.NewBaseTransaction(senderAddress, 0, [][]byte{[]byte("data")}, 1, 100)
 		tx.Signature = append(tx.Signature, sigOk)
 		_ = tx.SetChainID(chainID)
 		require.NoError(t, AddTransfer(tx, createMockPubkeyConverter(), senderAddress, recvAddress, token, 10))
 		return tx
 	}
-	envelope := []*dataTransaction.TxSignature{{
-		Algorithm: dataTransaction.SignatureAlgorithm_SigMLDSA44,
-		KeyId:     make([]byte, 32),
-		Signature: make([]byte, 2420),
-	}}
+}
 
-	for _, pqOn := range []bool{false, true} {
-		forks := &mock.ForkControllerStub{PQSignaturesV1Value: pqOn}
-
-		control, err := createInterceptedProtoTxFromPlainTxWithFork(newTx(), createFreeTxFeeHandler(), chainID, 1, forks)
-		require.NoError(t, err)
-		require.NoError(t, control.CheckValidity(), "PQSignaturesV1=%v: the same transaction without field 9 is valid", pqOn)
-
-		withEnvelope := newTx()
-		withEnvelope.Signatures = envelope
-		txi, err := createInterceptedProtoTxFromPlainTxWithFork(withEnvelope, createFreeTxFeeHandler(), chainID, 1, forks)
-		require.NoError(t, err)
-		require.ErrorIs(t, txi.CheckValidity(), common.ErrInvalidTransactionSize, "PQSignaturesV1=%v: field 2 and field 9", pqOn)
-
-		onlyEnvelope := newTx()
-		onlyEnvelope.Signature = nil
-		onlyEnvelope.Signatures = envelope
-		txi, err = createInterceptedProtoTxFromPlainTxWithFork(onlyEnvelope, createFreeTxFeeHandler(), chainID, 1, forks)
-		require.NoError(t, err)
-		require.ErrorIs(t, txi.CheckValidity(), common.ErrNoSignatures, "PQSignaturesV1=%v: field 9 alone", pqOn)
-
-		// With the signature check disabled, field 9 alone reaches the size check and fails it.
-		txi, err = newInterceptedProtoTxWithoutSigCheck(onlyEnvelope, chainID, forks)
-		require.NoError(t, err)
-		require.ErrorIs(t, txi.CheckValidity(), common.ErrInvalidTransactionSize,
-			"PQSignaturesV1=%v: field 9 alone, signature check disabled", pqOn)
-
-		unsigned := newTx()
-		unsigned.Signature = nil
-		txi, err = newInterceptedProtoTxWithoutSigCheck(unsigned, chainID, forks)
-		require.NoError(t, err)
-		require.NoError(t, txi.CheckValidity(), "PQSignaturesV1=%v: no signatures at all, signature check disabled", pqOn)
+// ed25519EnvelopeEntry returns a well-formed ed25519 envelope entry; the interceptor checks
+// structure only, so the signature bytes don't have to verify
+func ed25519EnvelopeEntry(keyID []byte) *dataTransaction.TxSignature {
+	return &dataTransaction.TxSignature{
+		Algorithm: dataTransaction.SignatureAlgorithm_SigEd25519,
+		KeyId:     keyID,
+		Signature: bytes.Repeat([]byte{7}, 64),
 	}
 }
 
