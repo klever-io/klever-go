@@ -7,6 +7,7 @@ import (
 	"sort"
 
 	"github.com/klever-io/klever-go/core"
+	"github.com/klever-io/klever-go/core/process"
 	"github.com/klever-io/klever-go/crypto/signing/keyid"
 	"github.com/klever-io/klever-go/crypto/signing/pqsig"
 	"github.com/klever-io/klever-go/data/state"
@@ -17,14 +18,11 @@ import (
 // Non-ed25519 permission keys (PQSignaturesV1, KLC-2925).
 //
 // The account leaf keeps each signer as Key{Address = key id, Weight, Algorithm}. The public
-// key lives once per account in the account's data trie, under pqKeyPrefix ‖ key id, for as
+// key lives once per account in the account's data trie, under kapps.PermissionKeyPrefix ‖ key id, for as
 // long as any permission lists it. An update that adds a key carries its bytes and its proof
 // of possession on one of the key's listings; every other listing names the key by its id
 // alone. A stored key may be resent the same way: it is checked and not written again.
 // A stored key keeps its algorithm for as long as it is stored.
-
-// pqKeyPrefix starts with the protected "KLV" prefix, so no contract can write under it
-var pqKeyPrefix = []byte(kapps.ProtectedKLVKeyPrefix + "-PQKEY" + kapps.Sp)
 
 var (
 	// ErrSignerAlgorithmNotEnabled signals a signer algorithm that can't be registered at this epoch
@@ -47,21 +45,11 @@ func signerAlgorithm(signer *transaction.AccKey) keyid.Algorithm {
 	return keyid.Algorithm(uint32(signer.GetAlgorithm())) //nolint:gosec // G115: wraps to an unknown id, refused
 }
 
-// pqKeyStorageKey is the data-trie key a permission key is stored under
-func pqKeyStorageKey(keyID []byte) []byte {
-	key := make([]byte, 0, len(pqKeyPrefix)+len(keyID))
-	key = append(key, pqKeyPrefix...)
-	return append(key, keyID...)
-}
-
-// signerAlgorithmEnabled reports whether a non-ed25519 signer algorithm can be registered now
+// signerAlgorithmEnabled reports whether a non-ed25519 signer algorithm can be registered now.
+// It is exactly the set the signature envelope verifies, so no account can register a signer it
+// can't sign with.
 func (a *accountsKapp) signerAlgorithmEnabled(alg keyid.Algorithm) bool {
-	switch alg {
-	case keyid.MLDSA44:
-		return a.forkController.PQSignaturesV1() && pqsig.Supported(alg)
-	default:
-		return false
-	}
+	return a.forkController.PQSignaturesV1() && process.EnvelopeAlgorithmEnabled(alg)
 }
 
 // listedKey is a key whose bytes an update carries, with the proof to check once every cheaper
@@ -254,12 +242,12 @@ func (plan *permissionKeyPlan) apply(acc state.UserAccountHandler) error {
 		if key.stored {
 			continue // resent bytes of a stored key: checked, already there
 		}
-		if err := acc.SaveKeyValue(pqKeyStorageKey(key.keyID), key.publicKey); err != nil {
+		if err := acc.SaveKeyValue(kapps.PermissionKeyStorageKey(key.keyID), key.publicKey); err != nil {
 			return err
 		}
 	}
 	for _, id := range plan.removed {
-		if err := acc.SaveKeyValue(pqKeyStorageKey(id), nil); err != nil {
+		if err := acc.SaveKeyValue(kapps.PermissionKeyStorageKey(id), nil); err != nil {
 			return err
 		}
 	}

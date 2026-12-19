@@ -77,13 +77,18 @@ func (txProc *baseTxProcessor) validateNonce(acnt state.UserAccountHandler, tx *
 
 // validatePermission runs the checks shared with transaction admission, adding the context
 // block processing has always reported
-func (txProc *baseTxProcessor) validatePermission(tx *transaction.Transaction, permission *state.Permission, txHash []byte) ([][]byte, error) {
+func (txProc *baseTxProcessor) validatePermission(
+	tx *transaction.Transaction,
+	sender state.UserAccountHandler,
+	permission *state.Permission,
+	txHash []byte,
+) ([][]byte, error) {
 	err := process.CheckPermissionOperation(tx, permission)
 	if err != nil {
 		return nil, err
 	}
 
-	signedBy, signWeight, err := txProc.verifySignatures(tx, permission, txHash)
+	signedBy, signWeight, err := txProc.verifySignatures(tx, sender, permission, txHash)
 	if err != nil {
 		return nil, err
 	}
@@ -101,14 +106,19 @@ const errSignatureVerificationFailedFormat = "signature verification failed: %w"
 
 // verifySignatures verifies the legacy signatures or the field-9 envelope, whichever the
 // transaction carries. The legacy path and its errors are unchanged.
-func (txProc *baseTxProcessor) verifySignatures(tx *transaction.Transaction, permission *state.Permission, txHash []byte) ([][]byte, int64, error) {
+func (txProc *baseTxProcessor) verifySignatures(
+	tx *transaction.Transaction,
+	sender state.UserAccountHandler,
+	permission *state.Permission,
+	txHash []byte,
+) ([][]byte, int64, error) {
 	err := process.CheckSignatureFields(tx.Signature, tx.Signatures, txProc.forkController.PQSignaturesV1())
 	if err != nil {
 		return nil, 0, fmt.Errorf(errSignatureVerificationFailedFormat, err)
 	}
 
 	if len(tx.Signatures) > 0 {
-		signedBy, signWeight, err := process.VerifyPermissionEnvelope(txProc.keyGen, txProc.singleSigner, permission, tx.Signatures, txHash)
+		signedBy, signWeight, err := process.VerifyPermissionEnvelope(txProc.keyGen, txProc.singleSigner, sender, permission, tx.Signatures, txHash)
 		if err != nil {
 			return nil, 0, fmt.Errorf(errSignatureVerificationFailedFormat, err)
 		}
@@ -138,7 +148,7 @@ func (txProc *baseTxProcessor) checkTxValues(tx *transaction.Transaction, acntSn
 		return err
 	}
 
-	signedBy, err := txProc.validatePermission(tx, permission, txHash)
+	signedBy, err := txProc.validatePermission(tx, acntSnd, permission, txHash)
 	if err != nil {
 		return err
 	}

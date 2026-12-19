@@ -4,6 +4,13 @@
 // Nodes only verify. Signatures are pure ML-DSA with the FIPS 204 context string Context;
 // HashML-DSA is never accepted, and the standard library verifier has no pre-hash mode. The
 // verifier is the Go standard library's crypto/mldsa (design decision 4, KLC-2878).
+//
+// Errors carry only this package's own text, never the standard library's, because receipts
+// carry it and a Go upgrade must not change consensus output.
+//
+// A node must not run with GOFIPS140 set to a frozen module version that predates ML-DSA (such
+// as v1.0.0): crypto/mldsa then refuses every key, and the node would reject every ML-DSA
+// signature its peers accept.
 package mldsa44
 
 import (
@@ -40,7 +47,7 @@ func Verify(publicKey []byte, message []byte, signature []byte) error {
 
 	key, err := mldsa.NewPublicKey(mldsa.MLDSA44(), publicKey)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidPublicKey, err)
+		return ErrInvalidPublicKey
 	}
 
 	err = mldsa.Verify(key, message, signature, &mldsa.Options{Context: Context})

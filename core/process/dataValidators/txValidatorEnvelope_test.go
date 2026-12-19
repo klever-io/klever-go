@@ -63,7 +63,7 @@ func TestTxValidator_SignatureEnvelope(t *testing.T) {
 		return &transaction.TxSignature{Algorithm: transaction.SignatureAlgorithm_SigEd25519, KeyId: keyID, Signature: sign(key)}
 	}
 	wrongAlgorithm := entry(second, secondKey)
-	wrongAlgorithm.Algorithm = transaction.SignatureAlgorithm_SigMLDSA44
+	wrongAlgorithm.Algorithm = transaction.SignatureAlgorithm_SigMLDSA65
 	wrongSize := entry(second, secondKey)
 	wrongSize.Signature = wrongSize.Signature[:63]
 

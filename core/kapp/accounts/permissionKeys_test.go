@@ -101,7 +101,7 @@ func newPQAccount() *pqAccount {
 }
 
 func (acc *pqAccount) storedKey(id []byte) []byte {
-	return acc.storage[string(pqKeyStorageKey(id))]
+	return acc.storage[string(kapps.PermissionKeyStorageKey(id))]
 }
 
 func newPQAccountsKapp(t *testing.T, acc *pqAccount, pqFork bool) *accountsKapp {
@@ -501,15 +501,6 @@ func TestUpdatePermission_StoresKeysUpToTheCapCountingEachOnce(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, transaction.Transaction_Ok, code)
 	assert.Len(t, acc.storage, fits)
-}
-
-func TestPQKeyStorageKey_IsUnderAProtectedPrefix(t *testing.T) {
-	t.Parallel()
-
-	key := pqKeyStorageKey(bytes.Repeat([]byte{1}, 32))
-	assert.True(t, bytes.HasPrefix(key, []byte(kapps.ProtectedKLVKeyPrefix)), "contracts can't write it")
-	assert.Equal(t, "KLV-PQKEY/", string(key[:10]))
-	assert.Len(t, key, 10+32)
 }
 
 func TestUpdatePermission_TheCapCountsTheKeysAlreadyStored(t *testing.T) {
