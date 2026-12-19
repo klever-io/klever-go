@@ -172,6 +172,17 @@ func (inTx *InterceptedTransaction) CheckTXSignature() error {
 		return nil
 	}
 
+	// the field-9 envelope (PQSignaturesV1); a transaction uses it or the legacy field, never both
+	if inTx.envelopeEnabled() {
+		err := process.CheckSignatureFields(inTx.tx.Signature, inTx.tx.Signatures, true)
+		if err != nil {
+			return err
+		}
+		if len(inTx.tx.Signatures) > 0 {
+			return process.CheckSignatureEnvelope(inTx.tx.Signatures)
+		}
+	}
+
 	// check signature structure
 	if len(inTx.tx.Signature) == 0 {
 		return common.ErrNoSignatures
@@ -197,6 +208,12 @@ func (inTx *InterceptedTransaction) CheckTXSignature() error {
 	}
 
 	return nil
+}
+
+// envelopeEnabled reports whether the field-9 signature envelope is accepted. Until it is, the
+// envelope is not cleared before the size check, so a transaction carrying it is refused there.
+func (inTx *InterceptedTransaction) envelopeEnabled() bool {
+	return inTx.forkController.PQSignaturesV1()
 }
 
 func (inTx *InterceptedTransaction) processFields(txBuff []byte, txHeader []byte) error {
@@ -304,6 +321,14 @@ func (inTx *InterceptedTransaction) Signature() [][]byte {
 	return nil
 }
 
+// SignatureEnvelope returns the transaction's field-9 signature envelope
+func (inTx *InterceptedTransaction) SignatureEnvelope() []*transaction.TxSignature {
+	if inTx.tx != nil {
+		return inTx.tx.Signatures
+	}
+	return nil
+}
+
 // SenderAddress returns the transaction sender address
 func (inTx *InterceptedTransaction) SenderAddress() []byte {
 	if inTx.tx != nil && inTx.tx.RawData != nil {
@@ -401,15 +426,20 @@ func (inTx *InterceptedTransaction) validateTransactionSize() error {
 	// save fields and guarantee restore via defer
 	savedData := tx.RawData.Data
 	savedSignature := tx.Signature
+	savedEnvelope := tx.Signatures
 	savedRawData := tx.RawData
 	defer func() {
 		tx.RawData = savedRawData
 		tx.RawData.Data = savedData
 		tx.Signature = savedSignature
+		tx.Signatures = savedEnvelope
 	}()
 
 	tx.RawData.Data = nil
 	tx.Signature = nil
+	if inTx.envelopeEnabled() {
+		tx.Signatures = nil
+	}
 
 	// check raw data size without data and contracts
 	transactionRaw, err := inTx.protoMarshalizer.Marshal(tx.RawData)
@@ -430,6 +460,7 @@ func (inTx *InterceptedTransaction) validateTransactionSize() error {
 	}
 
 	// transaction must be empty after `PrepareForProcessing`, removing raw data and signatures
+	// (the envelope too, once PQSignaturesV1 accepts it)
 	if len(txBytes) > 0 && string(txBytes) != common.EmptyJSonMarshalData {
 		return common.ErrInvalidTransactionSize
 	}

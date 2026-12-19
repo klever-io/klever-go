@@ -1,6 +1,9 @@
 package mock
 
-import "github.com/klever-io/klever-go/data"
+import (
+	"github.com/klever-io/klever-go/data"
+	"github.com/klever-io/klever-go/data/transaction"
+)
 
 // TxValidatorHandlerStub -
 type TxValidatorHandlerStub struct {
@@ -9,6 +12,7 @@ type TxValidatorHandlerStub struct {
 	KDAFeeCalled                      func() data.KDAFeeHandler
 	NonceCalled                       func() uint64
 	SignatureCalled                   func() [][]byte
+	SignatureEnvelopeCalled           func() []*transaction.TxSignature
 	ValidatePermissionOperationCalled func([]byte) error
 }
 
@@ -56,4 +60,12 @@ func (tvhs *TxValidatorHandlerStub) Signature() [][]byte {
 		return tvhs.SignatureCalled()
 	}
 	return make([][]byte, 0)
+}
+
+// SignatureEnvelope -
+func (tvhs *TxValidatorHandlerStub) SignatureEnvelope() []*transaction.TxSignature {
+	if tvhs.SignatureEnvelopeCalled != nil {
+		return tvhs.SignatureEnvelopeCalled()
+	}
+	return nil
 }

@@ -354,6 +354,7 @@ type TxValidatorHandler interface {
 	PermissionID() int32
 	ValidatePermissionOperation([]byte) error
 	Signature() [][]byte
+	SignatureEnvelope() []*transaction.TxSignature
 }
 
 // PermissionOperationValidator tells whether a transaction's contracts are allowed by a permission's operations

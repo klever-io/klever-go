@@ -13,11 +13,14 @@ import (
 	"github.com/klever-io/klever-go/crypto"
 	"github.com/klever-io/klever-go/crypto/signing"
 	"github.com/klever-io/klever-go/crypto/signing/ed25519"
+	edsig "github.com/klever-io/klever-go/crypto/signing/ed25519/singlesig"
+	"github.com/klever-io/klever-go/crypto/signing/keyid"
 	"github.com/klever-io/klever-go/crypto/signing/mcl"
 	"github.com/klever-io/klever-go/crypto/signing/mcl/singlesig"
 	"github.com/klever-io/klever-go/data/state"
 	dt "github.com/klever-io/klever-go/data/transaction"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // validBLSKey deterministically derives a well-formed BLS12-381 G2 public key
@@ -459,6 +462,97 @@ func TestValidatePermission(t *testing.T) {
 
 			_, err := txProc.ValidatePermissionOperation(scenario.tx, scenario.permission, scenario.txHash)
 			assert.Equal(t, scenario.ExpectedError, err)
+		})
+	}
+}
+
+// TestValidatePermission_SignatureEnvelope covers the field-9 envelope at block processing
+func TestValidatePermission_SignatureEnvelope(t *testing.T) {
+	t.Parallel()
+
+	keyGen := signing.NewKeyGenerator(ed25519.NewEd25519())
+	firstKey, _ := keyGen.PrivateKeyFromByteArray(make([]byte, 32))
+	first, _ := firstKey.GeneratePublic().ToByteArray()
+	secondKey, _ := keyGen.PrivateKeyFromByteArray(bytes.Repeat([]byte{1}, 32))
+	second, _ := secondKey.GeneratePublic().ToByteArray()
+	txHash := []byte{1}
+
+	sign := func(key crypto.PrivateKey) []byte {
+		signature, err := (&edsig.Ed25519Signer{}).Sign(key, txHash)
+		require.NoError(t, err)
+		return signature
+	}
+	entry := func(keyID []byte, key crypto.PrivateKey) *dt.TxSignature {
+		return &dt.TxSignature{Algorithm: dt.SignatureAlgorithm_SigEd25519, KeyId: keyID, Signature: sign(key)}
+	}
+	permission := func(secondAlgorithm keyid.Algorithm) *state.Permission {
+		return &state.Permission{
+			Type:      state.Permission_Owner,
+			Threshold: 2,
+			Signers: []*state.Key{
+				{Address: first, Weight: 1},
+				{Address: second, Weight: 1, Algorithm: uint32(secondAlgorithm)},
+			},
+		}
+	}
+	wrongAlgorithm := entry(second, secondKey)
+	wrongAlgorithm.Algorithm = dt.SignatureAlgorithm_SigMLDSA44
+	wrongSize := entry(second, secondKey)
+	wrongSize.Signature = wrongSize.Signature[:63]
+
+	scenarios := []struct {
+		name       string
+		pq         bool
+		legacy     [][]byte
+		envelope   []*dt.TxSignature
+		permission *state.Permission
+		wantErr    error
+		wantSigned [][]byte
+	}{
+		{name: "legacy, flag off", legacy: [][]byte{sign(firstKey), sign(secondKey)}, permission: permission(keyid.Ed25519),
+			wantSigned: [][]byte{first, []byte("1"), second, []byte("1")}},
+		{name: "legacy, flag on", pq: true, legacy: [][]byte{sign(firstKey), sign(secondKey)}, permission: permission(keyid.Ed25519),
+			wantSigned: [][]byte{first, []byte("1"), second, []byte("1")}},
+		{name: "envelope", pq: true, envelope: []*dt.TxSignature{entry(second, secondKey), entry(first, firstKey)}, permission: permission(keyid.Ed25519),
+			wantSigned: [][]byte{second, []byte("1"), first, []byte("1")}},
+		{name: "envelope, flag off", envelope: []*dt.TxSignature{entry(first, firstKey)}, permission: permission(keyid.Ed25519),
+			wantErr: process.ErrSignatureEnvelopeNotEnabled},
+		{name: "legacy and envelope", pq: true, legacy: [][]byte{sign(firstKey)}, envelope: []*dt.TxSignature{entry(second, secondKey)}, permission: permission(keyid.Ed25519),
+			wantErr: process.ErrMixedSignatureFields},
+		{name: "duplicate signer", pq: true, envelope: []*dt.TxSignature{entry(first, firstKey), entry(first, firstKey)}, permission: permission(keyid.Ed25519),
+			wantErr: common.ErrDupSignature},
+		{name: "wrong algorithm", pq: true, envelope: []*dt.TxSignature{entry(first, firstKey), wrongAlgorithm}, permission: permission(keyid.Ed25519),
+			wantErr: process.ErrSignatureAlgorithmNotEnabled},
+		{name: "wrong size", pq: true, envelope: []*dt.TxSignature{entry(first, firstKey), wrongSize}, permission: permission(keyid.Ed25519),
+			wantErr: common.ErrInvalidSignatureLength},
+		{name: "below threshold", pq: true, envelope: []*dt.TxSignature{entry(first, firstKey)}, permission: permission(keyid.Ed25519),
+			wantErr: common.ErrSignatureThreshold},
+		{name: "signer registered under another algorithm, envelope", pq: true, envelope: []*dt.TxSignature{entry(first, firstKey), entry(second, secondKey)},
+			permission: permission(keyid.MLDSA44), wantErr: common.ErrInvalidSignature},
+		{name: "signer registered under another algorithm, legacy", pq: true, legacy: [][]byte{sign(firstKey), sign(secondKey)},
+			permission: permission(keyid.MLDSA44), wantErr: common.ErrInvalidSignature},
+	}
+
+	for _, scenario := range scenarios {
+		scenario := scenario
+		t.Run(scenario.name, func(t *testing.T) {
+			t.Parallel()
+
+			txProc := mockProcessor(nil)
+			txProc.SetForkController(&mock.ForkControllerStub{PQSignaturesV1Value: scenario.pq})
+			tx := &dt.Transaction{
+				RawData:    &dt.Transaction_Raw{Sender: first},
+				Signature:  scenario.legacy,
+				Signatures: scenario.envelope,
+			}
+
+			signedBy, err := txProc.ValidatePermissionOperation(tx, scenario.permission, txHash)
+			if scenario.wantErr != nil {
+				require.ErrorIs(t, err, scenario.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, scenario.wantSigned, signedBy)
 		})
 	}
 }

@@ -5,6 +5,7 @@ import (
 
 	"github.com/klever-io/klever-go/common"
 	"github.com/klever-io/klever-go/crypto"
+	"github.com/klever-io/klever-go/crypto/signing/keyid"
 	"github.com/klever-io/klever-go/data/state"
 )
 
@@ -22,10 +23,18 @@ func CheckPermissionOperation(tx PermissionOperationValidator, permission *state
 	return tx.ValidatePermissionOperation(permission.Operations)
 }
 
-// LoadPermissionSignerKeys returns the public key of every signer of a permission, by address
+// LoadPermissionSignerKeys returns the ed25519 public key of every ed25519 signer of a permission,
+// by address. The legacy signature field is ed25519 only, so a signer with another algorithm is
+// left out: its address is a key id, and about half of all key ids decode as valid ed25519 points,
+// so reading one as an ed25519 key would let an attacker who can solve for that point sign as a
+// post-quantum signer (KLC-2928). Before PQSignaturesV1 no signer has another algorithm, so this
+// changes nothing for existing state.
 func LoadPermissionSignerKeys(keyGen crypto.KeyGenerator, signers []*state.Key) (map[string]crypto.PublicKey, error) {
 	signerKeys := make(map[string]crypto.PublicKey, len(signers))
 	for _, signer := range signers {
+		if keyid.Algorithm(signer.Algorithm) != keyid.Ed25519 {
+			continue
+		}
 		publicKey, err := keyGen.PublicKeyFromByteArray(signer.Address)
 		if err != nil {
 			return nil, err
