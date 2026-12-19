@@ -31,7 +31,7 @@ var log = logger.GetOrCreate("core/logging")
 // timestamp.
 type logInfo struct {
 	timestamp time.Time
-	os.FileInfo
+	name      string
 }
 
 // fileLogging is able to rotate the log files
@@ -77,6 +77,8 @@ func NewFileLogging(workingDir string, defaultLogsPath string, logFilePrefix str
 		MaxBackups:        defaultMaxBackups,
 		MaxFileSize:       defaultFileSize,
 	}
+	// prune with the default first: SetFileRotation may never run if startup fails before it,
+	// and a restart loop would then add one file per restart; it trims further to the configured value
 	fl.recreateLogFile()
 
 	//we need this function as to call file.Close() when the code panics and the defer func associated
@@ -105,13 +107,18 @@ func (fl *fileLogging) createFile() (*os.File, error) {
 }
 
 func (fl *fileLogging) recreateLogFile() {
-	err := fl.checkAndRemove()
+	// leave room for the file about to be created
+	err := fl.checkAndRemove(fl.MaxBackups - 1)
 	//If ErrReadingLogFileDirectory is because it has no older logs to remove
 	if err != nil && !errors.Is(err, common.ErrReadingLogFileDirectory) {
 		log.Error("error checking and removing older file", "error", err)
 		return
 	}
 
+	fl.openLogFile()
+}
+
+func (fl *fileLogging) openLogFile() {
 	newFile, err := fl.createFile()
 	if err != nil {
 		log.Error("error creating new log file", "error", err)
@@ -144,20 +151,56 @@ func (fl *fileLogging) recreateLogFile() {
 	log.LogIfError(errNotCritical, "step", "removing old log observer")
 }
 
-func (fl *fileLogging) checkAndRemove() error {
+// checkAndRemove keeps the keep newest log files and removes the rest; a negative keep means no limit.
+// A file that cannot be removed is logged and skipped, so it never stops rotation.
+func (fl *fileLogging) checkAndRemove(keep int) error {
 	files, err := fl.oldLogFiles()
 	if err != nil {
 		return err
 	}
 
-	if len(files) == fl.MaxBackups {
-		errRemove := os.Remove(filepath.Join(fl.workingDir, fl.defaultLogsPath, files[len(files)-1].Name()))
-		if err == nil && errRemove != nil {
-			err = errRemove
+	if keep < 0 || len(files) <= keep {
+		return nil
+	}
+
+	// file names carry local wall-clock time, so after a clock step back the file being written
+	// can sort older than files from a previous run: never remove it, but count it as kept
+	current := fl.currentFileName()
+	removable := make([]logInfo, 0, len(files))
+	for _, file := range files {
+		if file.name == current {
+			keep--
+			continue
+		}
+		removable = append(removable, file)
+	}
+	if keep < 0 {
+		keep = 0
+	}
+	if len(removable) <= keep {
+		return nil
+	}
+
+	// files are sorted newest first
+	for _, file := range removable[keep:] {
+		errRemove := os.Remove(filepath.Join(fl.workingDir, fl.defaultLogsPath, file.name))
+		if errRemove != nil && !os.IsNotExist(errRemove) {
+			log.Warn("error removing old log file", "file", file.name, "error", errRemove)
 		}
 	}
 
-	return err
+	return nil
+}
+
+func (fl *fileLogging) currentFileName() string {
+	fl.mutFile.Lock()
+	defer fl.mutFile.Unlock()
+
+	if fl.currentFile == nil {
+		return ""
+	}
+
+	return filepath.Base(fl.currentFile.Name())
 }
 
 func (fl *fileLogging) autoRecreateFile(ctx context.Context) {
@@ -204,8 +247,7 @@ func (fl *fileLogging) oldLogFiles() ([]logInfo, error) {
 			continue
 		}
 		if t, err := fl.timeFromName(f.Name(), fl.logFilePrefix+"-", ".log"); err == nil {
-			info, _ := f.Info()
-			logFiles = append(logFiles, logInfo{t, info})
+			logFiles = append(logFiles, logInfo{timestamp: t, name: f.Name()})
 			continue
 		}
 	}
@@ -249,6 +291,13 @@ func (fl *fileLogging) SetFileRotation(lifeSpanDuration time.Duration, checkSize
 
 	fl.MaxBackups = maxBackups
 	fl.MaxFileSize = maxFileSize
+	if maxBackups > 0 {
+		// the current file already exists, so keep maxBackups in total
+		err := fl.checkAndRemove(maxBackups)
+		if err != nil && !errors.Is(err, common.ErrReadingLogFileDirectory) {
+			log.Warn("error removing older log files", "error", err)
+		}
+	}
 	fl.chLifeSpanChanged <- lifeSpanDuration
 	fl.chSizeSpanChanged <- checkSizeSpanDuration
 	return nil
