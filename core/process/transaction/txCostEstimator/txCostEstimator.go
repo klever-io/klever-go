@@ -105,7 +105,8 @@ func (tce *transactionCostEstimator) EstimateTransactionGas(tx *transaction.Tran
 }
 
 func (tce *transactionCostEstimator) addMissingFieldsIfNeeded(tx *transaction.Transaction) {
-	if len(tx.Signature) == 0 {
+	// a tx signed through the field-9 envelope (PQSignaturesV1) already carries its signatures
+	if len(tx.Signature) == 0 && len(tx.Signatures) == 0 {
 		tx.Signature = [][]byte{[]byte(dummySignature)}
 	}
 

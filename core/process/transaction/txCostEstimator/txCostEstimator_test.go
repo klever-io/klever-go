@@ -208,6 +208,13 @@ func TestAddMissingFieldsIfNeeded(t *testing.T) {
 		assert.Equal(t, uint64(1000), tx.GasLimit)
 	})
 
+	t.Run("Don't add a legacy signature to an envelope-signed tx", func(t *testing.T) {
+		envelope := []*transaction.TxSignature{{KeyId: []byte("key id"), Signature: []byte("envelope signature")}}
+		tx := &transaction.Transaction{Signatures: envelope}
+		tce.addMissingFieldsIfNeeded(tx)
+		assert.Empty(t, tx.Signature)
+		assert.Equal(t, envelope, tx.Signatures)
+	})
 }
 
 // the wired state is what tells a node still starting from a max gas limit that
