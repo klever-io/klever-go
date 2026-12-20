@@ -2,6 +2,7 @@ package kdautils
 
 import (
 	"bytes"
+	"encoding/hex"
 	"testing"
 
 	"github.com/klever-io/klever-go/core"
@@ -246,6 +247,17 @@ func TestToMarketID(t *testing.T) {
 	// Test deterministic output
 	result2 := ToMarketID(hasher, randSeed, sender, nonce, contractIndex, marketKeyLength)
 	require.Equal(t, result, result2)
+
+	// Without a salt the id is the one derived before FixAuditChangesV7 (KLC-2802).
+	require.Equal(t, "2533b29aa19422ed", hex.EncodeToString(result))
+
+	txHash := []byte("tx-hash")
+	index := []byte{0, 0, 0, 0, 0, 0, 0, 0}
+	salted := ToMarketID(hasher, randSeed, sender, nonce, contractIndex, marketKeyLength, txHash, index)
+	require.Equal(t, salted, ToMarketID(hasher, randSeed, sender, nonce, contractIndex, marketKeyLength, txHash, index))
+	require.NotEqual(t, result, salted)
+	require.NotEqual(t, salted, ToMarketID(hasher, randSeed, sender, nonce, contractIndex, marketKeyLength, []byte("other-tx"), index))
+	require.NotEqual(t, salted, ToMarketID(hasher, randSeed, sender, nonce, contractIndex, marketKeyLength, txHash, []byte{0, 0, 0, 0, 0, 0, 0, 1}))
 }
 
 func TestToKDAKey(t *testing.T) {
@@ -324,6 +336,42 @@ func TestToAccountProposalVotesKey(t *testing.T) {
 			require.Equal(t, []byte(tt.expected), result)
 		})
 	}
+}
+
+func TestToProposalVoterKey(t *testing.T) {
+	tests := []struct {
+		name       string
+		proposalID uint64
+		hexAddress string
+		expected   string
+	}{
+		{"Empty address", 1, "", "PROPVOTER/1/"},
+		{"Basic address", 1, "abcdef", "PROPVOTER/1/abcdef"},
+		{"Large ID", 999999, "abcdef", "PROPVOTER/999999/abcdef"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := ToProposalVoterKey(tt.proposalID, tt.hexAddress)
+			require.Equal(t, []byte(tt.expected), result)
+		})
+	}
+}
+
+func TestToProposalVotersPrefix(t *testing.T) {
+	require.Equal(t, []byte("PROPVOTER/1/"), ToProposalVotersPrefix(1))
+	require.Equal(t, []byte("PROPVOTER/12/"), ToProposalVotersPrefix(12))
+
+	require.True(t, bytes.HasPrefix(ToProposalVoterKey(1, "abcdef"), ToProposalVotersPrefix(1)))
+	require.False(t, bytes.HasPrefix(ToProposalVoterKey(12, "abcdef"), ToProposalVotersPrefix(1)))
+}
+
+func TestProposalVoterKeysDoNotOverlapTheOtherProposalKeys(t *testing.T) {
+	prefix := ToProposalVotersPrefix(1)
+
+	require.False(t, bytes.HasPrefix(ToProposalKey(1), prefix))
+	require.False(t, bytes.HasPrefix(ToAccountProposalVotesKey("1/abcdef"), prefix))
+	require.False(t, bytes.HasPrefix(ProposalPreForkVotesKey, prefix))
 }
 
 func TestActiveProposalIDs(t *testing.T) {

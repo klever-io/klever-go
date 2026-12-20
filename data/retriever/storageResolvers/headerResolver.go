@@ -91,7 +91,7 @@ func (hdrRes *headerResolver) RequestDataFromHash(hash []byte, _ uint32) error {
 
 	buff, err := hdrRes.hdrStorage.SearchFirst(hash)
 	if err != nil {
-		hdrRes.signalGracefullyClose()
+		hdrRes.signalGracefullyClose(err)
 
 		return err
 	}
@@ -104,7 +104,7 @@ func (hdrRes *headerResolver) RequestDataFromNonce(nonce uint64, epoch uint32) e
 	nonceKey := hdrRes.nonceConverter.ToByteSlice(nonce)
 	hash, err := hdrRes.hdrNoncesStorage.SearchFirst(nonceKey)
 	if err != nil {
-		hdrRes.signalGracefullyClose()
+		hdrRes.signalGracefullyClose(err)
 
 		return err
 	}

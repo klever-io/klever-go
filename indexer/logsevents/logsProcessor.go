@@ -2,6 +2,7 @@ package logsevents
 
 import (
 	"encoding/hex"
+	"sort"
 	"strings"
 	"time"
 
@@ -37,7 +38,7 @@ type logsAndEventsProcessor struct {
 	// eventsProcessors is the full set (scDeploy/scInvocation extraction, plus the cheap
 	// informative-status tracking); lightweightProcessors holds only the latter. Kept as
 	// two slices sharing the same informativeLogsProcessor instance, rather than filtering
-	// eventsProcessors per call, so ExtractDataFromLogs(full=false) never even reaches the
+	// eventsProcessors per call, so ExtractTransactionDataFromLogs never even reaches the
 	// scDeploy/scInvocation processors' address-decoding of contract-controlled event
 	// topics — those results (ScDeploys/AlteredSCs) are Elasticsearch-only and unused by
 	// the websocket payload, so paying their cost when no indexer will consume them is
@@ -48,23 +49,35 @@ type logsAndEventsProcessor struct {
 	logsData *logsData
 }
 
-// ExtractDataFromLogs extracts data from the provided logs and events, always setting the
-// cheap per-tx tracking (HasLogs/HasOperations/Status via informativeLogsProcessor) needed
-// for websocket payload parity. full additionally runs the scDeploy/scInvocation
-// processors and populates the returned ScDeploys/AlteredSCs — pass true only when the
-// caller will actually index them (Elasticsearch enabled); the websocket dispatcher never
-// reads those fields.
+// ExtractDataFromLogs extracts data from the provided logs and events: the per-tx fields
+// (see ExtractTransactionDataFromLogs) plus the ScDeploys/AlteredSCs the Elasticsearch
+// indexer stores.
 func (lep *logsAndEventsProcessor) ExtractDataFromLogs(
 	pool *indexer.Pool,
 	txs []*data.Transaction,
 	timestamp int64,
-	full bool,
+) *data.PreparedLogsResults {
+	return lep.extractDataFromLogs(lep.eventsProcessors, pool, txs, timestamp)
+}
+
+// ExtractTransactionDataFromLogs sets only the per-tx fields the logs determine
+// (HasLogs/HasOperations/SCAddresses, and Status via informativeLogsProcessor), which the
+// websocket payload reports. It skips the scDeploy/scInvocation processors, whose
+// ScDeploys/AlteredSCs only the Elasticsearch indexer consumes.
+func (lep *logsAndEventsProcessor) ExtractTransactionDataFromLogs(
+	pool *indexer.Pool,
+	txs []*data.Transaction,
+) {
+	lep.extractDataFromLogs(lep.lightweightProcessors, pool, txs, 0)
+}
+
+func (lep *logsAndEventsProcessor) extractDataFromLogs(
+	procs []eventsProcessor,
+	pool *indexer.Pool,
+	txs []*data.Transaction,
+	timestamp int64,
 ) *data.PreparedLogsResults {
 	lep.logsData = newLogsData(timestamp, txs)
-	procs := lep.lightweightProcessors
-	if full {
-		procs = lep.eventsProcessors
-	}
 
 	for _, txLog := range pool.Logs {
 		if txLog == nil || check.IfNil(txLog.LogHandler) {
@@ -79,6 +92,7 @@ func (lep *logsAndEventsProcessor) ExtractDataFromLogs(
 		tx, ok := lep.logsData.txsMap[txHashHexEncoded]
 		if ok {
 			tx.HasLogs = true
+			tx.SCAddresses = lep.smartContractAddresses(tx.SCAddresses, txLog.GetAddress(), events)
 			continue
 		}
 	}
@@ -87,6 +101,63 @@ func (lep *logsAndEventsProcessor) ExtractDataFromLogs(
 		ScDeploys:  lep.logsData.scDeploys,
 		AlteredSCs: lep.logsData.alteredSC,
 	}
+}
+
+// smartContractAddresses returns the distinct smart contracts that took part in a
+// transaction, bech32 encoded and sorted, merged into whatever an earlier log of the same
+// transaction already contributed. The log's own address is the contract the transaction
+// invoked; each event's address is the contract that emitted it, which differs from the
+// log's address inside an inner call and is how a contract reached through another
+// contract gets listed. Wallets are left out, and so is the empty system address, which
+// IsSmartContractAddress accepts through its IsEmptyAddress branch. Nil when nothing
+// qualifies, so the field stays off the document.
+//
+// This runs in the events loop rather than as an eventsProcessor on purpose: processEvent
+// returns on the first processor that reports an event as processed, so a processor keyed
+// on the same identifiers as an existing one would either shadow it or be shadowed by it.
+func (lep *logsAndEventsProcessor) smartContractAddresses(
+	existing []string,
+	logAddress []byte,
+	events []transaction.EventHandler,
+) []string {
+	// Allocated on the first qualifying address: most logs belong to plain transfers and
+	// name no contract at all, and this runs once per log of every block.
+	var seen map[string]struct{}
+	add := func(encoded string) {
+		if seen == nil {
+			seen = make(map[string]struct{}, len(existing)+2)
+			for _, address := range existing {
+				seen[address] = struct{}{}
+			}
+		}
+		seen[encoded] = struct{}{}
+	}
+	addIfContract := func(address []byte) {
+		if core.IsEmptyAddress(address) || !core.IsSmartContractAddress(address) {
+			return
+		}
+		add(lep.pubKeyConverter.Encode(address))
+	}
+
+	addIfContract(logAddress)
+	for _, event := range events {
+		if check.IfNil(event) {
+			continue
+		}
+		addIfContract(event.GetAddress())
+	}
+
+	if len(seen) == 0 {
+		return existing
+	}
+
+	addresses := make([]string, 0, len(seen))
+	for address := range seen {
+		addresses = append(addresses, address)
+	}
+	sort.Strings(addresses)
+
+	return addresses
 }
 
 func newLogsData(

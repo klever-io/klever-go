@@ -10,6 +10,7 @@ import (
 
 	"github.com/klever-io/klever-go/common/mock"
 	"github.com/klever-io/klever-go/core"
+	"github.com/klever-io/klever-go/core/kapp"
 	"github.com/klever-io/klever-go/core/process/rating"
 	"github.com/klever-io/klever-go/crypto/hashing/sha256"
 	"github.com/klever-io/klever-go/data/state"
@@ -52,7 +53,7 @@ func BenchmarkProcessEconomicsEndOfEpoch_Production(b *testing.B) {
 				peerAcc.AddToAccumulatedFees(1000000)
 			}
 
-			err := v.ProcessEconomicsEndOfEpoch(currentEpoch, validatorInfos)
+			err := v.ProcessEconomicsEndOfEpoch(currentEpoch, validatorInfos, kapp.ElectionParams{})
 			if err != nil {
 				b.Fatalf("ProcessEconomicsEndOfEpoch failed: %v", err)
 			}
@@ -75,7 +76,7 @@ func BenchmarkProcessEconomicsEndOfEpoch_Production(b *testing.B) {
 				peerAcc.AddToAccumulatedFees(1000000)
 			}
 
-			err := v.ProcessEconomicsEndOfEpoch(currentEpoch, validatorInfos)
+			err := v.ProcessEconomicsEndOfEpoch(currentEpoch, validatorInfos, kapp.ElectionParams{})
 			if err != nil {
 				b.Fatalf("ProcessEconomicsEndOfEpoch failed: %v", err)
 			}
@@ -332,8 +333,8 @@ func setupProductionBenchmark(b *testing.B, numValidators, bucketsPerValidator, 
 	accCacher.ResetAll(true)
 	verifyKapp, _ := accCacher.LoadKApp(kapps.ValidatorsKAppAddress)
 	testKey := []byte(VALIDATOR_BUCKETS + kapps.Sp + string(validatorInfos[0].OwnerAddress))
-	testData := verifyKapp.GetStorage(testKey)
-	if len(testData) == 0 {
+	testData, errRead := verifyKapp.GetStorageWithError(testKey)
+	if errRead != nil || len(testData) == 0 {
 		b.Fatalf("VERIFICATION FAILED: Cannot retrieve bucket data after reset (key length: %d)", len(testKey))
 	}
 	testPeerData := &PeerData{}

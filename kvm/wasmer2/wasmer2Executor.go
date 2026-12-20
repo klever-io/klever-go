@@ -1,6 +1,8 @@
 package wasmer2
 
 import (
+	"fmt"
+	"runtime"
 	"unsafe"
 
 	"github.com/klever-io/klever-go/kvm/executor"
@@ -13,41 +15,63 @@ var _ executor.Executor = (*Wasmer2Executor)(nil)
 type Wasmer2Executor struct {
 	cgoExecutor *cWasmerExecutorT
 
-	vmHookPointers *cWasmerVmHookPointers
-	vmHooks        executor.VMHooks
-	vmHooksPtr     uintptr
-	vmHooksPtrPtr  unsafe.Pointer
+	vmHooksCell unsafe.Pointer
 
 	opcodeCost *OpcodeCost
 }
 
 // CreateExecutor creates a new wasmer executor.
 func CreateExecutor() (*Wasmer2Executor, error) {
+	err := checkStructLayout(ErrOpcodeCostLayoutMismatch, libraryOpcodeCostSize(), unsafe.Sizeof(OpcodeCost{}))
+	if err != nil {
+		return nil, err
+	}
+	err = checkStructLayout(ErrCompilationOptionsLayoutMismatch,
+		libraryCompilationOptionsSize(), unsafe.Sizeof(executor.CompilationOptions{}))
+	if err != nil {
+		return nil, err
+	}
+
 	vmHookPointers := populateCgoFunctionPointers()
-	// #nosec G103: unsafe.Pointer is used to convert to uintptr
-	localPtr := uintptr(unsafe.Pointer(vmHookPointers))
-	// #nosec G103 G115: unsafe.Pointer is used to convert to uintptr
-	localPtrPtr := unsafe.Pointer(&localPtr)
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	pinner.Pin(vmHookPointers)
 
 	var c_executor *cWasmerExecutorT
 
-	var result = cWasmerNewExecutor(
-		&c_executor,
-		localPtrPtr,
-	)
-
-	if result != cWasmerOk {
-		return nil, newWrappedError(ErrFailedInstantiation)
+	err = callExecutor(ErrFailedInstantiation, func() cWasmerResultT {
+		return cWasmerNewExecutor(
+			&c_executor,
+			// #nosec G103: unsafe.Pointer is used to pass the pinned hook pointers
+			unsafe.Pointer(&vmHookPointers),
+		)
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	cWasmerForceInstallSighandlers()
 
 	executor := &Wasmer2Executor{
-		cgoExecutor:    c_executor,
-		vmHookPointers: vmHookPointers,
+		cgoExecutor: c_executor,
 	}
 
 	return executor, nil
+}
+
+// libraryOpcodeCostSize and libraryCompilationOptionsSize report the struct
+// sizes the executor library reads. Variables so tests can stand in a
+// mismatched library.
+var libraryOpcodeCostSize = cWasmerOpcodeCostSize
+var libraryCompilationOptionsSize = cWasmerCompilationOptionsSize
+
+// checkStructLayout refuses an executor library whose struct size differs
+// from the Go struct passed to it by pointer.
+func checkStructLayout(mismatch error, librarySize uint32, goSize uintptr) error {
+	if uintptr(librarySize) != goSize {
+		return fmt.Errorf("%w: library %d bytes, Go %d bytes", mismatch, librarySize, goSize)
+	}
+	return nil
 }
 
 // SetOpcodeCosts sets gas costs globally inside the Wasmer executor.
@@ -82,22 +106,24 @@ func (wasmerExecutor *Wasmer2Executor) NewInstanceWithOptions(
 	var c_instance *cWasmerInstanceT
 
 	if len(contractCode) == 0 {
-		return nil, newWrappedError(ErrInvalidBytecode)
+		return nil, errEmptyBytecode
 	}
 
 	// #nosec G103: unsafe.Pointer is used to convert to cWasmerCompilationOptions
 	cOptions := unsafe.Pointer(&options)
-	var compileResult = cWasmerInstantiateWithOptions(
-		wasmerExecutor.cgoExecutor,
-		&c_instance,
-		// #nosec G103: unsafe.Pointer is used to convert to cUint
-		(*cUchar)(unsafe.Pointer(&contractCode[0])),
-		cUint(len(contractCode)), // #nosec G115
-		(*cWasmerCompilationOptions)(cOptions),
-	)
 
-	if compileResult != cWasmerOk {
-		return nil, newWrappedError(ErrFailedInstantiation)
+	err := callExecutor(ErrFailedInstantiation, func() cWasmerResultT {
+		return cWasmerInstantiateWithOptions(
+			wasmerExecutor.cgoExecutor,
+			&c_instance,
+			// #nosec G103: unsafe.Pointer is used to convert to cUint
+			(*cUchar)(unsafe.Pointer(&contractCode[0])),
+			cUint(len(contractCode)), // #nosec G115
+			(*cWasmerCompilationOptions)(cOptions),
+		)
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	return newInstance(c_instance)
@@ -112,22 +138,24 @@ func (wasmerExecutor *Wasmer2Executor) NewInstanceFromCompiledCodeWithOptions(
 	var c_instance *cWasmerInstanceT
 
 	if len(compiledCode) == 0 {
-		return nil, newWrappedError(ErrInvalidBytecode)
+		return nil, errEmptyBytecode
 	}
 
 	// #nosec G103: unsafe.Pointer is used to convert to cWasmerCompilationOptions
 	cOptions := unsafe.Pointer(&options)
-	var compileResult = cWasmerInstanceFromCache(
-		wasmerExecutor.cgoExecutor,
-		&c_instance,
-		// #nosec G103: unsafe.Pointer is used to convert to cUchar
-		(*cUchar)(unsafe.Pointer(&compiledCode[0])),
-		cUint32T(len(compiledCode)), // #nosec G115
-		(*cWasmerCompilationOptions)(cOptions),
-	)
 
-	if compileResult != cWasmerOk {
-		return nil, newWrappedError(ErrFailedInstantiation)
+	err := callExecutor(ErrFailedInstantiation, func() cWasmerResultT {
+		return cWasmerInstanceFromCache(
+			wasmerExecutor.cgoExecutor,
+			&c_instance,
+			// #nosec G103: unsafe.Pointer is used to convert to cUchar
+			(*cUchar)(unsafe.Pointer(&compiledCode[0])),
+			cUint32T(len(compiledCode)), // #nosec G115
+			(*cWasmerCompilationOptions)(cOptions),
+		)
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	return newInstance(c_instance)
@@ -138,15 +166,27 @@ func (wasmerExecutor *Wasmer2Executor) IsInterfaceNil() bool {
 	return wasmerExecutor == nil
 }
 
-// InitVMHooks inits the VM hooks
-func (wasmerExecutor *Wasmer2Executor) initVMHooks(vmHooks executor.VMHooks) {
-	wasmerExecutor.vmHooks = vmHooks
-	// #nosec G103: unsafe.Pointer is used to convert to uintptr
-	localPtr := uintptr(unsafe.Pointer(&wasmerExecutor.vmHooks))
-	wasmerExecutor.vmHooksPtr = localPtr
-	// #nosec G103 G115: unsafe.Pointer is used to convert to uintptr
-	wasmerExecutor.vmHooksPtrPtr = unsafe.Pointer(&localPtr)
-	cWasmerExecutorContextDataSet(wasmerExecutor.cgoExecutor, wasmerExecutor.vmHooksPtrPtr)
+// initVMHooks inits the VM hooks
+//
+// The hooks are kept in a package-level registry and C stores, as the executor
+// context data, a C-allocated cell holding their index in it. A host-function
+// callback reads the index back and takes the hooks from the registry, so C
+// never holds a Go pointer. The executor library refuses the context data
+// while an instance of the executor exists. Registry entries are never
+// released, so the hooks stay reachable for the life of the process, and
+// vm_exec_executor_destroy is not bound, so the cell is never freed either.
+func (wasmerExecutor *Wasmer2Executor) initVMHooks(vmHooks executor.VMHooks) error {
+	cell := cNewVMHooksIndexCell(registeredVMHooks.add(vmHooks))
+	err := callExecutor(ErrFailedVMHooksSetup, func() cWasmerResultT {
+		return cWasmerExecutorContextDataSet(wasmerExecutor.cgoExecutor, cell)
+	})
+	if err != nil {
+		cFree(cell)
+		return err
+	}
+
+	wasmerExecutor.vmHooksCell = cell
+	return nil
 }
 
 func (wasmerExecutor *Wasmer2Executor) extractOpcodeCost(wasmOps *executor.WASMOpcodeCost) *OpcodeCost {
@@ -269,11 +309,6 @@ func (wasmerExecutor *Wasmer2Executor) extractOpcodeCost(wasmOps *executor.WASMO
 		ReturnCall:         wasmOps.ReturnCall,
 		ReturnCallIndirect: wasmOps.ReturnCallIndirect,
 		Select:             wasmOps.Select,
-		TableGet:           wasmOps.TableGet,
-		TableGrow:          wasmOps.TableGrow,
-		TableInit:          wasmOps.TableInit,
-		TableSet:           wasmOps.TableSet,
-		TableSize:          wasmOps.TableSize,
 		Throw:              wasmOps.Throw,
 		Try:                wasmOps.Try,
 		TypedSelect:        wasmOps.TypedSelect,

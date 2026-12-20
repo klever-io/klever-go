@@ -78,6 +78,10 @@ BaseOpsAPICost:
   DeleteFromReturnData: 100
   GetCodeMetadata: 10
   IsBuiltinFunction: 10
+  GetKDATokenData: 15000
+  GetUserKDA: 9000
+  GetSFTMetadata: 5000
+  GetKDARoles: 4000
 
 EthAPICost:
   UseGas: 100
@@ -198,6 +202,13 @@ ManagedBufferAPICost:
   MBufferSetRandom: 6000
   MBufferToBigFloat: 2000
   MBufferFromBigFloat: 2000
+
+ManagedMapAPICost:
+  ManagedMapNew: 10000
+  ManagedMapPut: 10000
+  ManagedMapGet: 10000
+  ManagedMapRemove: 10000
+  ManagedMapContains: 10000
 
 BigFloatAPICost:
   BigFloatNewFromParts: 3000
@@ -413,15 +424,6 @@ WASMOpcodeCost:
   DataDrop: 5
   MemoryCopy: 5
   MemoryFill: 5
-  TableInit: 10
-  TableInitPerElement: 10
-  ElemDrop: 10
-  TableCopy: 10
-  TableFill: 10
-  TableGet: 10
-  TableSet: 10
-  TableGrow: 10
-  TableSize: 10
   AtomicNotify: 1000000
   I32AtomicWait: 1000000
   I64AtomicWait: 1000000

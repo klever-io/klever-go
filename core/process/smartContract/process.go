@@ -60,33 +60,33 @@ type scProcessor struct {
 	txFeeHandler   process.TransactionFeeHandler
 	economicsFee   process.EconomicsDataHandler
 
-	builtInGasCosts     map[string]uint64
-	persistPerByte      uint64
-	storePerByte        uint64
-	mutGasLock          sync.RWMutex
-	txLogsProcessor     process.TransactionLogProcessor
-	vmOutputCacher      storage.Cacher
-	isGenesisProcessing bool
+	builtInGasCosts map[string]uint64
+	persistPerByte  uint64
+	storePerByte    uint64
+	mutGasLock      sync.RWMutex
+	txLogsProcessor process.TransactionLogProcessor
+	vmOutputCacher  storage.Cacher
+	allowDeploy     bool
 }
 
 // ArgsNewSmartContractProcessor defines the arguments needed for new smart contract processor
 type ArgsNewSmartContractProcessor struct {
-	VmContainer         process.VirtualMachinesContainer
-	ArgsParser          process.ArgumentsParser
-	Hasher              hashing.Hasher
-	Marshalizer         marshal.Marshalizer
-	BlockChainHook      process.BlockChainHookHandler
-	BuiltInFunctions    vmcommon.BuiltInFunctionContainer
-	PubkeyConv          core.PubkeyConverter
-	TxFeeHandler        process.TransactionFeeHandler
-	EconomicsFee        process.EconomicsDataHandler
-	GasSchedule         core.GasScheduleNotifier
-	TxLogsProcessor     process.TransactionLogProcessor
-	ForkController      core.ForkController
-	VMOutputCacher      storage.Cacher
-	WasmVMChangeLocker  common.Locker
-	AccountsCacher      state.AccountsCacher
-	IsGenesisProcessing bool
+	VmContainer        process.VirtualMachinesContainer
+	ArgsParser         process.ArgumentsParser
+	Hasher             hashing.Hasher
+	Marshalizer        marshal.Marshalizer
+	BlockChainHook     process.BlockChainHookHandler
+	BuiltInFunctions   vmcommon.BuiltInFunctionContainer
+	PubkeyConv         core.PubkeyConverter
+	TxFeeHandler       process.TransactionFeeHandler
+	EconomicsFee       process.EconomicsDataHandler
+	GasSchedule        core.GasScheduleNotifier
+	TxLogsProcessor    process.TransactionLogProcessor
+	ForkController     core.ForkController
+	VMOutputCacher     storage.Cacher
+	WasmVMChangeLocker common.Locker
+	AccountsCacher     state.AccountsCacher
+	AllowDeploy        bool
 }
 
 // NewSmartContractProcessor creates a smart contract processor that creates and interprets VM data
@@ -140,24 +140,24 @@ func NewSmartContractProcessor(args ArgsNewSmartContractProcessor) (*scProcessor
 	builtInFuncCost := args.GasSchedule.LatestGasSchedule()[common.BuiltInCost]
 	baseOperationCost := args.GasSchedule.LatestGasSchedule()[common.BaseOperationCost]
 	sc := &scProcessor{
-		vmContainer:         args.VmContainer,
-		argsParser:          args.ArgsParser,
-		hasher:              args.Hasher,
-		marshalizer:         args.Marshalizer,
-		blockChainHook:      args.BlockChainHook,
-		pubkeyConv:          args.PubkeyConv,
-		txFeeHandler:        args.TxFeeHandler,
-		economicsFee:        args.EconomicsFee,
-		builtInGasCosts:     builtInFuncCost,
-		txLogsProcessor:     args.TxLogsProcessor,
-		forkController:      args.ForkController,
-		builtInFunctions:    args.BuiltInFunctions,
-		isGenesisProcessing: args.IsGenesisProcessing,
-		wasmVMChangeLocker:  args.WasmVMChangeLocker,
-		vmOutputCacher:      args.VMOutputCacher,
-		accountsCacher:      args.AccountsCacher,
-		storePerByte:        baseOperationCost["StorePerByte"],
-		persistPerByte:      baseOperationCost["PersistPerByte"],
+		vmContainer:        args.VmContainer,
+		argsParser:         args.ArgsParser,
+		hasher:             args.Hasher,
+		marshalizer:        args.Marshalizer,
+		blockChainHook:     args.BlockChainHook,
+		pubkeyConv:         args.PubkeyConv,
+		txFeeHandler:       args.TxFeeHandler,
+		economicsFee:       args.EconomicsFee,
+		builtInGasCosts:    builtInFuncCost,
+		txLogsProcessor:    args.TxLogsProcessor,
+		forkController:     args.ForkController,
+		builtInFunctions:   args.BuiltInFunctions,
+		allowDeploy:        args.AllowDeploy,
+		wasmVMChangeLocker: args.WasmVMChangeLocker,
+		vmOutputCacher:     args.VMOutputCacher,
+		accountsCacher:     args.AccountsCacher,
+		storePerByte:       baseOperationCost["StorePerByte"],
+		persistPerByte:     baseOperationCost["PersistPerByte"],
 	}
 
 	var err error
@@ -178,14 +178,31 @@ func (sc *scProcessor) GasScheduleChange(gasSchedule map[string]map[string]uint6
 	sc.mutGasLock.Lock()
 	defer sc.mutGasLock.Unlock()
 
-	builtInFuncCost := gasSchedule[common.BuiltInCost]
-	if builtInFuncCost == nil {
+	err := CheckGasSchedule(gasSchedule)
+	if err != nil {
+		log.Error("cannot apply new gas schedule, keeping the previous one", "error", err)
 		return
 	}
 
-	sc.builtInGasCosts = builtInFuncCost
+	sc.builtInGasCosts = gasSchedule[common.BuiltInCost]
 	sc.storePerByte = gasSchedule[common.BaseOperationCost]["StorePerByte"]
 	sc.persistPerByte = gasSchedule[common.BaseOperationCost]["PersistPerByte"]
+}
+
+// CheckGasSchedule returns an error when the gas schedule lacks the built-in costs or a per-byte
+// storage cost the smart contract processor reads
+func CheckGasSchedule(gasSchedule map[string]map[string]uint64) error {
+	if gasSchedule[common.BuiltInCost] == nil {
+		return fmt.Errorf("%w: %s is missing", common.ErrInvalidGasSchedule, common.BuiltInCost)
+	}
+	for _, name := range []string{"StorePerByte", "PersistPerByte"} {
+		if gasSchedule[common.BaseOperationCost][name] == 0 {
+			return fmt.Errorf("%w: %s.%s has been set to 0 or is not set",
+				common.ErrInvalidGasSchedule, common.BaseOperationCost, name)
+		}
+	}
+
+	return nil
 }
 
 // SetVMExecutionMode sets the execution mode on the WASM VM
@@ -218,6 +235,13 @@ func (sc *scProcessor) GetVMExecutionMode() vmcommon.ExecutionMode {
 	}
 
 	return vm.GetExecutionMode()
+}
+
+// DiscardTxOutput drops the logs and cached VM output of a tx whose local run is reverted
+func (sc *scProcessor) DiscardTxOutput(txHash []byte) {
+	sc.txLogsProcessor.RemoveLog(txHash)
+	// guard only: block processing uses a disabled cache and the simulator never discards
+	sc.vmOutputCacher.Remove(txHash)
 }
 
 func (sc *scProcessor) checkTxValidity(tc data.SmartContractHandler) error {
@@ -584,6 +608,12 @@ func (sc *scProcessor) DeploySmartContract(ctx kapp.KappContext, tc data.SmartCo
 	sw.Stop("deploy")
 	duration := sw.GetMeasurement("deploy")
 
+	// From V7 a deploy records its execution time like a call, so the leader-versus-validator
+	// result check (validateTransactionResult) runs for it.
+	if sc.forkController.FixAuditChangesV7() {
+		ctx.SetExecutionTime(duration)
+	}
+
 	if duration > executeDurationAlarmThreshold {
 		log.Debug(fmt.Sprintf("scProcessor.DeploySmartContract(): execution took > %s", executeDurationAlarmThreshold), "tx hash", ctx.TxHash(), "sc", tc.GetAddress(), "duration", duration, "returnCode", returnCode, "err", err)
 	} else {
@@ -591,6 +621,16 @@ func (sc *scProcessor) DeploySmartContract(ctx kapp.KappContext, tc data.SmartCo
 	}
 
 	return returnCode, err
+}
+
+// deployVMErrorReturnCode keeps a VM timeout's VMExecutionFailed from V7, as calls do, so CASE 1a
+// of the result check sees it; every other VM error stays VMUserError.
+func deployVMErrorReturnCode(vmOutput *vmcommon.VMOutput, fixAuditChangesV7 bool) vmcommon.ReturnCode {
+	if fixAuditChangesV7 && vmOutput != nil && vmOutput.ReturnCode == vmcommon.VMExecutionFailed {
+		return vmcommon.VMExecutionFailed
+	}
+
+	return vmcommon.VMUserError
 }
 
 func (sc *scProcessor) doDeploySmartContract(
@@ -608,8 +648,7 @@ func (sc *scProcessor) doDeploySmartContract(
 	txHash := ctx.TxHash()
 
 	var vmOutput *vmcommon.VMOutput
-	shouldAllowDeploy := sc.isGenesisProcessing
-	if !shouldAllowDeploy {
+	if !sc.allowDeploy {
 		log.Trace("deploy is disabled")
 		return vmcommon.VMUserError, sc.ProcessIfError(ctx, tc, process.ErrSmartContractDeploymentIsDisabled.Error(), []byte(""))
 	}
@@ -639,7 +678,7 @@ func (sc *scProcessor) doDeploySmartContract(
 	sc.wasmVMChangeLocker.RUnlock()
 	if err != nil {
 		log.Debug("VM error", "error", err.Error())
-		return vmcommon.VMUserError, sc.ProcessIfError(ctx, tc, err.Error(), []byte(""))
+		return deployVMErrorReturnCode(vmOutput, sc.forkController.FixAuditChangesV7()), sc.ProcessIfError(ctx, tc, err.Error(), []byte(""))
 	}
 
 	if vmOutput == nil {
@@ -708,15 +747,23 @@ func (sc *scProcessor) doDeploySmartContract(
 }
 
 func (sc *scProcessor) printScDeployed(sender []byte, vmOutput *vmcommon.VMOutput) [][]byte {
+	fixV7 := sc.forkController.FixAuditChangesV7()
 	deployedSC := make([][]byte, 0)
 	scGenerated := make([]string, 0, len(vmOutput.OutputAccounts))
-	for _, account := range vmOutput.OutputAccounts {
+	// From FixAuditChangesV7 the accounts are visited in address order, so the deploy receipts are in the same order on every node.
+	for _, key := range types.OrderedKeys(vmOutput.OutputAccounts, fixV7) {
+		account := vmOutput.OutputAccounts[key]
 		if account == nil {
 			continue
 		}
 
 		addr := account.Address
 		if !core.IsSmartContractAddress(addr) {
+			continue
+		}
+		// From FixAuditChangesV7 only a contract whose code this deploy writes gets a deploy receipt, the same test
+		// updateSmartContractCode applies; a contract the constructor only calls or pays was not deployed.
+		if fixV7 && len(account.Code) == 0 {
 			continue
 		}
 
@@ -731,26 +778,56 @@ func (sc *scProcessor) printScDeployed(sender []byte, vmOutput *vmcommon.VMOutpu
 	return deployedSC
 }
 
-// deposit call values into contract account
+// processSCPayment deposits the call value of tc, one transfer per asset in DeterministicMap order,
+// from the sender into the contract. From FixAuditChangesV7 the transfers settle as one accounts
+// TransferBatch, which checks all of them before moving any: an asset that fails its checks leaves
+// no other asset of the call value paid. Before the fork each asset is paid before the next one is
+// checked.
 func (sc *scProcessor) processSCPayment(tc data.SmartContractHandler, acntSnd state.UserAccountHandler) error {
 	accKapp := sc.blockChainHook.GetKAppController().GetAccountsKApp()
-	dMap := types.NewDeterministicMap(tc.GetCallValue())
-	// sub from sender the call value
-	return dMap.Each(func(assetID string, cvwr *transaction.CallValue) error {
-		transferContract := transaction.TransferContract{
+	contracts := callValueTransfers(tc)
+
+	if sc.forkController.FixAuditChangesV7() {
+		resultCode, err := accKapp.TransferBatch(transaction.TXContract_SmartContractType, acntSnd.AddressBytes(), contracts)
+		return callValuePaymentError(resultCode, err)
+	}
+
+	for _, transferContract := range contracts {
+		resultCode, err := accKapp.Transfer(transaction.TXContract_SmartContractType, acntSnd.AddressBytes(), transferContract)
+		if err := callValuePaymentError(resultCode, err); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// callValueTransfers returns the account transfer that pays each asset of tc's call value to the
+// contract, in DeterministicMap order.
+func callValueTransfers(tc data.SmartContractHandler) []*transaction.TransferContract {
+	callValue := tc.GetCallValue()
+	contracts := make([]*transaction.TransferContract, 0, len(callValue))
+	_ = types.NewDeterministicMap(callValue).Each(func(assetID string, cvwr *transaction.CallValue) error {
+		contracts = append(contracts, &transaction.TransferContract{
 			ToAddress:    tc.GetAddress(),
 			Amount:       cvwr.Amount,
 			AssetID:      []byte(assetID),
 			KDARoyalties: cvwr.KDARoyalties,
 			KLVRoyalties: cvwr.KLVRoyalties,
-		}
-		// execute transfer without royalties as it will be deducted from sender account
-		resultCode, err := accKapp.Transfer(transaction.TXContract_SmartContractType, acntSnd.AddressBytes(), &transferContract)
-		if err != nil {
-			return fmt.Errorf("result code: %d, %v", resultCode, err)
-		}
+		})
 		return nil
 	})
+
+	return contracts
+}
+
+// callValuePaymentError is the error processSCPayment reports for a failed call-value transfer.
+func callValuePaymentError(resultCode transaction.Transaction_TXResultCode, err error) error {
+	if err != nil {
+		return fmt.Errorf("result code: %d, %v", resultCode, err)
+	}
+
+	return nil
 }
 
 func (sc *scProcessor) processVMOutput(
@@ -802,6 +879,13 @@ func (sc *scProcessor) processSCOutputAccounts(
 	outputAccounts []*vmcommon.OutputAccount,
 ) error {
 	for _, outAcc := range outputAccounts {
+		// from FixAuditChangesV6 no user account may exist under an address that is not pubkey-length,
+		// so loading one here, which creates and persists it, is refused instead
+		if sc.forkController.FixAuditChangesV6() && len(outAcc.Address) != sc.pubkeyConv.Len() {
+			log.Warn("processSCOutputAccounts", "error", process.ErrInvalidOutputAccountAddressLength, "addressLength", len(outAcc.Address))
+			return process.ErrInvalidOutputAccountAddressLength
+		}
+
 		acc, err := sc.getAccountFromAddress(outAcc.Address)
 		if err != nil {
 			return err
@@ -827,10 +911,19 @@ func (sc *scProcessor) processSCOutputAccounts(
 func (sc *scProcessor) saveStorageUpdates(acc state.UserAccountHandler, outAcc *vmcommon.OutputAccount) error {
 	// check if keyValue storage is updating in cacher or writing to AccOutputs...
 	// If saved in cacher, then no need to update states here
-	for _, storeUpdate := range outAcc.StorageUpdates {
+	// From FixAuditChangesV7 the updates are visited in key order, so the first failing guard is the same on every node.
+	for _, key := range types.OrderedKeys(outAcc.StorageUpdates, sc.forkController.FixAuditChangesV7()) {
+		storeUpdate := outAcc.StorageUpdates[key]
 		if sc.forkController.FixAuditChangesV3() && storeUpdate.Written && isProtectedStorageKey(storeUpdate.Offset) {
 			log.Warn("saveKeyValue", "error", process.ErrStoreProtectedKey, "key", storeUpdate.Offset)
 			return process.ErrStoreProtectedKey
+		}
+		if !storeUpdate.Written && sc.forkController.FixAuditChangesV6() {
+			continue
+		}
+		if len(storeUpdate.Data) > 0 && len(storeUpdate.Offset) > common.MaxStorageKeyLength && sc.forkController.FixAuditChangesV6() {
+			log.Warn("saveKeyValue", "error", process.ErrStorageKeyTooLong, "keyLength", len(storeUpdate.Offset))
+			return process.ErrStorageKeyTooLong
 		}
 		err := acc.SaveKeyValue(storeUpdate.Offset, storeUpdate.Data)
 		if err != nil {
@@ -870,7 +963,8 @@ func (sc *scProcessor) updateSmartContractCode(
 	}
 
 	// This check is desirable (not required though) since currently both Wasm VM and IELE send the code in the output account even for "regular" execution
-	sameCode := bytes.Equal(outputAccount.Code, sc.accountsCacher.GetCode(stateAccount.GetCodeHash()))
+	existingCode := sc.accountsCacher.GetCode(stateAccount.GetCodeHash())
+	sameCode := bytes.Equal(outputAccount.Code, existingCode)
 	sameCodeMetadata := bytes.Equal(outputAccountCodeMetadataBytes, stateAccount.GetCodeMetadata())
 	if sameCode && sameCodeMetadata {
 		return nil
@@ -880,13 +974,21 @@ func (sc *scProcessor) updateSmartContractCode(
 	isCodeDeployerSet := len(outputAccount.CodeDeployerAddress) > 0
 	isCodeDeployerOwner := bytes.Equal(currentOwner, outputAccount.CodeDeployerAddress) && isCodeDeployerSet
 
-	noExistingCode := len(sc.accountsCacher.GetCode(stateAccount.GetCodeHash())) == 0
+	noExistingCode := len(existingCode) == 0
 	noExistingOwner := len(currentOwner) == 0
 	currentCodeMetadata := vmcommon.CodeMetadataFromBytes(stateAccount.GetCodeMetadata())
 	newCodeMetadata := vmcommon.CodeMetadataFromBytes(outputAccountCodeMetadataBytes)
 	isUpgradeable := currentCodeMetadata.Upgradeable
 	isDeployment := noExistingCode && noExistingOwner
 	isUpgrade := !isDeployment && isCodeDeployerOwner && isUpgradeable
+
+	// from FixAuditChangesV7 new code is capped at MaxLeafSize so its main-trie entry stays servable over p2p;
+	// the marshalled CodeEntry adds a few bytes, covered by the p2p headroom. This is a backstop: the KVM check
+	// is the authoritative rule, and unlike this one it also sees code staged earlier in the same tx
+	if (isDeployment || isUpgrade) && !sameCode && sc.forkController.FixAuditChangesV7() && uint64(len(outputAccount.Code)) > common.MaxLeafSize {
+		log.Warn("updateSmartContractCode", "error", process.ErrContractCodeTooLarge, "codeLength", len(outputAccount.Code))
+		return process.ErrContractCodeTooLarge
+	}
 
 	entry := &vmcommon.LogEntry{
 		Address: stateAccount.AddressBytes(),
@@ -926,7 +1028,7 @@ func (sc *scProcessor) updateSmartContractCode(
 func (sc *scProcessor) deleteAccounts(deletedAccounts [][]byte) error {
 	for _, value := range deletedAccounts {
 		// delete account code
-		err := sc.accountsCacher.RemoveCode(value)
+		err := sc.removeAccountCode(value)
 		if err != nil {
 			log.Error("deleteAccounts remove code", "address", value, "error", err.Error())
 			return err
@@ -934,6 +1036,27 @@ func (sc *scProcessor) deleteAccounts(deletedAccounts [][]byte) error {
 	}
 
 	return nil
+}
+
+// removeAccountCode empties the account's code. Since FixAuditChangesV6 the shared code
+// entry is left to the account save, which decrements it once against the code hash
+// stored in the trie, so removal is idempotent and an address listed more than once is
+// harmless. Before it, the legacy RemoveCode is kept so pre-fork blocks replay identically.
+func (sc *scProcessor) removeAccountCode(address []byte) error {
+	if !sc.forkController.FixAuditChangesV6() {
+		return sc.accountsCacher.RemoveCode(address)
+	}
+
+	acc, err := sc.accountsCacher.GetExistingUser(address)
+	if err != nil {
+		return err
+	}
+
+	acc.SetCode(make([]byte, 0))
+	acc.SetCodeHash(make([]byte, 0))
+
+	// persists immediately when the cache is off; with the cache on, SaveAll flushes it
+	return sc.accountsCacher.UpdateUser(acc)
 }
 
 func (sc *scProcessor) getAccountFromAddress(address []byte) (state.UserAccountHandler, error) {
@@ -950,21 +1073,27 @@ func (sc *scProcessor) checkUpgradePermission(contract state.UserAccountHandler,
 	if !isUpgradeCalled {
 		return nil
 	}
-	if check.IfNil(contract) {
-		return process.ErrUpgradeNotAllowed
+	// Only the code metadata decides "is a contract" here: an account that was
+	// never deployed to has none, and a deleted contract keeps its metadata so it
+	// is still recognised. The account itself is never nil at this point; the
+	// callers load it with GetExistingUser and prepareExecution rejects nil first.
+	if len(contract.GetCodeMetadata()) == 0 {
+		return process.ErrUpgradeContractNotFound
 	}
 
+	// Each refusal names its own cause so an owner upgrading a non-upgradeable
+	// contract is not sent looking at keys. Not-upgradeable is checked before
+	// ownership because it is the condition no caller can work around.
 	codeMetadata := vmcommon.CodeMetadataFromBytes(contract.GetCodeMetadata())
-	isUpgradeable := codeMetadata.Upgradeable
-	callerAddress := vmInput.CallerAddr
-	ownerAddress := contract.GetOwnerAddress()
-	isCallerOwner := bytes.Equal(callerAddress, ownerAddress)
-
-	if isUpgradeable && isCallerOwner {
-		return nil
+	if !codeMetadata.Upgradeable {
+		return process.ErrUpgradeContractNotUpgradeable
 	}
 
-	return process.ErrUpgradeNotAllowed
+	if !bytes.Equal(vmInput.CallerAddr, contract.GetOwnerAddress()) {
+		return process.ErrUpgradeCallerNotOwner
+	}
+
+	return nil
 }
 
 func (sc *scProcessor) createCompleteEventLogIfNoMoreAction(

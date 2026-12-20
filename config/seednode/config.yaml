@@ -1,18 +1,16 @@
 p2p:
   node:
     port: 37373-37373
-    seed: seed
-    # legacySeed enables the frozen Go 1.18 PRNG for deterministic peer ID generation.
-    # Set to true only for nodes with p2p.node.seed configured that need to preserve
-    # their original peer ID from builds compiled with Go 1.18.
-    legacySeed: false
     maximumExpectedPeerCount: 0
     thresholdMinConnectedPeers: 0
   kadDhtPeerDiscovery:
     enabled: true
+    # `continuous` or `optimized`; see config/node/config.yaml
+    type: continuous
     refreshIntervalInSec: 10
     protocolID: /klv/kad/0.0.1
     initialPeerList:
+    # not applied: the DHT uses kad-dht's default bucket size (20)
     bucketSize: 100
     routingTableRefreshIntervalInSec: 300
   sharding:
@@ -25,7 +23,12 @@ p2p:
     #  `ListsSharder` will split the peers based on the shard membership (intra, cross or unknown)
     #  `OneListSharder` will do just the connection triming (upto TargetPeerCount value) not taking into account
     #              the shard membership of the connected peers
-    #  `NilListSharder` will disable connection trimming (sharder is off)
+    #  `NilListSharder` will disable the sharder's own connection trimming (sharder is off).
+    #              It does not select the connection manager: seed nodes always run a
+    #              no-op one, whatever sharder is set here, so their peer count is bounded
+    #              only by the ResourceManager limits below. Regular nodes run a trimming
+    #              connection manager that protects known validators (see
+    #              connectionManager in config/node/config.yaml).
     type: NilListSharder
   resourceManager:
     # Seed-node policy. Available strategies:

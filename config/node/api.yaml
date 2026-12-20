@@ -13,6 +13,16 @@ apiPackages:
         open: true
       - name: /:address/allowance/list
         open: true
+  # Account inclusion proofs. open/secured follow the same RouterWrapper rules as the
+  # other groups. Historical roots need the state root still stored (pruning off).
+  proof:
+    routes:
+      - name: /address/:address
+        open: true
+      - name: /root-hash/:roothash/address/:address
+        open: true
+      - name: /verify
+        open: true
   subscribe:
     routes:
       # /subscribe is a public WebSocket event feed. `open: true` keeps it enabled for
@@ -38,6 +48,8 @@ apiPackages:
       - name: /by-nonce/:nonce
         open: true
       - name: /by-hash/:hash
+        open: true
+      - name: /epoch-start/:epoch
         open: true
   transaction:
     routes:
@@ -106,6 +118,12 @@ apiPackages:
     routes:
       - name: /log
         open: true
+        secured: true
+  # /debug/pprof/* also requires --profile-mode. open:false leaves the routes unregistered.
+  debug:
+    routes:
+      - name: /pprof
+        open: false
         secured: true
   vm:
     routes:

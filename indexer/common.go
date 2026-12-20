@@ -79,6 +79,7 @@ func getTemplatesKibana() map[string]*bytes.Buffer {
 	indexTemplates[marketplacesIndex] = withKibana.Marketplaces.ToBuffer()
 	indexTemplates[marketplaceOrdersIndex] = withKibana.MarketplaceOrders.ToBuffer()
 	indexTemplates[accountsHistoryIndex] = withKibana.AccountsHistory.ToBuffer()
+	indexTemplates[accountsKDAHistoryIndex] = withKibana.AccountsKDAHistory.ToBuffer()
 	indexTemplates[kdaPoolsIndex] = withKibana.KDAPools.ToBuffer()
 	indexTemplates[iTOsIndex] = withKibana.ITOs.ToBuffer()
 
@@ -102,6 +103,7 @@ func getTemplatesNoKibana() map[string]*bytes.Buffer {
 	indexTemplates[marketplacesIndex] = noKibana.Marketplaces.ToBuffer()
 	indexTemplates[marketplaceOrdersIndex] = noKibana.MarketplaceOrders.ToBuffer()
 	indexTemplates[accountsHistoryIndex] = noKibana.AccountsHistory.ToBuffer()
+	indexTemplates[accountsKDAHistoryIndex] = noKibana.AccountsKDAHistory.ToBuffer()
 	indexTemplates[kdaPoolsIndex] = noKibana.KDAPools.ToBuffer()
 	indexTemplates[iTOsIndex] = noKibana.ITOs.ToBuffer()
 
@@ -115,6 +117,7 @@ func getPolicies() map[string]*bytes.Buffer {
 	indexesPolicies[blockPolicy] = withKibana.BlocksPolicy.ToBuffer()
 	indexesPolicies[ratingPolicy] = withKibana.RatingPolicy.ToBuffer()
 	indexesPolicies[accountsHistoryPolicy] = withKibana.AccountsHistoryPolicy.ToBuffer()
+	indexesPolicies[accountsKDAHistoryPolicy] = withKibana.AccountsKDAHistoryPolicy.ToBuffer()
 
 	return indexesPolicies
 }
@@ -1577,14 +1580,14 @@ func (cm *commonProcessor) convertCreateValidatorContract(createValidatorContrac
 		Parameter: data.CreateValidatorContract{
 			OwnerAddress: cm.addressPubkeyConverter.Encode(createValidatorContract.OwnerAddress),
 			Config: data.ValidatorConfig{
-				BLSPublicKey:        hex.EncodeToString(createValidatorContract.Config.BLSPublicKey),
-				RewardAddress:       cm.addressPubkeyConverter.Encode(createValidatorContract.Config.RewardAddress),
-				CanDelegate:         createValidatorContract.Config.CanDelegate,
-				Commission:          createValidatorContract.Config.Commission,
-				MaxDelegationAmount: createValidatorContract.Config.MaxDelegationAmount,
-				Logo:                createValidatorContract.Config.Logo,
-				URIs:                cm.convertURIs(createValidatorContract.Config.URIs),
-				Name:                createValidatorContract.Config.Name,
+				BLSPublicKey:        hex.EncodeToString(createValidatorContract.GetConfig().GetBLSPublicKey()),
+				RewardAddress:       cm.addressPubkeyConverter.Encode(createValidatorContract.GetConfig().GetRewardAddress()),
+				CanDelegate:         createValidatorContract.GetConfig().GetCanDelegate(),
+				Commission:          createValidatorContract.GetConfig().GetCommission(),
+				MaxDelegationAmount: createValidatorContract.GetConfig().GetMaxDelegationAmount(),
+				Logo:                createValidatorContract.GetConfig().GetLogo(),
+				URIs:                cm.convertURIs(createValidatorContract.GetConfig().GetURIs()),
+				Name:                createValidatorContract.GetConfig().GetName(),
 			},
 		},
 	}
@@ -1598,14 +1601,14 @@ func (cm *commonProcessor) convertValidatorConfigContract(validatorConfigContrac
 		TypeString: transaction.TXContract_ValidatorConfigContractType.String(),
 		Parameter: data.ValidatorConfigContract{
 			Config: data.ValidatorConfig{
-				BLSPublicKey:        hex.EncodeToString(validatorConfigContract.Config.BLSPublicKey),
-				RewardAddress:       cm.addressPubkeyConverter.Encode(validatorConfigContract.Config.RewardAddress),
-				CanDelegate:         validatorConfigContract.Config.CanDelegate,
-				Commission:          validatorConfigContract.Config.Commission,
-				MaxDelegationAmount: validatorConfigContract.Config.MaxDelegationAmount,
-				Logo:                validatorConfigContract.Config.Logo,
-				URIs:                cm.convertURIs(validatorConfigContract.Config.URIs),
-				Name:                validatorConfigContract.Config.Name,
+				BLSPublicKey:        hex.EncodeToString(validatorConfigContract.GetConfig().GetBLSPublicKey()),
+				RewardAddress:       cm.addressPubkeyConverter.Encode(validatorConfigContract.GetConfig().GetRewardAddress()),
+				CanDelegate:         validatorConfigContract.GetConfig().GetCanDelegate(),
+				Commission:          validatorConfigContract.GetConfig().GetCommission(),
+				MaxDelegationAmount: validatorConfigContract.GetConfig().GetMaxDelegationAmount(),
+				Logo:                validatorConfigContract.GetConfig().GetLogo(),
+				URIs:                cm.convertURIs(validatorConfigContract.GetConfig().GetURIs()),
+				Name:                validatorConfigContract.GetConfig().GetName(),
 			},
 		},
 	}
@@ -2326,6 +2329,10 @@ func prepareSerializedAccountBalanceHistory(address string, account *data.Accoun
 	return meta, serializedData, nil
 }
 
+// transactionUpdateScript runs when a transaction document already exists; see
+// prepareSerializedDataForATransaction for why scAddresses is written here as well.
+const transactionUpdateScript = "ctx._source.hash = params.hash; if (params.scAddresses != null) { ctx._source.scAddresses = params.scAddresses }"
+
 func prepareSerializedDataForATransaction(
 	tx *data.Transaction,
 	index string,
@@ -2341,7 +2348,33 @@ func prepareSerializedDataForATransaction(
 	meta := []byte(fmt.Sprintf(`{ "update" : { "_index":"%s", "_id" : "%s" } }%s`, index, tx.Hash, "\n"))
 	log.Trace("indexer tx:", "meta", string(meta), "marshaledTx", string(marshaledTx))
 
-	upsertScript := []byte(fmt.Sprintf(`{"script":{"source":"ctx._source.hash = params.hash","lang": "painless", "params": {"hash": "%s"}},"upsert":%s}`, tx.Hash, string(marshaledTx)))
+	// The upsert body carries the whole document, but a document that already exists only
+	// receives what the script writes. scAddresses is set here as well so a resync or an
+	// import-db replay over existing documents fills the field instead of leaving it to a
+	// separate backfill; null when the transaction has none, and the script leaves the
+	// document alone then rather than writing an empty array.
+	params, err := json.Marshal(map[string]interface{}{
+		"hash":        tx.Hash,
+		"scAddresses": tx.SCAddresses,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// The envelope is marshaled rather than formatted, so a future edit to the script that
+	// adds a quote or a newline cannot break the bulk line silently.
+	upsertScript, err := json.Marshal(map[string]interface{}{
+		"script": map[string]interface{}{
+			"source": transactionUpdateScript,
+			"lang":   "painless",
+			"params": json.RawMessage(params),
+		},
+		"upsert": json.RawMessage(marshaledTx),
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
 	return meta, upsertScript, nil
 }
 

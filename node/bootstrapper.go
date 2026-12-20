@@ -17,6 +17,7 @@ func (n *Node) createMetaChainBootstrapper(slotManager consensus.SlotManager) (p
 		Store:              n.store,
 		Uint64Converter:    n.uint64ByteSliceConverter,
 		BootstrapSlotIndex: n.bootstrapSlotIndex,
+		StartEpoch:         n.startEpoch,
 		NodesCoordinator:   n.nodesCoordinator,
 		EpochStartTrigger:  n.epochStartTrigger,
 		//BlockTracker:        n.blockTracker,

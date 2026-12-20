@@ -94,9 +94,11 @@ func (ep *eventsProcessor) SaveBlock(args *indexerData.ArgsSaveBlockData) {
 		return
 	}
 
-	// Prep runs on the commit goroutine only when websocket subscribers need
-	// it. Indexer-only nodes let the elastic worker re-prep on its own
-	// goroutine via the fallback in elasticProcessor.SaveTransactions.
+	// Prep runs here only when websocket subscribers need it. Otherwise
+	// dataIndexer.SaveBlock preps through PrepareBlockData, still on the
+	// commit goroutine, whenever the accounts index is enabled (KLR-68).
+	// The dispatched account documents ride along in prepared.Accounts so
+	// PrepareBlockData does not resolve those accounts a second time.
 	if wsEnabled {
 		prepared := ep.prepare(args)
 		ep.dispatchBlockEvent(args)
@@ -104,28 +106,67 @@ func (ep *eventsProcessor) SaveBlock(args *indexerData.ArgsSaveBlockData) {
 		if prepared != nil {
 			txsMap = prepared.TxsMap
 			// Run unconditionally (not just when indexerEnabled): this sets
-			// tx.HasLogs/HasOperations/Status, which the websocket payload itself reports —
-			// gating it on indexerEnabled would make a ws-only node and a ws+ES node emit
-			// different payloads for the same block. Doing it here also keeps it
-			// synchronous with dispatchTransactionEvents, so the elastic worker's async
-			// goroutine can't race the hub's marshal of the same prepared.Txs pointers.
-			// full=indexerEnabled: only pay for the ScDeploys/AlteredSCs extraction (which
-			// decodes contract-controlled event topics as addresses) when Elasticsearch
-			// will actually consume it — the websocket payload never reads those fields.
-			prepared.LogsResults = ep.logsAndEventsProc.ExtractDataFromLogs(args.TransactionsPool, prepared.Txs, args.Header.GetTimestamp(), indexerEnabled)
+			// tx.HasLogs/HasOperations/SCAddresses/Status, which the websocket payload itself
+			// reports, so a ws-only node and a ws+ES node emit the same payload for a block.
+			// It runs here, before dispatchTransactionEvents, because the hub marshals these
+			// structs on its own goroutines afterwards. The ScDeploys/AlteredSCs extraction
+			// is Elasticsearch-only, so the elastic worker runs it on its own
+			// detached copies (detachPreparedBlockData) instead of the commit goroutine
+			// paying for it, with or without subscribers.
+			ep.logsAndEventsProc.ExtractTransactionDataFromLogs(args.TransactionsPool, prepared.Txs)
 			ep.dispatchTransactionEvents(prepared.Txs)
-			ep.dispatchAccountEventsFromAlteredAccounts(args.Header.GetTimestamp(), prepared.Altered.Accounts)
+			prepared.Accounts = ep.dispatchAccountEventsFromAlteredAccounts(args.Header.GetTimestamp(), prepared.Altered.Accounts)
 		}
 		// Dispatched outside the prepared-only branch: a tx-prep failure must not silently
 		// drop a block's logs, same as BLOCKS already ships regardless of prepare().
-		ep.dispatchLogEvents(prepared, args.TransactionsPool, txsMap, args.Header.GetTimestamp())
+		ep.dispatchLogEvents(args.TransactionsPool, txsMap, args.Header.GetTimestamp())
 		if indexerEnabled {
-			args.Prepared = prepared
+			args.Prepared = detachPreparedBlockData(prepared)
 		}
 	}
 
 	if indexerEnabled {
 		ep.indexer.SaveBlock(args)
+	}
+}
+
+// detachPreparedBlockData gives the indexer its own transaction structs. The websocket hub
+// marshals the prepared transactions on its own goroutines while the indexer worker runs
+// ExtractDataFromLogs on them, which writes hasLogs, hasOperations, scAddresses and the
+// status onto the same structs; sharing the pointers is an unsynchronized write against a
+// concurrent read. The copies keep the websocket stream the snapshot it was prepared as.
+// Accounts and AccountsKDA ride along unchanged: they were resolved on this goroutine for
+// the websocket dispatch, and PrepareBlockData reuses that snapshot instead of resolving
+// the accounts a second time. Nil in, nil out, so a block without transactions needs no
+// special case.
+func detachPreparedBlockData(prepared *data.PreparedBlockData) *data.PreparedBlockData {
+	if prepared == nil {
+		return nil
+	}
+
+	txs := make([]*data.Transaction, len(prepared.Txs))
+	txsMap := make(map[string]*data.Transaction, len(prepared.TxsMap))
+	byOriginal := make(map[*data.Transaction]*data.Transaction, len(prepared.Txs))
+	for i, tx := range prepared.Txs {
+		detached := *tx
+		txs[i] = &detached
+		byOriginal[tx] = &detached
+	}
+	for hash, tx := range prepared.TxsMap {
+		if detached, ok := byOriginal[tx]; ok {
+			txsMap[hash] = detached
+			continue
+		}
+		detached := *tx
+		txsMap[hash] = &detached
+	}
+
+	return &data.PreparedBlockData{
+		Txs:         txs,
+		TxsMap:      txsMap,
+		Altered:     prepared.Altered,
+		Accounts:    prepared.Accounts,
+		AccountsKDA: prepared.AccountsKDA,
 	}
 }
 
@@ -182,10 +223,10 @@ func (ep *eventsProcessor) dispatchTransactionEvents(txs []*data.Transaction) {
 // dispatchLogEvents converts the block's raw smart-contract logs into the same shape
 // already used for the Elasticsearch index (bech32 addresses, hex topics/data) and
 // dispatches them as one LOGS event; the websocket hub fans each entry out by its
-// contract address, same as it does per-account for ACCOUNTS. When prepared is non-nil,
-// the conversion is also stashed on it (PreparedBlockData.LogsDB) so the elastic worker's
-// own logs indexing reuses it instead of paying the same bech32/hex-encoding pass twice.
-func (ep *eventsProcessor) dispatchLogEvents(prepared *data.PreparedBlockData, pool *indexerData.Pool, txsMap map[string]*data.Transaction, blockTimestamp int64) {
+// contract address, same as it does per-account for ACCOUNTS. The conversion is not
+// handed to the elastic worker: a queued work item would keep it in memory for as long
+// as Elasticsearch stalls, so the worker converts the logs itself when it takes the job.
+func (ep *eventsProcessor) dispatchLogEvents(pool *indexerData.Pool, txsMap map[string]*data.Transaction, blockTimestamp int64) {
 	if pool == nil || len(pool.Logs) == 0 {
 		return
 	}
@@ -194,9 +235,6 @@ func (ep *eventsProcessor) dispatchLogEvents(prepared *data.PreparedBlockData, p
 	}
 
 	logsDB := ep.logsAndEventsProc.PrepareLogsForDB(pool.Logs, txsMap, blockTimestamp)
-	if prepared != nil {
-		prepared.LogsDB = logsDB
-	}
 	if len(logsDB) == 0 {
 		return
 	}
@@ -209,10 +247,11 @@ func (ep *eventsProcessor) dispatchLogEvents(prepared *data.PreparedBlockData, p
 
 // dispatchAccountEventsFromAlteredAccounts uses GetExistingAccount so that
 // addresses with no persisted state (e.g. ZeroAddress) are silently dropped
-// rather than broadcast as empty ghost accounts.
-func (ep *eventsProcessor) dispatchAccountEventsFromAlteredAccounts(blockTimestamp int64, alteredAccounts data.AlteredAccountsHandler) {
+// rather than broadcast as empty ghost accounts. It returns the dispatched
+// documents; the map is shared with the websocket hub and must not be written.
+func (ep *eventsProcessor) dispatchAccountEventsFromAlteredAccounts(blockTimestamp int64, alteredAccounts data.AlteredAccountsHandler) map[string]*data.AccountInfo {
 	if check.IfNil(ep.accountsDB) || alteredAccounts.Len() == 0 {
-		return
+		return nil
 	}
 
 	accountsMap := make(map[string]*data.AccountInfo, alteredAccounts.Len())
@@ -228,11 +267,9 @@ func (ep *eventsProcessor) dispatchAccountEventsFromAlteredAccounts(blockTimesta
 		accountsMap[info.Address] = info
 	}
 
-	if len(accountsMap) == 0 {
-		return
-	}
-
 	dispatchAccountEvents(accountsMap)
+
+	return accountsMap
 }
 
 // buildAlteredAccountInfo resolves an altered address into an AccountInfo.

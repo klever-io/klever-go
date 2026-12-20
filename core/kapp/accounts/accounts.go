@@ -146,42 +146,28 @@ func (a *accountsKapp) checkReadOnly() error {
 	return nil
 }
 
+// Transfer moves one asset from sender to tc.ToAddress. Once FixAuditChangesV7 is active it checks
+// the whole transfer before moving anything, as a batch of one (see TransferBatch).
 func (a *accountsKapp) Transfer(cType transaction.TXContract_ContractType, sender []byte, tc *transaction.TransferContract) (transaction.Transaction_TXResultCode, error) {
-	if err := a.checkReadOnly(); err != nil {
-		return transaction.Transaction_KAPPError, err
+	if !a.forkController.FixAuditChangesV7() {
+		return a.transferLegacy(cType, sender, tc)
 	}
 
-	acntSrc, acntDst, resultCode, err := a.validateAndLoadAccounts(sender, tc)
+	return a.TransferBatch(cType, sender, []*transaction.TransferContract{tc})
+}
+
+// transferLegacy is Transfer before FixAuditChangesV7, where each step checks and then moves value
+// before the next step runs. Its behaviour is kept unchanged, with the opening checks in
+// resolveTransfer, to replay blocks before the fork activation epoch.
+func (a *accountsKapp) transferLegacy(cType transaction.TXContract_ContractType, sender []byte, tc *transaction.TransferContract) (transaction.Transaction_TXResultCode, error) {
+	target, resultCode, err := a.resolveTransfer(cType, sender, tc)
 	if err != nil {
 		return resultCode, err
 	}
 
-	assetID, internalID, kda, resultCode, err := a.loadKDA(tc.GetAssetID())
-	if err != nil {
-		return resultCode, err
-	}
-
+	acntSrc, acntDst := target.acntSrc, target.acntDst
+	assetID, internalID, kda := target.assetID, target.internalID, target.kda
 	ctx := a.KAppController.GetCurrentKAppContext()
-
-	if kda.Attributes.IsPaused {
-		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldAssetPaused, process.ErrAssetIsPaused.Error())
-		return transaction.Transaction_AssetPaused, process.ErrAssetIsPaused
-	}
-
-	if a.forkController.EnableSmartContracts() {
-		// check for transfer roles if SC fork enabled
-		if !kda.IsTransferAllowed(sender, tc.GetToAddress()) {
-			ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldTransferNotAllowed, process.ErrKDATransferNotAllowed.Error())
-			return transaction.Transaction_KDATransferNotAllowed, process.ErrKDATransferNotAllowed
-		}
-		// block transfer to uninitialized contract addresses
-		// but only block on transfer actions, smart contract actions (such deploy or call) are allowed
-		if cType != transaction.TXContract_SmartContractType &&
-			a.isUninitializedContractAddress(tc.GetToAddress()) {
-			ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldUninitializedContract, process.ErrContractAccountNotAllowed.Error())
-			return transaction.Transaction_AccountError, process.ErrContractAccountNotAllowed
-		}
-	}
 
 	resultCode, err = a.processFixedRoyaltiesTransfer(tc, acntSrc, acntDst, kda)
 	if err != nil {
@@ -210,8 +196,67 @@ func (a *accountsKapp) Transfer(cType transaction.TXContract_ContractType, sende
 
 		return a.processFungibleTransfer(tc, assetID, acntSrc, acntDst, kda)
 	default:
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidAssetType, common.ErrAssetTypeInvalid.Error())
 		return transaction.Transaction_AssetTypeInvalid, common.ErrAssetTypeInvalid
 	}
+}
+
+// resolvedTransfer is what Transfer has loaded and checked before it moves anything.
+type resolvedTransfer struct {
+	acntSrc    state.UserAccountHandler
+	acntDst    state.UserAccountHandler
+	assetID    []byte
+	internalID []byte
+	kda        *kapps.KDAData
+}
+
+// resolveTransfer runs the checks a transfer makes before anything else: execution mode, addresses,
+// accounts, asset, pause state, transfer roles and the destination contract state. Both the legacy
+// path and planTransfer start with it.
+func (a *accountsKapp) resolveTransfer(cType transaction.TXContract_ContractType, sender []byte, tc *transaction.TransferContract) (*resolvedTransfer, transaction.Transaction_TXResultCode, error) {
+	if err := a.checkReadOnly(); err != nil {
+		return nil, transaction.Transaction_KAPPError, err
+	}
+
+	acntSrc, acntDst, resultCode, err := a.validateAndLoadAccounts(sender, tc)
+	if err != nil {
+		return nil, resultCode, err
+	}
+
+	assetID, internalID, kda, resultCode, err := a.loadKDA(tc.GetAssetID())
+	if err != nil {
+		return nil, resultCode, err
+	}
+
+	ctx := a.KAppController.GetCurrentKAppContext()
+
+	if kda.Attributes.IsPaused {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldAssetPaused, process.ErrAssetIsPaused.Error())
+		return nil, transaction.Transaction_AssetPaused, process.ErrAssetIsPaused
+	}
+
+	if a.forkController.EnableSmartContracts() {
+		// check for transfer roles if SC fork enabled
+		if !kda.IsTransferAllowed(sender, tc.GetToAddress()) {
+			ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldTransferNotAllowed, process.ErrKDATransferNotAllowed.Error())
+			return nil, transaction.Transaction_KDATransferNotAllowed, process.ErrKDATransferNotAllowed
+		}
+		// block transfer to uninitialized contract addresses
+		// but only block on transfer actions, smart contract actions (such deploy or call) are allowed
+		if cType != transaction.TXContract_SmartContractType &&
+			a.isUninitializedContractAddress(tc.GetToAddress()) {
+			ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldUninitializedContract, process.ErrContractAccountNotAllowed.Error())
+			return nil, transaction.Transaction_AccountError, process.ErrContractAccountNotAllowed
+		}
+	}
+
+	return &resolvedTransfer{
+		acntSrc:    acntSrc,
+		acntDst:    acntDst,
+		assetID:    assetID,
+		internalID: internalID,
+		kda:        kda,
+	}, transaction.Transaction_Ok, nil
 }
 
 func (a *accountsKapp) validateAndLoadAccounts(sender []byte, tc *transaction.TransferContract) (state.UserAccountHandler, state.UserAccountHandler, transaction.Transaction_TXResultCode, error) {
@@ -298,47 +343,38 @@ func (a *accountsKapp) computeRoyalties(kda *kapps.KDAData, amountToTransfer int
 	return klvRoyalties, assetRoyalties, nil
 }
 
+// computeSplitRoyalties pays one split its share of value: the checks of planSplitRoyalty, then the
+// credit, cacher update and receipt of payRoyalty, which the batch path uses too.
 func (a *accountsKapp) computeSplitRoyalties(address string, assetID []byte, assetType kapps.KDAData_EnumAssetType, acntSrc state.UserAccountHandler, value int64, percentage int64, royaltiesToPay *int64) (transaction.Transaction_TXResultCode, error) {
-	decodedAddress, err := hex.DecodeString(address)
+	split, resultCode, err := a.planSplitRoyalty(address, value, percentage, royaltiesToPay)
 	if err != nil {
-		return transaction.Transaction_LoadAccountError, err
+		return resultCode, err
 	}
 
-	splitRoyalty, err := a.LoadUserAccount(decodedAddress)
-	if err != nil {
-		return transaction.Transaction_LoadAccountError, err
-	}
+	return a.payRoyalty(&royaltyPlan{assetID: assetID, assetType: assetType}, split, acntSrc)
+}
 
-	splitToPay, err := tools.ComputePercentageI64(value, percentage, a.forkController.EnableSmartContracts())
-	if err != nil {
-		return transaction.Transaction_ParameterInvalid, err
+// paySplitRoyalties pays each split its share of value, in sorted key order. percentOf picks which split
+// percentage applies: the fixed or the percentage transfer royalty.
+//
+// Royalties are skipped for SC senders, so these receipts never become a contract's output transfers;
+// sorting changes receipt order only and needs no fork gate.
+func (a *accountsKapp) paySplitRoyalties(
+	splits map[string]*kapps.RoyaltySplitData,
+	assetID []byte,
+	assetType kapps.KDAData_EnumAssetType,
+	acntSrc state.UserAccountHandler,
+	value int64,
+	percentOf func(*kapps.RoyaltySplitData) uint32,
+	royaltiesToPay *int64,
+) (transaction.Transaction_TXResultCode, error) {
+	for _, key := range types.OrderedKeys(splits, true) {
+		percentage := int64(percentOf(splits[key]))
+		status, err := a.computeSplitRoyalties(key, assetID, assetType, acntSrc, value, percentage, royaltiesToPay)
+		if err != nil {
+			return status, err
+		}
 	}
-	if a.forkController.FixMarketBuyOverflow() && splitToPay > *royaltiesToPay {
-		splitCtx := a.KAppController.GetCurrentKAppContext()
-		splitCtx.Receipts().AddError(splitCtx.ContractID(), common.ErrFieldInvalidRoyalties, common.ErrInvalidValue.Error())
-		return transaction.Transaction_ParameterInvalid, common.ErrInvalidValue
-	}
-	*royaltiesToPay -= splitToPay
-
-	err = splitRoyalty.AddToBalance(splitToPay, assetID, a.forkController.EnableSmartContracts())
-	if err != nil {
-		return transaction.Transaction_BalanceError, err
-	}
-
-	if err := a.accountsCacher.UpdateUser(splitRoyalty); err != nil {
-		return transaction.Transaction_SaveAccountError, err
-	}
-
-	a.KAppController.GetCurrentKAppContext().Receipts().Add(txProcess.NewReceipt(
-		txProcess.Transfer,
-		a.KAppController.GetCurrentKAppContext().ContractID(),
-		acntSrc.AddressBytes(),
-		splitRoyalty.AddressBytes(),
-		[]byte(strconv.FormatInt(splitToPay, 10)),
-		assetID,
-		nil,
-		[]byte{byte(assetType)},
-	))
 
 	return transaction.Transaction_Ok, nil
 }
@@ -350,30 +386,42 @@ func (a *accountsKapp) processFixedRoyaltiesTransfer(tc *transaction.TransferCon
 		return transaction.Transaction_Ok, nil
 	}
 
+	ctx := a.KAppController.GetCurrentKAppContext()
+
 	if a.forkController.EnableSmartContracts() && tc.KLVRoyalties != kda.Royalties.TransferFixed {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidRoyalties, common.ErrInvalidValue.Error())
 		return transaction.Transaction_ParameterInvalid, common.ErrInvalidValue
 	}
 
 	balance := acntSrc.GetBalance(kdautils.KLVIdentifier, a.forkController.EnableSmartContracts())
 	if balance < kda.Royalties.TransferFixed {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInsufficientFunds, process.ErrInsufficientFunds.Error())
 		return transaction.Transaction_OutOfFunds, process.ErrInsufficientFunds
 	}
 
 	err := acntSrc.SubFromBalance(kda.Royalties.TransferFixed, kdautils.KLVIdentifier, a.forkController.EnableSmartContracts())
 	if err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldBalanceError, err.Error())
 		return transaction.Transaction_BalanceError, err
 	}
 
 	if err := a.accountsCacher.UpdateUser(acntSrc); err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldSaveAccountError, err.Error())
 		return transaction.Transaction_SaveAccountError, err
 	}
 
 	royaltiesFixedToPay := kda.Royalties.TransferFixed
-	for key, value := range kda.Royalties.SplitRoyalties {
-		status, err := a.computeSplitRoyalties(key, kdautils.KLVIdentifier, kapps.KDAData_Fungible, acntSrc, kda.Royalties.TransferFixed, int64(value.PercentTransferFixed), &royaltiesFixedToPay)
-		if err != nil {
-			return status, err
-		}
+	status, err := a.paySplitRoyalties(
+		kda.Royalties.SplitRoyalties,
+		kdautils.KLVIdentifier,
+		kapps.KDAData_Fungible,
+		acntSrc,
+		kda.Royalties.TransferFixed,
+		(*kapps.RoyaltySplitData).GetPercentTransferFixed,
+		&royaltiesFixedToPay,
+	)
+	if err != nil {
+		return status, err
 	}
 
 	if royaltiesFixedToPay <= 0 {
@@ -385,21 +433,24 @@ func (a *accountsKapp) processFixedRoyaltiesTransfer(tc *transaction.TransferCon
 		royaltyOwner, err = a.GetExistingUserAccount(kda.OwnerAddress)
 	}
 	if err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldLoadRoyaltyAccount, err.Error())
 		return transaction.Transaction_LoadAccountError, err
 	}
 
 	err = royaltyOwner.AddToBalance(royaltiesFixedToPay, kdautils.KLVIdentifier, a.forkController.EnableSmartContracts())
 	if err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldBalanceError, err.Error())
 		return transaction.Transaction_BalanceError, err
 	}
 
 	if err := a.accountsCacher.UpdateUser(royaltyOwner); err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldSaveAccountError, err.Error())
 		return transaction.Transaction_SaveAccountError, err
 	}
 
-	a.KAppController.GetCurrentKAppContext().Receipts().Add(txProcess.NewReceipt(
+	ctx.Receipts().Add(txProcess.NewReceipt(
 		txProcess.Transfer,
-		a.KAppController.GetCurrentKAppContext().ContractID(),
+		ctx.ContractID(),
 		acntSrc.AddressBytes(),
 		royaltyOwner.AddressBytes(),
 		[]byte(strconv.FormatInt(royaltiesFixedToPay, 10)),
@@ -411,15 +462,21 @@ func (a *accountsKapp) processFixedRoyaltiesTransfer(tc *transaction.TransferCon
 	return transaction.Transaction_Ok, nil
 }
 
-func (a *accountsKapp) validatePercentageRoyaltiesTransfer(tc *transaction.TransferContract, kda *kapps.KDAData, acntSrc state.UserAccountHandler, assetID []byte) (int64, transaction.Transaction_TXResultCode, error) {
+// validatePercentageRoyaltiesTransfer checks the sender can pay the transfer and its percentage
+// royalty out of its balance of assetID, less spent: the amount earlier transfers of the same
+// batch already take from that balance (zero on the legacy path).
+func (a *accountsKapp) validatePercentageRoyaltiesTransfer(tc *transaction.TransferContract, kda *kapps.KDAData, acntSrc state.UserAccountHandler, assetID []byte, spent int64) (int64, transaction.Transaction_TXResultCode, error) {
 	if core.IsSmartContractAddress(acntSrc.AddressBytes()) ||
 		kda.Royalties == nil ||
 		len(kda.Royalties.TransferPercentage) <= 0 {
 		return 0, transaction.Transaction_Ok, nil
 	}
 
+	ctx := a.KAppController.GetCurrentKAppContext()
+
 	value := tc.GetAmount()
 	if value <= 0 {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidAmount, common.ErrInvalidValue.Error())
 		return 0, transaction.Transaction_ContractInvalid, common.ErrInvalidValue
 	}
 
@@ -429,12 +486,14 @@ func (a *accountsKapp) validatePercentageRoyaltiesTransfer(tc *transaction.Trans
 	if kda.Royalties != nil && len(kda.Royalties.TransferPercentage) > 0 {
 		royaltyAmount, err = kda.GetTransferRoyaltyByAmount(value, a.forkController.KdaFpr(), a.forkController.EnableSmartContracts())
 		if err != nil {
+			ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidRoyalties, err.Error())
 			return 0, transaction.Transaction_AccountError, err
 		}
 	}
 
-	balance := acntSrc.GetBalance(assetID, a.forkController.EnableSmartContracts())
+	balance := acntSrc.GetBalance(assetID, a.forkController.EnableSmartContracts()) - spent
 	if balance < value+royaltyAmount {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInsufficientFunds, process.ErrInsufficientFunds.Error())
 		return 0, transaction.Transaction_OutOfFunds, process.ErrInsufficientFunds
 	}
 
@@ -442,7 +501,7 @@ func (a *accountsKapp) validatePercentageRoyaltiesTransfer(tc *transaction.Trans
 }
 
 func (a *accountsKapp) processPercentageRoyaltiesTransfer(tc *transaction.TransferContract, assetID, internalID []byte, acntSrc, acntDst state.UserAccountHandler, kda *kapps.KDAData) (transaction.Transaction_TXResultCode, error) {
-	royaltyAmount, status, err := a.validatePercentageRoyaltiesTransfer(tc, kda, acntSrc, assetID)
+	royaltyAmount, status, err := a.validatePercentageRoyaltiesTransfer(tc, kda, acntSrc, assetID, 0)
 	if err != nil {
 		return status, err
 	}
@@ -451,7 +510,10 @@ func (a *accountsKapp) processPercentageRoyaltiesTransfer(tc *transaction.Transf
 		return transaction.Transaction_Ok, nil
 	}
 
+	ctx := a.KAppController.GetCurrentKAppContext()
+
 	if royaltyAmount != tc.GetKDARoyalties() {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidRoyalties, common.ErrInvalidValue.Error())
 		return transaction.Transaction_ParameterInvalid, common.ErrInvalidValue
 	}
 
@@ -460,15 +522,22 @@ func (a *accountsKapp) processPercentageRoyaltiesTransfer(tc *transaction.Transf
 	if a.forkController.FixMarketBuyOverflow() {
 		err = acntSrc.SubFromBalance(royaltyAmount, assetID, a.forkController.EnableSmartContracts())
 		if err != nil {
+			ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldBalanceError, err.Error())
 			return transaction.Transaction_BalanceError, err
 		}
 	}
 
-	for key, value := range kda.Royalties.SplitRoyalties {
-		status, err := a.computeSplitRoyalties(key, assetID, kda.AssetType, acntSrc, royaltyAmount, int64(value.PercentTransferPercentage), &royaltiesToPay)
-		if err != nil {
-			return status, err
-		}
+	status, err = a.paySplitRoyalties(
+		kda.Royalties.SplitRoyalties,
+		assetID,
+		kda.AssetType,
+		acntSrc,
+		royaltyAmount,
+		(*kapps.RoyaltySplitData).GetPercentTransferPercentage,
+		&royaltiesToPay,
+	)
+	if err != nil {
+		return status, err
 	}
 
 	if royaltiesToPay <= 0 {
@@ -477,28 +546,32 @@ func (a *accountsKapp) processPercentageRoyaltiesTransfer(tc *transaction.Transf
 
 	royaltyReceiver, err := a.LoadUserAccount(kda.Royalties.Address)
 	if err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldLoadRoyaltyAccount, err.Error())
 		return transaction.Transaction_LoadAccountError, err
 	}
 
 	if !a.forkController.FixMarketBuyOverflow() {
 		err = acntSrc.SubFromBalance(royaltyAmount, assetID, a.forkController.EnableSmartContracts())
 		if err != nil {
+			ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldBalanceError, err.Error())
 			return transaction.Transaction_BalanceError, err
 		}
 	}
 
 	err = royaltyReceiver.AddToBalance(royaltiesToPay, assetID, a.forkController.EnableSmartContracts())
 	if err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldBalanceError, err.Error())
 		return transaction.Transaction_BalanceError, err
 	}
 
 	if err := a.accountsCacher.UpdateUser(royaltyReceiver); err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldSaveAccountError, err.Error())
 		return transaction.Transaction_SaveAccountError, err
 	}
 
-	a.KAppController.GetCurrentKAppContext().Receipts().Add(txProcess.NewReceipt(
+	ctx.Receipts().Add(txProcess.NewReceipt(
 		txProcess.Transfer,
-		a.KAppController.GetCurrentKAppContext().ContractID(),
+		ctx.ContractID(),
 		acntSrc.AddressBytes(),
 		royaltyReceiver.AddressBytes(),
 		[]byte(strconv.FormatInt(royaltiesToPay, 10)),
@@ -511,27 +584,33 @@ func (a *accountsKapp) processPercentageRoyaltiesTransfer(tc *transaction.Transf
 }
 
 func (a *accountsKapp) processNonFungibleTransfer(assetID, internalID []byte, acntSrc, acntDst state.UserAccountHandler) (transaction.Transaction_TXResultCode, error) {
-	data, err := acntSrc.SubInternalKDA(assetID, internalID)
+	ctx := a.KAppController.GetCurrentKAppContext()
+
+	data, err := acntSrc.SubInternalKDA(assetID, internalID, a.forkController)
 	if err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldBalanceError, err.Error())
 		return transaction.Transaction_BalanceError, err
 	}
 
 	if err := a.accountsCacher.UpdateUser(acntSrc); err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldSaveAccountError, err.Error())
 		return transaction.Transaction_SaveAccountError, err
 	}
 
 	err = acntDst.AddInternalKDA(assetID, internalID, data)
 	if err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldAssetError, err.Error())
 		return transaction.Transaction_AssetError, err
 	}
 
 	if err := a.accountsCacher.UpdateUser(acntDst); err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldSaveAccountError, err.Error())
 		return transaction.Transaction_SaveAccountError, err
 	}
 
-	a.KAppController.GetCurrentKAppContext().Receipts().Add(txProcess.NewReceipt(
+	ctx.Receipts().Add(txProcess.NewReceipt(
 		txProcess.Transfer,
-		a.KAppController.GetCurrentKAppContext().ContractID(),
+		ctx.ContractID(),
 		acntSrc.AddressBytes(),
 		acntDst.AddressBytes(),
 		[]byte("1"),
@@ -547,6 +626,7 @@ func (a *accountsKapp) processSemiFungibleTransfer(tc *transaction.TransferContr
 	ctx := a.KAppController.GetCurrentKAppContext()
 
 	if !a.forkController.EnableSmartContracts() {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidAssetType, common.ErrAssetTypeInvalid.Error())
 		return transaction.Transaction_AssetTypeInvalid, common.ErrAssetTypeInvalid
 	}
 
@@ -564,17 +644,19 @@ func (a *accountsKapp) processSemiFungibleTransfer(tc *transaction.TransferContr
 
 	err := acntSrc.SubFromBalanceWithNonce(value, assetID, internalID, a.forkController.EnableSmartContracts())
 	if err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldBalanceError, err.Error())
 		return transaction.Transaction_BalanceError, err
 	}
 
 	err = acntDst.AddToBalanceWithNonce(value, assetID, internalID, a.forkController.EnableSmartContracts())
 	if err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldBalanceError, err.Error())
 		return transaction.Transaction_BalanceError, err
 	}
 
-	a.KAppController.GetCurrentKAppContext().Receipts().Add(txProcess.NewReceipt(
+	ctx.Receipts().Add(txProcess.NewReceipt(
 		txProcess.Transfer,
-		a.KAppController.GetCurrentKAppContext().ContractID(),
+		ctx.ContractID(),
 		acntSrc.AddressBytes(),
 		acntDst.AddressBytes(),
 		[]byte(strconv.FormatInt(value, 10)),
@@ -603,25 +685,29 @@ func (a *accountsKapp) processFungibleTransfer(tc *transaction.TransferContract,
 
 	err := acntSrc.SubFromBalance(value, assetID, a.forkController.EnableSmartContracts())
 	if err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldBalanceError, err.Error())
 		return transaction.Transaction_BalanceError, err
 	}
 
 	if err := a.accountsCacher.UpdateUser(acntSrc); err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldSaveAccountError, err.Error())
 		return transaction.Transaction_SaveAccountError, err
 	}
 
 	err = acntDst.AddToBalance(value, assetID, a.forkController.EnableSmartContracts())
 	if err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldBalanceError, err.Error())
 		return transaction.Transaction_BalanceError, err
 	}
 
 	if err := a.accountsCacher.UpdateUser(acntDst); err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldSaveAccountError, err.Error())
 		return transaction.Transaction_SaveAccountError, err
 	}
 
-	a.KAppController.GetCurrentKAppContext().Receipts().Add(txProcess.NewReceipt(
+	ctx.Receipts().Add(txProcess.NewReceipt(
 		txProcess.Transfer,
-		a.KAppController.GetCurrentKAppContext().ContractID(),
+		ctx.ContractID(),
 		acntSrc.AddressBytes(),
 		acntDst.AddressBytes(),
 		[]byte(strconv.FormatInt(value, 10)),
@@ -633,6 +719,12 @@ func (a *accountsKapp) processFungibleTransfer(tc *transaction.TransferContract,
 	return transaction.Transaction_Ok, nil
 }
 
+type claimRecords struct {
+	staking *kapps.StakingData
+	kda     *kapps.KDAData
+	userKDA *kapps.UserKDA
+}
+
 func (a *accountsKapp) ClaimBalance(
 	claimType transaction.ClaimContract_EnumClaimType,
 	assetID []byte,
@@ -641,6 +733,17 @@ func (a *accountsKapp) ClaimBalance(
 	staking *kapps.StakingData,
 	kda *kapps.KDAData,
 	userKDA *kapps.UserKDA,
+) (map[string]int64, error) {
+	return a.claimBalance(claimType, assetID, block, acc, claimRecords{staking: staking, kda: kda, userKDA: userKDA}, true)
+}
+
+func (a *accountsKapp) claimBalance(
+	claimType transaction.ClaimContract_EnumClaimType,
+	assetID []byte,
+	block *block.Block,
+	acc state.UserAccountHandler,
+	rec claimRecords,
+	dropUncreditedAPRGain bool,
 ) (map[string]int64, error) {
 	// Market claim does not update balance based on staking process, return here
 	if claimType == transaction.ClaimContract_MarketClaim {
@@ -655,11 +758,12 @@ func (a *accountsKapp) ClaimBalance(
 		assetID,
 		epoch,
 		blockTime,
-		staking,
-		kda,
-		userKDA,
+		rec.staking,
+		rec.kda,
+		rec.userKDA,
 		a.forkController,
 	)
+	gains, err = a.recordDroppedAPRGain(gains, err, assetID, dropUncreditedAPRGain)
 	if err != nil {
 		return nil, err
 	}
@@ -667,16 +771,18 @@ func (a *accountsKapp) ClaimBalance(
 	if claimType == transaction.ClaimContract_StakingClaim {
 		if a.forkController.ClaimKFI() ||
 			gains[string(assetID)] > 0 {
-			userKDA.LastClaim.Timestamp = blockTime
-			userKDA.LastClaim.Epoch = epoch
+			rec.userKDA.LastClaim.Timestamp = blockTime
+			rec.userKDA.LastClaim.Epoch = epoch
 		}
 	}
 
-	for key, value := range gains {
+	// From FixAuditChangesV7 the gains are credited in asset order, so the first failing credit is the same on every node.
+	for _, key := range a.gainAssets(gains) {
+		value := gains[key]
 		if value > 0 {
 			var userKDAToUpdate *kapps.UserKDA
 			if bytes.Equal([]byte(key), assetID) {
-				userKDAToUpdate = userKDA
+				userKDAToUpdate = rec.userKDA
 			}
 
 			err = acc.AddToBalance(value, []byte(key), a.forkController.EnableSmartContracts(), userKDAToUpdate)
@@ -687,6 +793,78 @@ func (a *accountsKapp) ClaimBalance(
 	}
 
 	return gains, nil
+}
+
+// gainAssets returns the assets of a claim's gains, in asset order from FixAuditChangesV7 and in map order before.
+func (a *accountsKapp) gainAssets(gains map[string]int64) []string {
+	return types.OrderedKeys(gains, a.forkController.FixAuditChangesV7())
+}
+
+// checkPausedStakingAsset refuses, once FixAuditChangesV6 is active, the staking operations on a
+// paused asset, whatever the interest type of its pool. ClaimStaking, Freeze, Unfreeze and Withdraw
+// all run the claim, so refusing only the first would let a Freeze top-up collect the rewards
+// anyway. A paused reward currency of another asset's pool refuses nothing here: that pool keeps
+// paying it.
+func (a *accountsKapp) checkPausedStakingAsset(kda *kapps.KDAData) (transaction.Transaction_TXResultCode, error) {
+	if !a.forkController.FixAuditChangesV6() ||
+		!kda.GetAttributes().GetIsPaused() {
+		return transaction.Transaction_Ok, nil
+	}
+
+	ctx := a.KAppController.GetCurrentKAppContext()
+	ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldAssetPaused, process.ErrAssetIsPaused.Error())
+
+	return transaction.Transaction_AssetPaused, process.ErrAssetIsPaused
+}
+
+// stakingClaimState is what a claim on an asset's staking pool reads and writes back.
+type stakingClaimState struct {
+	stakingKapp state.KAppAccountHandler
+	kdaKapp     state.KAppAccountHandler
+	claimRecords
+}
+
+// loadStakingClaimState loads the staking, asset and holder records of a claim on the asset's pool,
+// and refuses a paused asset.
+func (a *accountsKapp) loadStakingClaimState(
+	ownerAcc state.UserAccountHandler,
+	assetID []byte,
+) (*stakingClaimState, transaction.Transaction_TXResultCode, error) {
+	stakingKapp, staking, err := a.KAppController.GetKDAKApp().GetStaking(assetID)
+	if err != nil {
+		return nil, transaction.Transaction_AssetError, err
+	}
+
+	kdaKapp, kda, err := a.KAppController.GetKDAKApp().GetKDA(assetID)
+	if err != nil {
+		return nil, transaction.Transaction_KAPPError, err
+	}
+
+	userKDA, err := ownerAcc.GetUserKDA(assetID, nil, a.forkController.EnableSmartContracts())
+	if err != nil {
+		return nil, transaction.Transaction_AccountError, err
+	}
+
+	if resultCode, errPaused := a.checkPausedStakingAsset(kda); errPaused != nil {
+		return nil, resultCode, errPaused
+	}
+
+	return &stakingClaimState{
+		stakingKapp:  stakingKapp,
+		kdaKapp:      kdaKapp,
+		claimRecords: claimRecords{staking: staking, kda: kda, userKDA: userKDA},
+	}, transaction.Transaction_Ok, nil
+}
+
+func (a *accountsKapp) recordDroppedAPRGain(gains map[string]int64, err error, assetID []byte, drop bool) (map[string]int64, error) {
+	if !drop || !errors.Is(err, state.ErrAPRGainDropped) {
+		return gains, err
+	}
+
+	ctx := a.KAppController.GetCurrentKAppContext()
+	ctx.Receipts().Add(txProcess.NewReceipt(txProcess.Warning, ctx.ContractID(), []byte(common.ErrFieldAPRGainDropped), assetID))
+
+	return nil, nil
 }
 
 func (a *accountsKapp) updateFPRTotalStake(
@@ -770,6 +948,23 @@ func (a *accountsKapp) Freeze(sender []byte, tc *transaction.FreezeContract) (tr
 		return transaction.Transaction_AssetError, err
 	}
 
+	if resultCode, errPaused := a.checkPausedStakingAsset(kda); errPaused != nil {
+		return resultCode, errPaused
+	}
+
+	var bucketID = assetID
+	if bytes.Equal(assetID, kdautils.KLVIdentifier) || bytes.Equal(assetID, kdautils.KFIIdentifier) {
+		bucketID = kdautils.ToBucketID(a.hasher, ctx.Block().GetRandSeed(), sender, assetID, ctx.TxNonce(), ctx.ContractID(), tc.GetAmount())
+
+		// Inside a contract call the ID ignores the outer sender and tx, so equal freezes in one tx, or by
+		// two users at the same nonce in one block, collide. Merging into a delegated bucket would drop
+		// its delegation while the validator still books it.
+		if a.forkController.FixAuditChangesV6() && len(userKDA.GetBuckets()[hex.EncodeToString(bucketID)].GetDelegation()) > 0 {
+			ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidBucketID, common.ErrBucketAlreadyDelegated.Error())
+			return transaction.Transaction_BucketIDInvalid, common.ErrBucketAlreadyDelegated
+		}
+	}
+
 	gains, err := a.ClaimBalance(transaction.ClaimContract_StakingClaim, assetID, ctx.Block(), ownerAcc, staking, kda, userKDA)
 	if err != nil && !errors.Is(err, state.ErrClaimNotAvailable) {
 		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldClaimError, err.Error())
@@ -786,11 +981,6 @@ func (a *accountsKapp) Freeze(sender []byte, tc *transaction.FreezeContract) (tr
 	if err != nil {
 		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldBalanceError, err.Error())
 		return transaction.Transaction_BalanceError, err
-	}
-
-	var bucketID = assetID
-	if bytes.Equal(assetID, kdautils.KLVIdentifier) || bytes.Equal(assetID, kdautils.KFIIdentifier) {
-		bucketID = kdautils.ToBucketID(a.hasher, ctx.Block().GetRandSeed(), sender, assetID, ctx.TxNonce(), ctx.ContractID(), tc.GetAmount())
 	}
 
 	err = ownerAcc.Freeze(assetID, bucketID, value, staking, userKDA, state.FreezeOptions{
@@ -843,31 +1033,7 @@ func (a *accountsKapp) Freeze(sender []byte, tc *transaction.FreezeContract) (tr
 		return transaction.Transaction_SaveAccountError, err
 	}
 
-	for key, value := range gains {
-		ctx.Receipts().Add(txProcess.NewReceipt(
-			txProcess.Transfer,
-			ctx.ContractID(),
-			claimAddress(staking.InterestType),
-			sender,
-			[]byte(strconv.FormatInt(value, 10)),
-			txProcess.AssetGainReceipt(a.forkController.ClaimKFI(), assetID, []byte(key)),
-			nil,
-			txProcess.AssetTypeReceipt(a.forkController.ClaimKFI(), assetID, []byte(key), kda),
-		))
-
-		claimType := []byte(strconv.FormatInt(int64(transaction.ClaimContract_StakingClaim.Enum().Number()), 10))
-
-		ctx.Receipts().Add(txProcess.NewReceipt(
-			txProcess.Claim,
-			ctx.ContractID(),
-			[]byte(strconv.FormatInt(value, 10)),
-			nil,
-			nil,
-			assetID,
-			txProcess.AssetGainReceipt(a.forkController.ClaimKFI(), assetID, []byte(key)),
-			claimType,
-		))
-	}
+	a.addStakingGainReceipts(ctx, sender, assetID, gains, staking.InterestType, kda, false)
 
 	ctx.SetReturnData([][]byte{bucketID})
 
@@ -926,6 +1092,10 @@ func (a *accountsKapp) Unfreeze(
 		return transaction.Transaction_AssetError, err
 	}
 
+	if resultCode, errPaused := a.checkPausedStakingAsset(kda); errPaused != nil {
+		return resultCode, errPaused
+	}
+
 	// Claim any pending rewards
 	gains, err := a.ClaimBalance(
 		transaction.ClaimContract_StakingClaim,
@@ -971,21 +1141,7 @@ func (a *accountsKapp) Unfreeze(
 	))
 
 	// Receipts for gains
-	for asset, gain := range gains {
-		if gain <= 0 {
-			continue
-		}
-
-		a.addClaimReceipts(
-			ctx,
-			ownerAcc.AddressBytes(),
-			assetID,
-			[]byte(asset),
-			gain,
-			staking.InterestType,
-			kda,
-		)
-	}
+	a.addStakingGainReceipts(ctx, ownerAcc.AddressBytes(), assetID, gains, staking.InterestType, kda, true)
 
 	// Receipts for delegation if applicable
 	if delegationAddress != nil {
@@ -1051,29 +1207,74 @@ func (a *accountsKapp) addClaimReceipts(
 	interestType kapps.StakingData_EnumInterestType,
 	kda *kapps.KDAData,
 ) {
+	a.addGainReceipts(ctx, gainReceipt{
+		from:      claimAddress(interestType),
+		owner:     ownerAddrBytes,
+		assetID:   assetID,
+		asset:     assetBytes,
+		gain:      gain,
+		assetType: txProcess.AssetTypeReceipt(a.forkController.ClaimKFI(), assetID, assetBytes, kda),
+		claimType: transaction.ClaimContract_StakingClaim,
+	})
+}
+
+// addStakingGainReceipts records the receipts of every gain of a staking claim on assetID, in gainAssets
+// order, and returns how many gains it recorded. With skipEmpty, a gain that is not positive gets none.
+func (a *accountsKapp) addStakingGainReceipts(
+	ctx kapp.KappContext,
+	ownerAddrBytes, assetID []byte,
+	gains map[string]int64,
+	interestType kapps.StakingData_EnumInterestType,
+	kda *kapps.KDAData,
+	skipEmpty bool,
+) int {
+	recorded := 0
+	for _, asset := range a.gainAssets(gains) {
+		gain := gains[asset]
+		if skipEmpty && gain <= 0 {
+			continue
+		}
+
+		a.addClaimReceipts(ctx, ownerAddrBytes, assetID, []byte(asset), gain, interestType, kda)
+		recorded++
+	}
+
+	return recorded
+}
+
+// gainReceipt is one claimed gain: asset paid to owner from the from address, out of a claim on assetID.
+type gainReceipt struct {
+	from, owner, assetID, asset []byte
+	gain                        int64
+	assetType                   []byte
+	claimType                   transaction.ClaimContract_EnumClaimType
+}
+
+// addGainReceipts records the Transfer and Claim receipts of one claimed gain.
+func (a *accountsKapp) addGainReceipts(ctx kapp.KappContext, r gainReceipt) {
+	gainAsset := txProcess.AssetGainReceipt(a.forkController.ClaimKFI(), r.assetID, r.asset)
+	value := []byte(strconv.FormatInt(r.gain, 10))
+
 	ctx.Receipts().Add(txProcess.NewReceipt(
 		txProcess.Transfer,
 		ctx.ContractID(),
-		claimAddress(interestType),
-		ownerAddrBytes,
-		[]byte(strconv.FormatInt(gain, 10)),
-		txProcess.AssetGainReceipt(a.forkController.ClaimKFI(), assetID, assetBytes),
+		r.from,
+		r.owner,
+		value,
+		gainAsset,
 		nil,
-		txProcess.AssetTypeReceipt(a.forkController.ClaimKFI(), assetID, assetBytes, kda),
+		r.assetType,
 	))
 
-	claimType := []byte(
-		strconv.FormatInt(int64(transaction.ClaimContract_StakingClaim.Enum().Number()), 10),
-	)
 	ctx.Receipts().Add(txProcess.NewReceipt(
 		txProcess.Claim,
 		ctx.ContractID(),
-		[]byte(strconv.FormatInt(gain, 10)),
+		value,
 		nil,
 		nil,
-		assetID,
-		txProcess.AssetGainReceipt(a.forkController.ClaimKFI(), assetID, assetBytes),
-		claimType,
+		r.assetID,
+		gainAsset,
+		[]byte(strconv.FormatInt(int64(r.claimType.Enum().Number()), 10)),
 	))
 }
 
@@ -1301,13 +1502,19 @@ func (a *accountsKapp) shrinkVoteIfUncovered(
 	proposal *kapps.ProposalData,
 	id uint64,
 ) (*kapps.ProposalData_VoteDetail, error) {
-	voter, exists := proposal.Voters[update.encodedAddr]
-	if !exists || voter == nil {
+	voter, err := a.KAppController.GetProposalKApp().GetVoter(update.proposalKapp, proposal, id, update.encodedAddr)
+	if err != nil {
+		return nil, err
+	}
+	if voter == nil {
 		return nil, nil
 	}
 
 	if voter.Amount > update.userKDA.FrozenBalance {
-		a.updateVoterAndProposal(update, voter, proposal, id)
+		voter, err = a.updateVoterAndProposal(update, voter, proposal, id)
+		if err != nil {
+			return nil, err
+		}
 
 		if err := a.updateProposalTotalStaked(update, proposal); err != nil {
 			return nil, err
@@ -1321,7 +1528,7 @@ func (a *accountsKapp) shrinkVoteIfUncovered(
 		}
 	}
 
-	return proposal.Voters[update.encodedAddr], nil
+	return voter, nil
 }
 
 // processActiveProposal walks one bucket. An id above idBound was created after the fork, so its
@@ -1366,16 +1573,24 @@ func (a *accountsKapp) updateVoterAndProposal(
 	voter *kapps.ProposalData_VoteDetail,
 	proposal *kapps.ProposalData,
 	proposalID uint64,
-) {
+) (*kapps.ProposalData_VoteDetail, error) {
+	proposalKApp := a.KAppController.GetProposalKApp()
 	votesToRemove := update.unfrozenAmount
 	receiptAmount := int64(0)
+	var remaining *kapps.ProposalData_VoteDetail
 
-	if votesToRemove >= voter.Amount {
+	if votesToRemove >= voter.Amount || a.isBelowMinimumVote(voter.Amount-votesToRemove) {
 		votesToRemove = voter.Amount
-		delete(proposal.Voters, update.encodedAddr)
+		if err := proposalKApp.RemoveVoter(update.proposalKapp, proposal, proposalID, update.encodedAddr); err != nil {
+			return nil, err
+		}
 	} else {
 		voter.Amount -= votesToRemove
 		receiptAmount = voter.Amount
+		remaining = voter
+		if err := proposalKApp.SetVoter(update.proposalKapp, proposal, proposalID, update.encodedAddr, voter); err != nil {
+			return nil, err
+		}
 	}
 
 	proposal.Votes[int32(voter.Type)] -= votesToRemove
@@ -1389,6 +1604,14 @@ func (a *accountsKapp) updateVoterAndProposal(
 		[]byte(strconv.FormatInt(receiptAmount, 10)),
 	)
 	a.KAppController.GetCurrentKAppContext().Receipts().Add(receipt)
+
+	return remaining, nil
+}
+
+// isBelowMinimumVote reports whether an amount is below the minimum. Without it an account could vote the minimum, unfreeze down to dust and keep its voter key.
+func (a *accountsKapp) isBelowMinimumVote(amount int64) bool {
+	return a.forkController.FixAuditChangesV7() &&
+		amount < a.KAppController.GetProposalController().GetParameterInt(kapps.EnumParameter_MinKFIVoteAmount)
 }
 
 func (a *accountsKapp) updateProposalTotalStaked(update proposalVoteUpdate, proposal *kapps.ProposalData) error {
@@ -1490,31 +1713,8 @@ func (a *accountsKapp) Delegate(sender []byte, tc *transaction.DelegateContract)
 		return transaction.Transaction_SaveAccountError, err
 	}
 
-	for key, value := range gains {
-		ctx.Receipts().Add(txProcess.NewReceipt(
-			txProcess.Transfer,
-			ctx.ContractID(),
-			kapps.StakingKAppAddress, // only for KLV (FPR)
-			sender,
-			[]byte(strconv.FormatInt(value, 10)),
-			txProcess.AssetGainReceipt(a.forkController.ClaimKFI(), kdautils.KLVIdentifier, []byte(key)),
-			nil,
-			txProcess.AssetTypeReceipt(a.forkController.ClaimKFI(), kdautils.KLVIdentifier, []byte(key), kda),
-		))
-
-		claimType := []byte(strconv.FormatInt(int64(transaction.ClaimContract_StakingClaim.Enum().Number()), 10))
-		ctx.Receipts().Add(txProcess.NewReceipt(
-			txProcess.Claim,
-			ctx.ContractID(),
-			[]byte(strconv.FormatInt(value, 10)),
-			nil,
-			nil,
-			kdautils.KLVIdentifier,
-			[]byte(key),
-			claimType,
-		))
-
-	}
+	// only for KLV (FPR): paid from the staking kapp
+	a.addStakingGainReceipts(ctx, sender, kdautils.KLVIdentifier, gains, kapps.StakingData_FPRI, kda, false)
 
 	ctx.Receipts().Add(txProcess.NewReceipt(
 		txProcess.Delegate,
@@ -1613,30 +1813,8 @@ func (a *accountsKapp) Undelegate(sender []byte, tc *transaction.UndelegateContr
 		return transaction.Transaction_SaveAccountError, err
 	}
 
-	for key, value := range gains {
-		ctx.Receipts().Add(txProcess.NewReceipt(
-			txProcess.Transfer,
-			ctx.ContractID(),
-			kapps.StakingKAppAddress, // only for KLV (FPR)
-			sender,
-			[]byte(strconv.FormatInt(value, 10)),
-			txProcess.AssetGainReceipt(a.forkController.ClaimKFI(), kdautils.KLVIdentifier, []byte(key)),
-			nil,
-			txProcess.AssetTypeReceipt(a.forkController.ClaimKFI(), kdautils.KLVIdentifier, []byte(key), kda),
-		))
-
-		claimType := []byte(strconv.FormatInt(int64(transaction.ClaimContract_StakingClaim.Enum().Number()), 10))
-		ctx.Receipts().Add(txProcess.NewReceipt(
-			txProcess.Claim,
-			ctx.ContractID(),
-			[]byte(strconv.FormatInt(value, 10)),
-			nil,
-			nil,
-			kdautils.KLVIdentifier,
-			[]byte(key),
-			claimType,
-		))
-	}
+	// only for KLV (FPR): paid from the staking kapp
+	a.addStakingGainReceipts(ctx, sender, kdautils.KLVIdentifier, gains, kapps.StakingData_FPRI, kda, false)
 
 	ctx.Receipts().Add(txProcess.NewReceipt(
 		txProcess.Delegate,
@@ -1674,20 +1852,12 @@ func (a *accountsKapp) Withdraw(sender []byte, tc *transaction.WithdrawContract)
 		return transaction.Transaction_LoadAccountError, err
 	}
 
-	stakingKapp, staking, err := a.KAppController.GetKDAKApp().GetStaking(assetID)
+	claimState, resultCode, err := a.loadStakingClaimState(ownerAcc, assetID)
 	if err != nil {
-		return transaction.Transaction_AssetError, err
+		return resultCode, err
 	}
-
-	kdaKapp, kda, err := a.KAppController.GetKDAKApp().GetKDA(assetID)
-	if err != nil {
-		return transaction.Transaction_KAPPError, err
-	}
-
-	userKDA, err := ownerAcc.GetUserKDA(assetID, nil, a.forkController.EnableSmartContracts())
-	if err != nil {
-		return transaction.Transaction_AccountError, err
-	}
+	stakingKapp, staking := claimState.stakingKapp, claimState.staking
+	kdaKapp, kda, userKDA := claimState.kdaKapp, claimState.kda, claimState.userKDA
 
 	gains, err := a.ClaimBalance(transaction.ClaimContract_StakingClaim, assetID, ctx.Block(), ownerAcc, staking, kda, userKDA)
 	if err != nil && !errors.Is(err, state.ErrClaimNotAvailable) {
@@ -1727,31 +1897,7 @@ func (a *accountsKapp) Withdraw(sender []byte, tc *transaction.WithdrawContract)
 		return transaction.Transaction_SaveAccountError, err
 	}
 
-	for key, value := range gains {
-		ctx.Receipts().Add(txProcess.NewReceipt(
-			txProcess.Transfer,
-			ctx.ContractID(),
-			claimAddress(staking.InterestType),
-			sender,
-			[]byte(strconv.FormatInt(value, 10)),
-			txProcess.AssetGainReceipt(a.forkController.ClaimKFI(), assetID, []byte(key)),
-			nil,
-			txProcess.AssetTypeReceipt(a.forkController.ClaimKFI(), assetID, []byte(key), kda),
-		))
-
-		claimType := []byte(strconv.FormatInt(int64(transaction.ClaimContract_StakingClaim.Enum().Number()), 10))
-		ctx.Receipts().Add(txProcess.NewReceipt(
-			txProcess.Claim,
-			ctx.ContractID(),
-			[]byte(strconv.FormatInt(value, 10)),
-			nil,
-			nil,
-			assetID,
-			txProcess.AssetGainReceipt(a.forkController.ClaimKFI(), assetID, []byte(key)),
-			claimType,
-		))
-
-	}
+	a.addStakingGainReceipts(ctx, sender, assetID, gains, staking.InterestType, kda, false)
 
 	ctx.Receipts().Add(txProcess.NewReceipt(
 		txProcess.Withdraw,
@@ -1782,58 +1928,20 @@ func (a *accountsKapp) ClaimStaking(sender []byte, tc *transaction.ClaimContract
 		assetID = kdautils.KLVIdentifier
 	}
 
-	stakingKapp, staking, err := a.KAppController.GetKDAKApp().GetStaking(assetID)
+	claimState, resultCode, err := a.loadStakingClaimState(ownerAcc, assetID)
 	if err != nil {
-		return transaction.Transaction_AssetError, err
+		return resultCode, err
 	}
+	stakingKapp, staking := claimState.stakingKapp, claimState.staking
+	kdaKapp, kda, userKDA := claimState.kdaKapp, claimState.kda, claimState.userKDA
 
-	kdaKapp, kda, err := a.KAppController.GetKDAKApp().GetKDA(assetID)
-	if err != nil {
-		return transaction.Transaction_KAPPError, err
-	}
-
-	userKDA, err := ownerAcc.GetUserKDA(assetID, nil, a.forkController.EnableSmartContracts())
-	if err != nil {
-		return transaction.Transaction_AccountError, err
-	}
-
-	gains, err := a.ClaimBalance(transaction.ClaimContract_StakingClaim, assetID, ctx.Block(), ownerAcc, staking, kda, userKDA)
+	gains, err := a.claimBalance(transaction.ClaimContract_StakingClaim, assetID, ctx.Block(), ownerAcc, claimState.claimRecords, false)
 	if err != nil {
 		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldClaimNotAvailable, err.Error())
 		return claimErrorResultCode(err, transaction.Transaction_ClaimError), err
 	}
 
-	validClaims := 0
-	for key, value := range gains {
-		if value <= 0 {
-			continue
-		}
-
-		ctx.Receipts().Add(txProcess.NewReceipt(
-			txProcess.Transfer,
-			ctx.ContractID(),
-			claimAddress(staking.InterestType),
-			sender,
-			[]byte(strconv.FormatInt(value, 10)),
-			txProcess.AssetGainReceipt(a.forkController.ClaimKFI(), assetID, []byte(key)),
-			nil,
-			txProcess.AssetTypeReceipt(a.forkController.ClaimKFI(), assetID, []byte(key), kda),
-		))
-
-		claimType := []byte(strconv.FormatInt(int64(transaction.ClaimContract_StakingClaim.Enum().Number()), 10))
-		ctx.Receipts().Add(txProcess.NewReceipt(
-			txProcess.Claim,
-			ctx.ContractID(),
-			[]byte(strconv.FormatInt(value, 10)),
-			nil,
-			nil,
-			assetID,
-			txProcess.AssetGainReceipt(a.forkController.ClaimKFI(), assetID, []byte(key)),
-			claimType,
-		))
-
-		validClaims++
-	}
+	validClaims := a.addStakingGainReceipts(ctx, sender, assetID, gains, staking.InterestType, kda, true)
 
 	if validClaims <= 0 {
 		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldNoValidClaims, state.ErrClaimNotAvailable.Error())
@@ -1928,29 +2036,16 @@ func (a *accountsKapp) ClaimAllowance(sender []byte, tc *transaction.ClaimContra
 		return claimErrorResultCode(err, transaction.Transaction_ClaimError), err
 	}
 
-	for key, value := range gains {
-		ctx.Receipts().Add(txProcess.NewReceipt(
-			txProcess.Transfer,
-			ctx.ContractID(),
-			kapps.StakingKAppAddress, // Only for KLV (FPR), mint is done during  block processing
-			sender,
-			[]byte(strconv.FormatInt(value, 10)),
-			txProcess.AssetGainReceipt(a.forkController.ClaimKFI(), assetID, []byte(key)),
-			nil,
-			[]byte{byte(kapps.KDAData_Fungible)}, //only KLV is allowed
-		))
-
-		claimType := []byte(strconv.FormatInt(int64(transaction.ClaimContract_AllowanceClaim.Enum().Number()), 10))
-		ctx.Receipts().Add(txProcess.NewReceipt(
-			txProcess.Claim,
-			ctx.ContractID(),
-			[]byte(strconv.FormatInt(value, 10)),
-			nil,
-			nil,
-			assetID,
-			[]byte(key),
-			claimType,
-		))
+	for _, key := range a.gainAssets(gains) {
+		a.addGainReceipts(ctx, gainReceipt{
+			from:      kapps.StakingKAppAddress, // Only for KLV (FPR), mint is done during  block processing
+			owner:     sender,
+			assetID:   assetID,
+			asset:     []byte(key),
+			gain:      gains[key],
+			assetType: []byte{byte(kapps.KDAData_Fungible)}, //only KLV is allowed
+			claimType: transaction.ClaimContract_AllowanceClaim,
+		})
 	}
 
 	err = ownerAcc.SetUserKDA(kdautils.KLVIdentifier, nil, userKDA)

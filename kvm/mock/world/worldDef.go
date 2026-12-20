@@ -380,6 +380,10 @@ func (b *MockWorld) GetSFTMeta(tokenID []byte, nonce uint64) (*kapps.MetaV2, err
 	return sysKapp.SFTGetMeta(tokenID, []byte(fmt.Sprint(nonce)))
 }
 
+func (b *MockWorld) CountContractAccountRead() error {
+	return nil
+}
+
 func (b *MockWorld) MockTestAsset(asset *scenjsonmodel.KDAData) {
 	kdaKappAccount, err := b.KAppsAdapter.LoadAccount(kapps.KDAKAppAddress)
 	if err != nil {
@@ -567,17 +571,6 @@ func (b *MockWorld) SetCurrentBlockHash(blockHash []byte) {
 		b.CurrentBlockInfo = &BlockInfo{}
 	}
 	b.Blockhashes = [][]byte{blockHash}
-}
-
-// GetSnapshot -
-func (b *MockWorld) GetSnapshot() int {
-	b.CreateStateBackup()
-	return b.AccountsAdapter.JournalLen()
-}
-
-// RevertToSnapshot -
-func (b *MockWorld) RevertToSnapshot(snapshot int) error {
-	return b.AccountsAdapter.RevertToSnapshot(snapshot)
 }
 
 // ExecuteSmartContractCallOnOtherVM -

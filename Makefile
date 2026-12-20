@@ -145,7 +145,7 @@ trace: ## Run node in trace mode (verbose logging)
 	$(GORUN) ./cmd/node --log-level=*:TRACE,ntp:INFO,debug/p2p:INFO,state:DEBUG,trie:INFO,facade:INFO,sharding/networksharding:INFO,p2p/libp2p:INFO,basichost:INFO,dht:INFO,pubsub:INFO,heartbeat/process:INFO,statistics/machine:INFO,process/rating:INFO,consensus/chronology:INFO --use-log-view --log-save
 
 redundancy: ## Run node with redundancy for testing
-	$(GORUN) ./cmd/node --log-level="${LOG}" --redundancy-level=1 --working-directory=./db/db1  --p2p-seed=node1 --rest-api-interface=127.0.0.1:8091 --use-log-view #--log-save
+	$(GORUN) ./cmd/node --log-level="${LOG}" --redundancy-level=1 --working-directory=./db/db1  --p2p-key-pem-file=./db/db1/p2pKey.pem --rest-api-interface=127.0.0.1:8091 --use-log-view #--log-save
 
 seednode: ## Run seednode for network bootstrap
 	$(GORUN) ./cmd/seednode --log-level=*:DEBUG --rest-api-interface=8081
@@ -169,9 +169,15 @@ runsc-trace: ## Run node with smart-contract trace logging (wipes ./db first)
 #
 # Reference: https://pkg.go.dev/net/http/pprof
 
+# The shipped api.yaml keeps debug /pprof closed, so profile runs on a copy with it open.
+# The copy is also unsecured for convenience. Loopback is not a safeguard on its own: the API serves
+# cors.Default() (all origins), so any page the operator has open can read these profiles. Run this
+# only on a trusted dev box, never a shared or production host.
 profile: ## Run node with pprof enabled on 127.0.0.1:8080/debug/pprof
+	@mkdir -p bin && sed '/name: \/pprof/,/secured:/{s/open: false/open: true/;s/secured: true/secured: false/;}' \
+		config/node/api.yaml > bin/api-profile.yaml
 	$(GORUN) ./cmd/node --log-level="${LOG}" --use-log-view \
-		--profile-mode --rest-api-interface=127.0.0.1:8080
+		--profile-mode --rest-api-interface=127.0.0.1:8080 --config-api=bin/api-profile.yaml
 
 pprof-goroutines: ## Dump all live goroutines from a running --profile-mode node
 	@curl -s "http://127.0.0.1:8080/debug/pprof/goroutine?debug=2"
@@ -204,9 +210,9 @@ benchmark: ## Run full validator benchmark (ARGS=<args>)
 # Build                                                                       #
 ###############################################################################
 
-.PHONY: build build-validator build-seednode build-operator build-keygenerator build-benchmark clean
+.PHONY: build build-validator build-seednode build-operator build-keygenerator build-benchmark build-indexer-backfill clean
 
-build: build-validator build-seednode build-operator build-keygenerator build-benchmark ## Build all binaries
+build: build-validator build-seednode build-operator build-keygenerator build-benchmark build-indexer-backfill ## Build all binaries
 
 build-validator: ## Build validator node binary
 	$(GOBUILD) -o ./bin/validator ./cmd/node
@@ -222,6 +228,9 @@ build-keygenerator: ## Build key generator binary
 
 build-benchmark: ## Build validator benchmark tool
 	$(GOBUILD) -o ./bin/benchmark ./cmd/benchmark
+
+build-indexer-backfill: ## Build the transactions scAddresses backfill tool
+	$(GOBUILD) -o ./bin/indexer-backfill ./cmd/indexer-backfill
 
 clean: ## Remove build artifacts and caches
 	@echo "Cleaning build artifacts..."
@@ -260,7 +269,7 @@ gen-doc: ## Generate Swagger API documentation
 prepare: ## Install development dependencies
 	go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
 	go install github.com/swaggo/swag/cmd/swag@latest
-	go install golang.org/x/tools/cmd/goimports@latest
+	go install golang.org/x/tools/cmd/goimports@v0.49.0 # newest that supports Go 1.25; see go-setup-lint.yaml
 	go install github.com/goware/modvendor@latest
 
 ensure-dependencies: ## Ensure Go dependencies are up to date
@@ -282,7 +291,9 @@ goimports: ## Format Go code and organize imports
 # Tests                                                                       #
 ###############################################################################
 
-.PHONY: tests tests-unit tests-integration tests-kvm tests-e2e
+.PHONY: tests tests-unit tests-integration tests-kvm tests-race tests-e2e
+
+RACE_PKGS ?= ./...
 
 tests: tests-unit tests-integration tests-kvm tests-e2e ## Run all tests
 
@@ -297,6 +308,9 @@ tests-integration: ## Run integration tests
 tests-kvm: ## Run KVM (smart contract) tests
 	go clean -testcache
 	go test ${VERBOSE} -timeout 1500s ./kvm/...
+
+tests-race: ## Run the race detector over RACE_PKGS
+	go test ${VERBOSE} -race -short -count=1 ${RACE_PKGS}
 
 tests-e2e: ## Run end-to-end tests
 	if [ ! -d klever-go-e2e ]; then git clone git@github.com:klever-io/klever-go-e2e.git; fi

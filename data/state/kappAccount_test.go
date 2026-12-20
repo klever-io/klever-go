@@ -17,6 +17,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// getStorage reads key through GetStorageWithError and fails the test on a read error.
+func getStorage(t *testing.T, acc state.KAppAccountHandler, key []byte) []byte {
+	t.Helper()
+
+	value, err := acc.GetStorageWithError(key)
+	require.NoError(t, err)
+	return value
+}
+
 func TestNewKAppAccount_NilAddress(t *testing.T) {
 	t.Parallel()
 
@@ -115,7 +124,7 @@ func TestKAppAccount_GetStorage_RetrieveError(t *testing.T) {
 
 	// Test the error path by using a nil trie which will cause ErrNilTrie
 	acc.SetDataTrie(nil)
-	result := acc.GetStorage([]byte("key"))
+	result := getStorage(t, acc, []byte("key"))
 	assert.Nil(t, result)
 }
 
@@ -133,7 +142,7 @@ func TestKAppAccount_GetStorage_Success(t *testing.T) {
 	require.Nil(t, err)
 
 	// Retrieve
-	result := acc.GetStorage(key)
+	result := getStorage(t, acc, key)
 	assert.Equal(t, value, result)
 }
 
@@ -144,8 +153,60 @@ func TestKAppAccount_GetStorage_NotFound(t *testing.T) {
 	acc, _ := state.NewKAppAccount(address)
 
 	// Try to get a key that doesn't exist
-	result := acc.GetStorage([]byte("non-existent-key"))
+	result := getStorage(t, acc, []byte("non-existent-key"))
 	assert.Nil(t, result)
+}
+
+func TestKAppAccount_GetStorageWithError_NoDataTrieReadsEveryKeyAsEmpty(t *testing.T) {
+	t.Parallel()
+
+	acc, _ := state.NewKAppAccount([]byte("kapp-address"))
+	acc.SetDataTrie(nil)
+
+	for _, key := range [][]byte{[]byte("key"), []byte("other-key"), {}} {
+		value, err := acc.GetStorageWithError(key)
+		require.NoError(t, err)
+		assert.Nil(t, value)
+	}
+}
+
+func TestKAppAccount_GetStorageWithError_ReturnsAFailedTrieRead(t *testing.T) {
+	t.Parallel()
+
+	expectedErr := errors.New("trie node missing from the DB")
+	acc, _ := state.NewKAppAccount([]byte("kapp-address"))
+	acc.SetDataTrie(&mock.TrieStub{
+		GetCalled: func(_ []byte) ([]byte, error) { return nil, expectedErr },
+	})
+
+	value, err := acc.GetStorageWithError([]byte("key"))
+	require.ErrorIs(t, err, expectedErr)
+	assert.Nil(t, value)
+}
+
+func TestKAppAccount_GetStorageWithError_ClearedInTheSameBlockReadsAsEmpty(t *testing.T) {
+	t.Parallel()
+
+	acc, _ := state.NewKAppAccount([]byte("kapp-address"))
+	key := []byte("key")
+	require.NoError(t, acc.SetStorage(key, []byte("value")))
+	require.NoError(t, acc.SetStorage(key, []byte{}))
+
+	value, err := acc.GetStorageWithError(key)
+	require.NoError(t, err)
+	assert.Nil(t, value)
+}
+
+func TestKAppAccount_GetStorageWithError_Success(t *testing.T) {
+	t.Parallel()
+
+	acc, _ := state.NewKAppAccount([]byte("kapp-address"))
+	key := []byte("key")
+	require.NoError(t, acc.SetStorage(key, []byte("value")))
+
+	value, err := acc.GetStorageWithError(key)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("value"), value)
 }
 
 func TestKAppAccount_SetStorage_Success(t *testing.T) {
@@ -161,7 +222,7 @@ func TestKAppAccount_SetStorage_Success(t *testing.T) {
 	assert.Nil(t, err)
 
 	// Verify it was saved
-	retrieved := acc.GetStorage(key)
+	retrieved := getStorage(t, acc, key)
 	assert.Equal(t, value, retrieved)
 }
 
@@ -181,7 +242,7 @@ func TestKAppAccount_SetStorage_OverwriteValue(t *testing.T) {
 	err = acc.SetStorage(key, value2)
 	require.Nil(t, err)
 
-	retrieved := acc.GetStorage(key)
+	retrieved := getStorage(t, acc, key)
 	assert.Equal(t, value2, retrieved)
 }
 
@@ -214,7 +275,7 @@ func TestKAppAccount_StartProposalsKApp_NewProposal(t *testing.T) {
 	assert.True(t, len(activeParams) > 0)
 
 	// Verify the controller was saved to storage
-	storedData := acc.GetStorage(kdautils.ProposalControllerKey)
+	storedData := getStorage(t, acc, kdautils.ProposalControllerKey)
 	assert.NotNil(t, storedData)
 }
 
@@ -239,6 +300,42 @@ func TestKAppAccount_StartProposalsKApp_LoadExisting(t *testing.T) {
 	params1 := controller1.GetActiveParameters()
 	params2 := controller2.GetActiveParameters()
 	assert.Equal(t, len(params1), len(params2))
+}
+
+// A failed read must not be taken for an absent controller: initializing would stage defaults over
+// the stored governance parameters and active proposals.
+func TestKAppAccount_StartProposalsKApp_ReturnsAFailedReadAndStagesNothing(t *testing.T) {
+	t.Parallel()
+
+	expectedErr := errors.New("disk read failed")
+	acc, err := state.NewKAppAccount([]byte("kapp-address"))
+	require.NoError(t, err)
+	acc.SetDataTrie(&mock.TrieStub{
+		GetCalled: func(_ []byte) ([]byte, error) { return nil, expectedErr },
+	})
+
+	controller, err := acc.StartProposalsKApp(mock.NewForkControllerStub())
+
+	require.ErrorIs(t, err, expectedErr)
+	require.Nil(t, controller)
+	require.Empty(t, acc.DataTrieTracker().DirtyData())
+}
+
+func TestKAppAccount_StartProposalsKApp_InitializesWhenTheKeyIsAbsent(t *testing.T) {
+	t.Parallel()
+
+	acc, err := state.NewKAppAccount([]byte("kapp-address"))
+	require.NoError(t, err)
+	acc.SetDataTrie(&mock.TrieStub{
+		GetCalled: func(_ []byte) ([]byte, error) { return nil, nil },
+	})
+
+	controller, err := acc.StartProposalsKApp(mock.NewForkControllerStub())
+
+	require.NoError(t, err)
+	require.NotNil(t, controller)
+	require.NotEmpty(t, controller.GetActiveParameters())
+	require.Contains(t, acc.DataTrieTracker().DirtyData(), string(kdautils.ProposalControllerKey))
 }
 
 func TestKAppAccount_StartProposalsKApp_InitialSaveSucceeds(t *testing.T) {
@@ -954,15 +1051,14 @@ func TestKAppAccount_StartProposalsKApp_EmptyStoredController(t *testing.T) {
 
 	forks := mock.NewForkControllerStub()
 
-	// Save empty bytes to storage
+	// Save empty bytes to storage: a staged empty value, which RetrieveValue reports as a read error
 	err := acc.SetStorage(kdautils.ProposalControllerKey, []byte{})
 	require.Nil(t, err)
 
-	// Should create new proposal since stored data is empty
+	// A read error is returned, not taken for an absent controller
 	controller, err := acc.StartProposalsKApp(forks)
-	assert.Nil(t, err)
-	assert.NotNil(t, controller)
-	assert.NotNil(t, controller.GetActiveParameters())
+	assert.ErrorIs(t, err, common.ErrNegativeValue)
+	assert.Nil(t, controller)
 }
 
 func TestKAppAccount_MergeAndSaveParameters_EqualParameterCounts(t *testing.T) {
@@ -1149,11 +1245,11 @@ func TestKAppAccount_StorageOperations(t *testing.T) {
 		err := acc.SetStorage(key, value)
 		require.NoError(t, err)
 
-		retrieved := acc.GetStorage(key)
+		retrieved := getStorage(t, acc, key)
 		assert.Equal(t, value, retrieved)
 	})
 
-	t.Run("GetStorage with retrieval error returns nil", func(t *testing.T) {
+	t.Run("GetStorageWithError returns a retrieval error", func(t *testing.T) {
 		t.Parallel()
 
 		acc, _ := state.NewKAppAccount([]byte("kapp-address"))
@@ -1167,7 +1263,8 @@ func TestKAppAccount_StorageOperations(t *testing.T) {
 		}
 		acc.SetDataTrie(mockTrie)
 
-		retrieved := acc.GetStorage(key)
+		retrieved, err := acc.GetStorageWithError(key)
+		require.ErrorIs(t, err, expectedErr)
 		assert.Nil(t, retrieved)
 	})
 
@@ -1180,7 +1277,7 @@ func TestKAppAccount_StorageOperations(t *testing.T) {
 		// Set nil trie
 		acc.SetDataTrie(nil)
 
-		retrieved := acc.GetStorage(key)
+		retrieved := getStorage(t, acc, key)
 		assert.Nil(t, retrieved)
 	})
 }
@@ -1196,12 +1293,10 @@ func TestKAppAccount_StartProposalsKApp_MergePathTriggered(t *testing.T) {
 	forksWithoutKdaFpr := mock.NewForkControllerStub()
 	forksWithoutKdaFpr.KdaFprValue = false
 
-	initialController, err := kapps.NewProposalController(forksWithoutKdaFpr)
-	require.NoError(t, err)
+	initialController := kapps.NewInitialProposalController(forksWithoutKdaFpr)
+	paramsBefore := len(initialController.ActiveParameters)
 
-	paramsBefore := len(initialController.GetActiveParameters())
-
-	controllerData, err := marshalizer.Marshal(initialController.ProposalController)
+	controllerData, err := marshalizer.Marshal(initialController)
 	require.NoError(t, err)
 
 	err = acc.SetStorage(kdautils.ProposalControllerKey, controllerData)
@@ -1222,4 +1317,32 @@ func TestKAppAccount_StartProposalsKApp_MergePathTriggered(t *testing.T) {
 
 	mergedParams := controller.GetActiveParameters()
 	assert.Equal(t, paramsAfter, len(mergedParams), "Merged parameters should match the full parameter count")
+}
+
+func TestKAppAccount_StartProposalsKApp_WritesNothingWhenStoredHoldsEveryInitialParameter(t *testing.T) {
+	t.Parallel()
+
+	address := []byte("kapp-address")
+	forks := mock.NewForkControllerStub()
+
+	storedController := kapps.NewInitialProposalController(forks)
+	storedData, err := marshal.NewProtoMarshalizer().Marshal(storedController)
+	require.NoError(t, err)
+
+	acc, err := state.NewKAppAccount(address)
+	require.NoError(t, err)
+	acc.SetDataTrie(&mock.TrieStub{
+		GetCalled: func(key []byte) ([]byte, error) {
+			return append(append(append([]byte{}, storedData...), key...), address...), nil
+		},
+		UpdateCalled: func(_, _ []byte) error {
+			t.Error("the data trie must not be written")
+			return nil
+		},
+	})
+
+	controller, err := acc.StartProposalsKApp(forks)
+	require.NoError(t, err)
+	assert.Equal(t, len(storedController.ActiveParameters), len(controller.GetActiveParameters()))
+	assert.Empty(t, acc.DataTrieTracker().DirtyData())
 }

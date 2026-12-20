@@ -14,6 +14,11 @@ const VMVersion = "v1.5"
 // WASMPageSize is the size in bytes of a WASM linear memory page
 const WASMPageSize = uint32(65536)
 
+// MaxTotalArgumentsBytes caps the bytes a set of call arguments may total, whether they are read
+// from wasm memory or decoded from a managed vector; it is also the managed buffer length cap. It
+// is a consensus rule, so both decoders take it from here rather than keeping their own copy.
+const MaxTotalArgumentsBytes = 16_000_000
+
 // BreakpointValue encodes Wasmer runtime breakpoint types
 type BreakpointValue uint64
 
@@ -122,6 +127,9 @@ const (
 	// CodeMetadataLen specifies the length of the code metadata
 	CodeMetadataLen = 2
 
+	// MaxFunctionNameLength is the protocol limit on function names: a valid name is strictly shorter
+	MaxFunctionNameLength = 256
+
 	// InitFunctionName specifies the name for the init function
 	InitFunctionName = "init"
 
@@ -158,6 +166,7 @@ type VMHostParameters struct {
 	TimeOutForSCExecutionInMilliseconds uint32
 	TimeOutTolerancePercentage          uint32
 	ExecutionMode                       vmcommon.ExecutionMode
+	ActivationEpochs                    map[uint32]struct{}
 }
 
 // KDATransfersArgs defines the structure for KDATransferArgs

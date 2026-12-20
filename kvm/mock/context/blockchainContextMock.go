@@ -16,28 +16,9 @@ var _ vmhost.BlockchainContext = (*BlockchainContextMock)(nil)
 
 // BlockchainContextMock -
 type BlockchainContextMock struct {
-	GetKdaTokenDataCalled func(addr []byte, ticker []byte, nonce uint64) (*kapps.KDAData, *kapps.UserKDA, error)
-	GetSFTMetaCalled      func(asset []byte, nonce uint64) (*kapps.MetaV2, error)
-}
-
-// InitState -
-func (b *BlockchainContextMock) InitState() {
-}
-
-// PushState -
-func (b *BlockchainContextMock) PushState() {
-}
-
-// PopSetActiveState -
-func (b *BlockchainContextMock) PopSetActiveState() {
-}
-
-// PopDiscard -
-func (b *BlockchainContextMock) PopDiscard() {
-}
-
-// ClearStateStack -
-func (b *BlockchainContextMock) ClearStateStack() {
+	GetKdaTokenDataCalled          func(addr []byte, ticker []byte, nonce uint64) (*kapps.KDAData, *kapps.UserKDA, error)
+	GetSFTMetaCalled               func(asset []byte, nonce uint64) (*kapps.MetaV2, error)
+	CountContractAccountReadCalled func() error
 }
 
 // NewAddress -
@@ -186,6 +167,14 @@ func (b *BlockchainContextMock) GetSFTMeta(asset []byte, nonce uint64) (*kapps.M
 	return &kapps.MetaV2{}, nil
 }
 
+func (b *BlockchainContextMock) CountContractAccountRead() error {
+	if b.CountContractAccountReadCalled != nil {
+		return b.CountContractAccountReadCalled()
+	}
+
+	return nil
+}
+
 // GetUserAccount -
 func (b *BlockchainContextMock) GetUserAccount(_ []byte) (state.UserAccountHandler, error) {
 	return nil, nil
@@ -194,15 +183,6 @@ func (b *BlockchainContextMock) GetUserAccount(_ []byte) (state.UserAccountHandl
 // ProcessBuiltInFunction -
 func (b *BlockchainContextMock) ProcessBuiltInFunction(_ *vmcommon.ContractCallInput) (*vmcommon.VMOutput, error) {
 	return &vmcommon.VMOutput{}, nil
-}
-
-// GetSnapshot -
-func (b *BlockchainContextMock) GetSnapshot() int {
-	return 0
-}
-
-// RevertToSnapshot -
-func (b *BlockchainContextMock) RevertToSnapshot(_ int) {
 }
 
 // IsLimitedTransfer -

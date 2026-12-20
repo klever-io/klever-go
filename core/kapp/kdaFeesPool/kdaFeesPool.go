@@ -2,6 +2,8 @@
 package kdafeespool
 
 import (
+	"fmt"
+
 	logger "github.com/klever-io/klever-go-logger"
 	"github.com/klever-io/klever-go/common"
 	"github.com/klever-io/klever-go/core"
@@ -89,13 +91,18 @@ func (v *kdaFeesPoolKApp) saveKApp(app state.KAppAccountHandler) error {
 
 func (v *kdaFeesPoolKApp) getPool(app state.KAppAccountHandler, kda []byte) (*KDAFeesPoolData, error) {
 	// Check if account already registered as validator
-	data := app.GetStorage(kda)
+	data, err := app.GetStorageWithError(kda)
+	if err != nil {
+		// A failed read is not "no pool": callers that create a pool or accept a fee on
+		// ErrAssetPoolNotFound must not act on a storage fault.
+		return nil, fmt.Errorf("read KDA fee pool %q: %w", kda, err)
+	}
 	if len(data) == 0 {
 		return nil, common.ErrAssetPoolNotFound
 	}
 
 	val := &KDAFeesPoolData{}
-	err := v.marshalizer.Unmarshal(val, data)
+	err = v.marshalizer.Unmarshal(val, data)
 	if err != nil {
 		log.Debug("getKDAFeePool", "kda", string(kda), "err", err.Error())
 		return nil, common.ErrAssetPoolNotFound

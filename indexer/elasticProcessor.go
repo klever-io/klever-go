@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/elastic/go-elasticsearch/v8/esapi"
 	"github.com/klever-io/klever-go/common"
@@ -32,6 +34,8 @@ import (
 
 const numDecimalsInFloatBalance = 10  // Number of decimals to use when storing balances as float64
 const revertAccountBatchSize = 10_000 // Elasticsearch max result window
+
+const maxIndexedProposalVoters = 10000
 
 var ZeroAddressDecoded = "klv1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpgm89z"
 
@@ -168,7 +172,7 @@ func (ei *elasticProcessor) initWithKibana(indexTemplates, indexPolicies map[str
 		return err
 	}
 
-	return nil
+	return ei.ensureFieldMappings(indexTemplates)
 }
 
 func (ei *elasticProcessor) initNoKibana(indexTemplates map[string]*bytes.Buffer) error {
@@ -192,12 +196,12 @@ func (ei *elasticProcessor) initNoKibana(indexTemplates map[string]*bytes.Buffer
 		return err
 	}
 
-	return nil
+	return ei.ensureFieldMappings(indexTemplates)
 }
 
 // nolint: unused
 func (ei *elasticProcessor) createIndexPolicies(indexPolicies map[string]*bytes.Buffer) error {
-	indexesPolicies := []string{txPolicy, blockPolicy, ratingPolicy, accountsHistoryPolicy}
+	indexesPolicies := []string{txPolicy, blockPolicy, ratingPolicy, accountsHistoryPolicy, accountsKDAHistoryPolicy}
 	for _, indexPolicyName := range indexesPolicies {
 		indexPolicy := getTemplateByName(indexPolicyName, indexPolicies)
 		if indexPolicy != nil {
@@ -235,6 +239,7 @@ func (ei *elasticProcessor) createIndexTemplates(indexTemplates map[string]*byte
 		assetsIndex,
 		proposalsIndex,
 		accountsHistoryIndex,
+		accountsKDAHistoryIndex,
 		peersAccountsIndex,
 		kdaPoolsIndex,
 		iTOsIndex,
@@ -253,7 +258,7 @@ func (ei *elasticProcessor) createIndexTemplates(indexTemplates map[string]*byte
 }
 
 func (ei *elasticProcessor) createIndexes() error {
-	indexes := []string{txIndex, blockIndex, accountsIndex, accountsKDAIndex, assetsIndex, proposalsIndex, accountsHistoryIndex, peersAccountsIndex, kdaPoolsIndex, iTOsIndex}
+	indexes := []string{txIndex, blockIndex, accountsIndex, accountsKDAIndex, assetsIndex, proposalsIndex, accountsHistoryIndex, accountsKDAHistoryIndex, peersAccountsIndex, kdaPoolsIndex, iTOsIndex}
 	for _, index := range indexes {
 		indexName := fmt.Sprintf("%s-000001", index)
 		err := ei.elasticClient.CheckAndCreateIndex(indexName)
@@ -262,6 +267,32 @@ func (ei *elasticProcessor) createIndexes() error {
 			return err
 		}
 	}
+	return nil
+}
+
+// ensureFieldMappings brings the transactions mapping up to date on a cluster that may
+// predate the properties in templates.TransactionsAddedProperties: the stored template is
+// rewritten so indices created from now on carry them, and the live index gains whichever
+// of them it does not map yet. Both run on every start-up; the live index is read before it
+// is written, so a node whose index is already up to date sends no write. The template is
+// the same buffer the create step was handed, which is why that step must not consume it.
+func (ei *elasticProcessor) ensureFieldMappings(indexTemplates map[string]*bytes.Buffer) error {
+	if template := getTemplateByName(txIndex, indexTemplates); template != nil {
+		err := ei.elasticClient.PutTemplate(txIndex, template.Bytes())
+		if err != nil {
+			log.Error("put template", "index", txIndex, "err", err)
+			return err
+		}
+	}
+
+	properties := templates.Object{"properties": templates.TransactionsAddedProperties}
+
+	err := ei.elasticClient.CheckAndUpdateMapping(txIndex, properties)
+	if err != nil {
+		log.Error("check and update mapping", "index", txIndex, "err", err)
+		return err
+	}
+
 	return nil
 }
 
@@ -276,6 +307,7 @@ func (ei *elasticProcessor) createAliases() error {
 		assetsIndex,
 		proposalsIndex,
 		accountsHistoryIndex,
+		accountsKDAHistoryIndex,
 		peersAccountsIndex,
 		kdaPoolsIndex,
 		iTOsIndex,
@@ -354,13 +386,20 @@ func (ei *elasticProcessor) RemoveTransactions(blk nodeData.HeaderHandler) error
 	return ei.elasticClient.DoBulkRemove(txIndex, encodedTXsHashes)
 }
 
-// RemoveAccountsHistory will remove account history entries for a specific timestamp
+// RemoveAccountsHistory will remove the native and KDA account history entries for a specific timestamp
 func (ei *elasticProcessor) RemoveAccountsHistory(blockTimestamp int64) error {
-	if !ei.isIndexEnabled(accountsHistoryIndex) {
-		return nil
+	for _, index := range []string{accountsHistoryIndex, accountsKDAHistoryIndex} {
+		if !ei.isIndexEnabled(index) {
+			continue
+		}
+
+		err := ei.elasticClient.DoBulkRemoveByTimestamp(index, toMilliseconds(blockTimestamp))
+		if err != nil {
+			return err
+		}
 	}
 
-	return ei.elasticClient.DoBulkRemoveByTimestamp(accountsHistoryIndex, toMilliseconds(blockTimestamp))
+	return nil
 }
 
 // RevertAccountBalances reverts the accounts index to the current state from the account trie
@@ -534,24 +573,15 @@ func (ei *elasticProcessor) SaveTransactions(
 ) error {
 	headerTimestamp := header.GetTimestamp()
 
-	txs, txsMap, ad, ld, logsDB, err := ei.resolvePreparedBlockData(header, pool, prepared)
+	block, err := ei.resolvePreparedBlockData(header, pool, prepared)
 	if err != nil {
 		return err
 	}
 
-	// Non-nil only when the websocket dispatcher already computed them synchronously on
-	// the commit goroutine (see eventsProcessor.SaveBlock) — reusing them here avoids both
-	// a redundant conversion pass and the data race that computing them here would race.
-	// That reuse only ever happens when it was computed full=true (indexerEnabled was true
-	// at commit time, the same condition that hands prepared to this worker at all), so the
-	// fallback below — computing it ourselves — always needs full=true too: this path only
-	// runs when ES will actually index ScDeploys/AlteredSCs.
-	if ld == nil {
-		ld = ei.logsAndEventsProc.ExtractDataFromLogs(pool, txs, headerTimestamp, true)
-	}
+	ld := ei.logsAndEventsProc.ExtractDataFromLogs(pool, block.Txs, headerTimestamp)
 	buffers := data.NewBufferSlice(data.DefaultMaxBulkSize)
 
-	if err := ei.indexBlockArtifacts(buffers, headerTimestamp, txs, txsMap, ad, ld, logsDB, pool); err != nil {
+	if err := ei.indexBlockArtifacts(buffers, headerTimestamp, block, ld, pool); err != nil {
 		return err
 	}
 
@@ -560,35 +590,61 @@ func (ei *elasticProcessor) SaveTransactions(
 		return err
 	}
 
-	// Drop the cached conversion only once this work item has fully succeeded and won't be
-	// retried: PreparedBlockData sits in the dispatcher's work-item queue (up to
-	// indexerCacheSize deep) until this method returns without error, pinning the
-	// hex-expanded logs for that whole wait; clearing it here caps the exposure to one
-	// in-flight block instead of the full queue depth. Clearing it before a possible retry
-	// (dataDispatcher.doWork re-runs this on the same PreparedBlockData on error) would
-	// force ExtractDataFromLogs to recompute on this goroutine — reintroducing the exact
-	// race with the websocket hub's marshal that computing it here was meant to avoid.
-	if p, ok := prepared.(*data.PreparedBlockData); ok && p != nil {
-		p.LogsDB = nil
-		p.LogsResults = nil
-	}
-
 	return nil
 }
 
-// resolvePreparedBlockData returns the prepared block data if provided (including any
-// LogsResults/LogsDB the websocket dispatcher already computed, nil otherwise), or runs
-// prepareTransactionsForDatabase as a fallback.
+// PrepareBlockData builds the payload the indexer worker consumes, including the account
+// documents resolved from chain state. It runs on the commit goroutine, where the live
+// state adapter still holds the committed state of this block; the worker drains its
+// queue later and would otherwise read whatever has committed since, writing those
+// balances under this block's timestamp (KLR-68). A retry then replays this same
+// snapshot instead of drifting further.
+//
+// Returns nil when the accounts index is disabled, since indexAlteredAccounts would
+// discard the documents, and for a nil header, which the work item skips. An account
+// that cannot be resolved is left out of the payload and its error returned: this
+// block's state cannot be read again once the next one commits.
+func (ei *elasticProcessor) PrepareBlockData(
+	header nodeData.HeaderHandler,
+	pool *indexer.Pool,
+	prepared any,
+) (*data.PreparedBlockData, error) {
+	if !ei.isIndexEnabled(accountsIndex) || check.IfNil(header) {
+		return nil, nil
+	}
+	if pool == nil {
+		pool = &indexer.Pool{}
+	}
+
+	block, err := ei.resolvePreparedBlockData(header, pool, prepared)
+	if err != nil {
+		return nil, err
+	}
+
+	// a new payload: the one passed in is shared with the websocket dispatcher
+	payload := &data.PreparedBlockData{Txs: block.Txs, TxsMap: block.TxsMap, Altered: block.Altered}
+	payload.Accounts, payload.AccountsKDA, err = ei.resolveAlteredAccounts(header.GetTimestamp(), block.Altered.Accounts.GetAll(), block.Accounts)
+
+	return payload, err
+}
+
+// resolvePreparedBlockData returns the prepared block data if provided,
+// otherwise it runs prepareTransactionsForDatabase as a fallback.
 func (ei *elasticProcessor) resolvePreparedBlockData(
 	header nodeData.HeaderHandler,
 	pool *indexer.Pool,
 	prepared any,
-) ([]*data.Transaction, map[string]*data.Transaction, *data.AlteredData, *data.PreparedLogsResults, []*data.Logs, error) {
+) (*data.PreparedBlockData, error) {
 	if p, ok := prepared.(*data.PreparedBlockData); ok && p != nil {
-		return p.Txs, p.TxsMap, p.Altered, p.LogsResults, p.LogsDB, nil
+		return p, nil
 	}
+
 	txs, txsMap, ad, err := ei.prepareTransactionsForDatabase(header, pool)
-	return txs, txsMap, ad, nil, nil, err
+	if err != nil {
+		return nil, err
+	}
+
+	return &data.PreparedBlockData{Txs: txs, TxsMap: txsMap, Altered: ad}, nil
 }
 
 // indexBlockArtifacts runs every sub-index step for a block. The list is
@@ -596,23 +652,21 @@ func (ei *elasticProcessor) resolvePreparedBlockData(
 func (ei *elasticProcessor) indexBlockArtifacts(
 	buffers *data.BufferSlice,
 	headerTimestamp int64,
-	txs []*data.Transaction,
-	txsMap map[string]*data.Transaction,
-	ad *data.AlteredData,
+	block *data.PreparedBlockData,
 	ld *data.PreparedLogsResults,
-	logsDB []*data.Logs,
 	pool *indexer.Pool,
 ) error {
+	ad := block.Altered
 	steps := []func() error{
-		func() error { return ei.indexTransactions(txs, buffers) },
+		func() error { return ei.indexTransactions(block.Txs, buffers) },
 		func() error { return ei.indexKDAPools(ad.KDAPool.GetAll(), buffers) },
 		func() error { return ei.indexAssets(ad.Assets.GetAll(), buffers) },
 		func() error { return ei.indexProposals(ad.Proposals.GetAll(), buffers) },
 		func() error { return ei.indexITOs(ad.ITO.GetAll(), buffers) },
 		func() error { return ei.indexMarketplaces(ad.Marketplaces.GetAll(), buffers) },
 		func() error { return ei.indexOrders(ad.Orders.GetAll(), buffers) },
-		func() error { return ei.indexAlteredAccounts(headerTimestamp, ad.Accounts.GetAll(), buffers) },
-		func() error { return ei.prepareAndIndexLogs(pool.Logs, txsMap, headerTimestamp, logsDB, buffers) },
+		func() error { return ei.indexAlteredAccounts(headerTimestamp, block, buffers) },
+		func() error { return ei.prepareAndIndexLogs(pool.Logs, block.TxsMap, headerTimestamp, buffers) },
 		func() error { return ei.indexScDeploys(ld.ScDeploys, buffers) },
 		func() error { return ei.indexAlteredSmartContracts(ld.AlteredSCs, buffers) },
 	}
@@ -649,6 +703,14 @@ func (ei *elasticProcessor) getProposal(proposalKapp state.KAppAccountHandler, p
 		return nil, err
 	}
 
+	if len(proposal.Voters) == 0 {
+		proposal.Voters, err = ei.loadProposalVoters(proposalKapp, proposalID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	proposal.Voters = capProposalVoters(proposal.Voters)
+
 	// Get Actual Network Parameters
 	acnt, err := ei.kappsDB.LoadAccount(kapps.ProposalKAppAddress)
 	if err != nil {
@@ -681,6 +743,87 @@ func (ei *elasticProcessor) getProposal(proposalKapp state.KAppAccountHandler, p
 	}
 
 	return ei.convertProposal(proposalID, proposal, oldParams), nil
+}
+
+func (ei *elasticProcessor) loadProposalVoters(
+	proposalKapp state.KAppAccountHandler,
+	proposalID uint64,
+) (map[string]*kapps.ProposalData_VoteDetail, error) {
+	dataTrie := proposalKapp.DataTrie()
+	if check.IfNil(dataTrie) {
+		return nil, nil
+	}
+
+	leavesChannels, err := dataTrie.GetAllLeavesOnChannel(proposalKapp.GetRootHash(), context.Background())
+	if err != nil {
+		return nil, err
+	}
+
+	prefix := kdautils.ToProposalVotersPrefix(proposalID)
+	voterKeys := make([][]byte, 0)
+	err = leavesChannels.ForEach(func(leaf nodeData.KeyValueHolder) error {
+		if !bytes.HasPrefix(leaf.Key(), prefix) {
+			return nil
+		}
+		key := make([]byte, len(leaf.Key()))
+		copy(key, leaf.Key())
+		voterKeys = append(voterKeys, key)
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	voters := make(map[string]*kapps.ProposalData_VoteDetail, len(voterKeys))
+	for _, key := range voterKeys {
+		value, errRead := proposalKapp.DataTrieTracker().RetrieveValue(key)
+		if errors.Is(errRead, common.ErrNilTrie) || errors.Is(errRead, common.ErrNegativeValue) {
+			continue
+		}
+		if errRead != nil {
+			return nil, errRead
+		}
+		if len(value) == 0 {
+			continue
+		}
+
+		detail := &kapps.ProposalData_VoteDetail{}
+		err = ei.marshalizer.Unmarshal(detail, value)
+		if err != nil {
+			return nil, err
+		}
+
+		voters[string(key[len(prefix):])] = detail
+	}
+
+	return voters, nil
+}
+
+func capProposalVoters(voters map[string]*kapps.ProposalData_VoteDetail) map[string]*kapps.ProposalData_VoteDetail {
+	if len(voters) <= maxIndexedProposalVoters {
+		return voters
+	}
+
+	addresses := make([]string, 0, len(voters))
+	for address := range voters {
+		addresses = append(addresses, address)
+	}
+	sort.Slice(addresses, func(i, j int) bool {
+		left, right := voters[addresses[i]].Amount, voters[addresses[j]].Amount
+		if left != right {
+			return left > right
+		}
+
+		return addresses[i] < addresses[j]
+	})
+
+	capped := make(map[string]*kapps.ProposalData_VoteDetail, maxIndexedProposalVoters)
+	for _, address := range addresses[:maxIndexedProposalVoters] {
+		capped[address] = voters[address]
+	}
+
+	return capped
 }
 
 func (ei *elasticProcessor) getITO(itoKapp state.KAppAccountHandler, assetID string) (*data.ITOInfo, error) {
@@ -1377,93 +1520,197 @@ func (ei *elasticProcessor) indexAlteredSmartContracts(alteredSCsHandler data.Al
 	return SerializeAlteredSmartContracts(alteredSCs, buffSlice, scDeploysIndex)
 }
 
+// indexAlteredAccounts serializes the account documents resolved on the commit goroutine
+// and carried in the payload. It never resolves them itself: on the worker that would
+// read whatever block has committed since (KLR-68).
 func (ei *elasticProcessor) indexAlteredAccounts(
 	blockTimestamp int64,
-	accounts map[string][]*data.AlteredAccount,
+	block *data.PreparedBlockData,
 	buffSlice *data.BufferSlice,
 ) error {
-	if !ei.isIndexEnabled(accountsIndex) || len(accounts) == 0 {
+	if !ei.isIndexEnabled(accountsIndex) {
 		return nil
 	}
-
-	accountsToIndex := make([]state.UserAccountHandler, 0)
-	accountsKDAToIndex := make([]*data.AccountKDA, 0)
-
-	for address, alteredInfo := range accounts {
-		addressBytes, err := ei.addressPubkeyConverter.Decode(address)
-		if err != nil {
-			log.Warn("cannot decode address", "address", address, "error", err)
-			continue
-		}
-
-		var account state.AccountHandler
-
-		account, err = ei.accountsDB.LoadAccount(addressBytes)
-		if err != nil {
-			log.Warn("cannot load user account", "address", address, "error", err)
-			continue
-		}
-
-		userAccount, ok := account.(state.UserAccountHandler)
-		if !ok {
-			log.Warn("cannot cast AccountHandler to type UserAccountHandler")
-			continue
-		}
-
-		accountsToIndex = append(accountsToIndex, userAccount)
-
-		// check if it is a kapp account
-		if kappName := kapps.KAppsAddressList[string(addressBytes)]; len(kappName) > 0 {
-			log.Debug("index kapp altered account", "address", address, "kappName", kappName)
-			account, err = ei.kappsDB.LoadAccount(addressBytes)
-			if err != nil {
-				log.Warn("cannot load kapp account", "address", address, "error", err)
-				continue
-			}
-		}
-
-		for _, alteredData := range alteredInfo {
-			if alteredData.IsKDAOperation {
-				accountKDA, ok := account.(state.AccountHandlerWithGetUserKDA)
-				if !ok {
-					log.Warn("cannot cast AccountHandler to type AccountHandlerWithGetUserKDA")
-					continue
-				}
-
-				d, err := ei.getKDAInfo(accountKDA, address, alteredData)
-				if err != nil {
-					log.Error("error getting KDA Info", "error", err.Error())
-					continue
-				}
-
-				accountsKDAToIndex = append(accountsKDAToIndex, d)
-			}
-		}
+	if block.Accounts == nil {
+		log.Warn("no account snapshot taken at commit, indexing block without account documents", "timestamp", blockTimestamp)
+		return nil
 	}
-
-	if len(accountsToIndex) == 0 {
+	if len(block.Accounts) == 0 {
 		log.Debug("no account to index from provided transactions")
 		return nil
 	}
 
-	accountsSlice := make([]*data.Account, len(accountsToIndex))
-	for idx, account := range accountsToIndex {
-		accountsSlice[idx] = &data.Account{
-			UserAccount: account,
-			IsSender:    false,
+	if err := serializeAccountsKDA(block.AccountsKDA, buffSlice); err != nil {
+		return err
+	}
+	if err := ei.saveAccountsKDAHistory(blockTimestamp, block.AccountsKDA, buffSlice); err != nil {
+		return err
+	}
+
+	return ei.indexResolvedAccounts(blockTimestamp, block.Accounts, buffSlice)
+}
+
+// resolveAlteredAccounts reads the chain state for a block's altered accounts and builds
+// their documents, reusing those already in built. It must run while the live state
+// adapter still holds the committed state of that block - on the commit goroutine, before
+// the indexing job is queued. An account whose document cannot be built is left out and
+// its error joined into the returned one, so that one bad account does not drop the block.
+func (ei *elasticProcessor) resolveAlteredAccounts(
+	blockTimestamp int64,
+	accounts map[string][]*data.AlteredAccount,
+	built map[string]*data.AccountInfo,
+) (map[string]*data.AccountInfo, []*data.AccountKDA, error) {
+	accountsInfo := make(map[string]*data.AccountInfo, len(accounts))
+	accountsKDAToIndex := make([]*data.AccountKDA, 0)
+	var errs []error
+
+	// the two KApp accounts every KDA entry reads are the same for the whole block, so
+	// they are loaded on the first entry that needs them and reused by the rest - a
+	// failure included, so it is neither retried nor logged per entry
+	loadLookups := sync.OnceValues(func() (*kdaKAppLookups, error) {
+		lookups, err := ei.loadKDAKAppLookups()
+		if err != nil {
+			log.Error("cannot load kapp accounts for KDA info", "error", err.Error())
+		}
+
+		return lookups, err
+	})
+
+	for address, alteredInfo := range accounts {
+		acc, account, err := ei.loadAlteredAccount(address, blockTimestamp, built[address])
+		if err != nil {
+			errs = append(errs, fmt.Errorf("account %s: %w", address, err))
+			continue
+		}
+		if acc == nil {
+			continue
+		}
+
+		accountsInfo[acc.Address] = acc
+		if account == nil {
+			continue
+		}
+
+		accountsKDAToIndex = append(accountsKDAToIndex, ei.resolveAccountKDA(account, address, alteredInfo, loadLookups)...)
+	}
+
+	return accountsInfo, accountsKDAToIndex, errors.Join(errs...)
+}
+
+// loadAlteredAccount builds one altered account's document, unless acc already holds it,
+// and returns the state handler its KDA entries are to be read from - the KApp account for
+// a KApp address, the user account otherwise. A nil document means the address is to be
+// skipped entirely; a nil handler with a document means index the document but skip its
+// KDA entries.
+func (ei *elasticProcessor) loadAlteredAccount(
+	address string,
+	blockTimestamp int64,
+	acc *data.AccountInfo,
+) (*data.AccountInfo, state.AccountHandler, error) {
+	addressBytes, err := ei.addressPubkeyConverter.Decode(address)
+	if err != nil {
+		log.Warn("cannot decode address", "address", address, "error", err)
+		return nil, nil, nil
+	}
+
+	account, err := ei.accountsDB.LoadAccount(addressBytes)
+	if err != nil {
+		log.Warn("cannot load user account", "address", address, "error", err)
+		return nil, nil, nil
+	}
+
+	userAccount, ok := account.(state.UserAccountHandler)
+	if !ok {
+		log.Warn("cannot cast AccountHandler to type UserAccountHandler")
+		return nil, nil, nil
+	}
+
+	if acc == nil {
+		acc, err = buildAccountInfo(ei.addressPubkeyConverter, ei.kappsController, userAccount, blockTimestamp)
+		if err != nil {
+			return nil, nil, err
 		}
 	}
 
-	err := serializeAccountsKDA(accountsKDAToIndex, buffSlice)
-	if err != nil {
-		return err
+	// check if it is a kapp account
+	if kappName := kapps.KAppsAddressList[string(addressBytes)]; len(kappName) > 0 {
+		log.Debug("index kapp altered account", "address", address, "kappName", kappName)
+		account, err = ei.kappsDB.LoadAccount(addressBytes)
+		if err != nil {
+			log.Warn("cannot load kapp account", "address", address, "error", err)
+			return acc, nil, nil
+		}
 	}
-	// ei.saveAccountsKDAHistory(blockTimestamp, accountsKDAToIndex)
 
-	return ei.saveAccounts(blockTimestamp, accountsSlice, buffSlice)
+	return acc, account, nil
 }
 
-func (ei *elasticProcessor) getKDAInfo(account state.AccountHandlerWithGetUserKDA, accountAddress string, alteredData *data.AlteredAccount) (*data.AccountKDA, error) {
+// resolveAccountKDA builds the KDA documents of one altered account. An entry whose state
+// cannot be read is logged and skipped, so that one bad entry does not drop the block.
+func (ei *elasticProcessor) resolveAccountKDA(
+	account state.AccountHandler,
+	address string,
+	alteredInfo []*data.AlteredAccount,
+	loadLookups func() (*kdaKAppLookups, error),
+) []*data.AccountKDA {
+	accountsKDA := make([]*data.AccountKDA, 0, len(alteredInfo))
+
+	for _, alteredData := range alteredInfo {
+		if !alteredData.IsKDAOperation {
+			continue
+		}
+
+		accountKDA, ok := account.(state.AccountHandlerWithGetUserKDA)
+		if !ok {
+			log.Warn("cannot cast AccountHandler to type AccountHandlerWithGetUserKDA")
+			return accountsKDA
+		}
+
+		lookups, err := loadLookups()
+		if err != nil {
+			return accountsKDA
+		}
+
+		d, err := ei.getKDAInfo(accountKDA, address, alteredData, lookups)
+		if err != nil {
+			log.Error("error getting KDA Info", "error", err.Error())
+			continue
+		}
+
+		accountsKDA = append(accountsKDA, d)
+	}
+
+	return accountsKDA
+}
+
+// kdaKAppLookups holds the KDA and staking KApp accounts getKDAInfo reads for every
+// altered entry. They are the same two addresses for a whole block, so they are loaded
+// once per block rather than once per entry.
+type kdaKAppLookups struct {
+	kda     state.KAppAccountHandler
+	staking state.KAppAccountHandler
+}
+
+func (ei *elasticProcessor) loadKDAKAppLookups() (*kdaKAppLookups, error) {
+	kdaKapp, err := ei.loadKAppHandler(kapps.KDAKAppAddress)
+	if err != nil {
+		return nil, err
+	}
+
+	stakingKapp, err := ei.loadKAppHandler(kapps.StakingKAppAddress)
+	if err != nil {
+		return nil, err
+	}
+
+	return &kdaKAppLookups{kda: kdaKapp, staking: stakingKapp}, nil
+}
+
+func (ei *elasticProcessor) getKDAInfo(
+	account state.AccountHandlerWithGetUserKDA,
+	accountAddress string,
+	alteredData *data.AlteredAccount,
+	lookups *kdaKAppLookups,
+) (*data.AccountKDA, error) {
 	var nonce []byte
 	assetID := alteredData.TokenIdentifier
 	if len(alteredData.NFTNonce) > 0 {
@@ -1477,21 +1724,10 @@ func (ei *elasticProcessor) getKDAInfo(account state.AccountHandlerWithGetUserKD
 		return nil, err
 	}
 
-	//Get Asset Precision
-	//TODO: Add cache for this
-	assetKDAaccount, err := ei.kappsDB.LoadAccount(kapps.KDAKAppAddress)
-	if err != nil {
-		return nil, err
-	}
-
-	kdaKapp, ok := assetKDAaccount.(state.KAppAccountHandler)
-	if !ok {
-		return nil, common.ErrWrongTypeAssertion
-	}
-
 	key := kdautils.ToKDAKey([]byte(alteredData.TokenIdentifier), nil)
 
-	kdaBytes, err := kdaKapp.DataTrieTracker().RetrieveValue(key)
+	//Get Asset Precision
+	kdaBytes, err := lookups.kda.DataTrieTracker().RetrieveValue(key)
 	if err != nil {
 		return nil, err
 	}
@@ -1507,17 +1743,7 @@ func (ei *elasticProcessor) getKDAInfo(account state.AccountHandlerWithGetUserKD
 	}
 
 	//Check Staking Data to get the address type
-	stakingKDAAccount, err := ei.kappsDB.LoadAccount(kapps.StakingKAppAddress)
-	if err != nil {
-		return nil, err
-	}
-
-	stakingKapp, ok := stakingKDAAccount.(state.KAppAccountHandler)
-	if !ok {
-		return nil, common.ErrWrongTypeAssertion
-	}
-
-	stakedBytes, err := stakingKapp.DataTrieTracker().RetrieveValue(key)
+	stakedBytes, err := lookups.staking.DataTrieTracker().RetrieveValue(key)
 	if err != nil {
 		return nil, err
 	}
@@ -1608,23 +1834,37 @@ func (ei *elasticProcessor) saveAccounts(
 		return nil
 	}
 
-	newAccountsMap := make(map[string]*data.AccountInfo)
-	updateAccountsMap := make(map[string]*data.AccountInfo)
-	historyAccountsMap := make(map[string]*data.AccountInfo)
-
+	accountsInfo := make(map[string]*data.AccountInfo, len(accountsSlice))
 	for _, userAccount := range accountsSlice {
 		acc, err := buildAccountInfo(ei.addressPubkeyConverter, ei.kappsController, userAccount.UserAccount, blockTimestamp)
 		if err != nil {
 			return err
 		}
 
-		address := acc.Address
+		accountsInfo[acc.Address] = acc
+	}
+
+	return ei.indexResolvedAccounts(blockTimestamp, accountsInfo, buffSlice)
+}
+
+// indexResolvedAccounts partitions already-built account documents into new and updated
+// ones and writes them, plus the account-history rows. The DocExists probe is an
+// Elasticsearch round-trip per account, so this half stays on the indexer worker: block
+// commit must never wait on Elasticsearch.
+func (ei *elasticProcessor) indexResolvedAccounts(
+	blockTimestamp int64,
+	accountsInfo map[string]*data.AccountInfo,
+	buffSlice *data.BufferSlice,
+) error {
+	newAccountsMap := make(map[string]*data.AccountInfo)
+	updateAccountsMap := make(map[string]*data.AccountInfo)
+
+	for address, acc := range accountsInfo {
 		if ei.elasticClient.DocExists(accountsIndex, address) {
 			updateAccountsMap[address] = acc
 		} else {
 			newAccountsMap[address] = acc
 		}
-		historyAccountsMap[address] = acc
 	}
 
 	if err := serializeAccounts(newAccountsMap, buffSlice, accountsIndex); err != nil {
@@ -1635,7 +1875,34 @@ func (ei *elasticProcessor) saveAccounts(
 		return err
 	}
 
-	return ei.saveAccountsHistory(blockTimestamp, historyAccountsMap)
+	return ei.saveAccountsHistory(blockTimestamp, accountsInfo)
+}
+
+// saveAccountsKDAHistory writes one accountskdahistory row per altered (address, asset) into
+// the block's bulk buffer. A balance that dropped to zero is still written: unlike the
+// accountskda current state, which deletes the document, history keeps that point.
+// KLV is skipped: its balance is not in the KDA trie, and accountshistory already has it.
+func (ei *elasticProcessor) saveAccountsKDAHistory(blockTimestamp int64, accountsKDA []*data.AccountKDA, buffSlice *data.BufferSlice) error {
+	if !ei.isIndexEnabled(accountsKDAHistoryIndex) {
+		return nil
+	}
+
+	rows := make(map[string]*data.AccountBalanceHistory, len(accountsKDA))
+	for _, acc := range accountsKDA {
+		if acc.AssetID == KLVAssetID {
+			continue
+		}
+		rows[fmt.Sprintf("%s-%s_%d", acc.AccountAddress, acc.AssetID, blockTimestamp)] = &data.AccountBalanceHistory{
+			Address:         acc.AccountAddress,
+			TokenIdentifier: acc.AssetID,
+			Balance:         acc.Balance,
+			FrozenBalance:   acc.FrozenBalance,
+			UnfrozenBalance: acc.UnfrozenBalance,
+			Timestamp:       toMilliseconds(blockTimestamp),
+		}
+	}
+
+	return serializeAccountsHistory(rows, buffSlice, accountsKDAHistoryIndex)
 }
 
 func (ei *elasticProcessor) saveAccountsHistory(blockTimestamp int64, accountsInfoMap map[string]*data.AccountInfo) error {

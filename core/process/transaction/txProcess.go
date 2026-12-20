@@ -17,7 +17,6 @@ import (
 	"github.com/klever-io/klever-go/data/block"
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/data/transaction"
-	"github.com/klever-io/klever-go/kapps"
 	"github.com/klever-io/klever-go/tools"
 	"github.com/klever-io/klever-go/tools/check"
 	"github.com/klever-io/klever-go/tools/marshal"
@@ -36,9 +35,8 @@ const (
 
 type txProcessor struct {
 	*baseTxProcessor
-	txFeeHandler       process.TransactionFeeHandler
-	ratingsData        process.RatingsInfoHandler
-	proposalController kapps.ActiveProposalController
+	txFeeHandler process.TransactionFeeHandler
+	ratingsData  process.RatingsInfoHandler
 }
 
 // ArgsNewTxProcessor defines the arguments needed for new tx processor
@@ -135,17 +133,6 @@ func (txProc *txProcessor) IsInterfaceNil() bool {
 	return txProc == nil
 }
 
-// LoadProposalController will load the proposal controller into txProcess instance
-func (txProc *txProcessor) SetProposalController(controller kapps.ActiveProposalController) error {
-	if check.IfNil(controller) {
-		return common.ErrNilProposalController
-	}
-
-	txProc.proposalController = controller
-
-	return nil
-}
-
 // ProcessBandwidthFee processed bandwidth fees of the transactions
 func (txProc *txProcessor) ProcessBandwidthFee(txHash []byte, tx *transaction.Transaction, ownerAcc state.UserAccountHandler) (int64, error) {
 	if check.IfNil(ownerAcc) {
@@ -162,9 +149,17 @@ func (txProc *txProcessor) ProcessBandwidthFee(txHash []byte, tx *transaction.Tr
 		}
 	}
 
-	if tx.GetRawData().GetKDAFee() != nil {
-		// Swap KDA to KLV if requested and pool exists
-		err := txProc.kApps.GetKDAFeesPoolKApp().Swap(ownerAcc, tx.GetTotalFees(), tx.GetRawData().GetKDAFee())
+	if kdaFee := tx.GetRawData().GetKDAFee(); kdaFee != nil {
+		// Swap KDA to KLV if requested and pool exists. This runs ahead of the processing
+		// snapshot, so from FixAuditChangesV7 only the bandwidth share is swapped here and
+		// the KApp fee share is swapped in ProcessKAppFee, where it is consumed: a failed
+		// transaction then gives it back in KDA instead of as KLV taken from the pool.
+		var err error
+		if txProc.forkController.FixAuditChangesV7() {
+			err = txProc.kApps.GetKDAFeesPoolKApp().SwapBandwidthFee(ownerAcc, calculatedBdFee, tx.GetTotalFees(), kdaFee)
+		} else {
+			err = txProc.kApps.GetKDAFeesPoolKApp().Swap(ownerAcc, tx.GetTotalFees(), kdaFee)
+		}
 		if err != nil {
 			return 0, err
 		}
@@ -224,6 +219,15 @@ func (txProc *txProcessor) ProcessKAppFee(txHash []byte, tx *transaction.Transac
 
 	kappFee := tx.GetKAppFee()
 
+	// ProcessBandwidthFee left the KApp fee share of a KDA payment unswapped
+	if kdaFee := tx.GetRawData().GetKDAFee(); kdaFee != nil && txProc.forkController.FixAuditChangesV7() {
+		err := txProc.kApps.GetKDAFeesPoolKApp().SwapKAppFee(ownerAcc, tx.GetBandwidthFee(), kappFee, kdaFee)
+		if err != nil {
+			tx.ResultCode = transaction.Transaction_FeeInvalid
+			return 0, err
+		}
+	}
+
 	result, err := txProc.consumeFee(kappFee, tx, ownerAcc)
 	if err != nil {
 		return result, err
@@ -241,6 +245,16 @@ func (txProc *txProcessor) ProcessKAppFee(txHash []byte, tx *transaction.Transac
 
 // PreProcessTransaction -
 func (txProc *txProcessor) PreProcessTransaction(tx *transaction.Transaction) (state.UserAccountHandler, []byte, error) {
+	// From FixAuditChangesV7 a frozen sender is refused here, before the bandwidth fee,
+	// a KDA fee-pool swap or the nonce are committed: the check in ProcessTransaction
+	// runs after them, so a block carrying such a tx kept those changes. Refused here,
+	// the tx is left out of the verifier's results and the block fails its fee and
+	// tx-count checks.
+	if txProc.forkController.FixAuditChangesV7() && common.IsAccountFrozen(tx.GetSender(), txProc.forkController) {
+		tx.ResultCode = transaction.Transaction_ParameterInvalid
+		return nil, nil, common.ErrAccountFrozen
+	}
+
 	ownerAcc, err := txProc.accountsCacher.GetExistingUser(tx.GetSender())
 	if err != nil {
 		tx.ResultCode = transaction.Transaction_LoadAccountError
@@ -367,6 +381,11 @@ func (txProc *txProcessor) ProcessTransaction(block *block.Block, txHash []byte,
 
 		if kAppFee > 0 {
 			txProc.txFeeHandler.RevertTransactionFee(txHash, 0, kAppFee)
+		}
+
+		// the local SC success is reverted for the leader's failure, so its logs and cached output go too
+		if errors.Is(kAppFeeErr, process.ErrTransactionResultMismatchAcceptLeader) {
+			txProc.scProcessor.DiscardTxOutput(txHash)
 		}
 
 		log.Warn(
@@ -558,7 +577,7 @@ func (txProc *txProcessor) createValidatorContract(ctx kapp.KappContext, tx *tra
 		return err
 	}
 
-	tx.ResultCode, err = txProc.kApps.GetValidatorsKApp().Register(tc)
+	tx.ResultCode, err = txProc.kApps.GetValidatorsKApp().Register(tx.GetSender(), tc)
 
 	return err
 }

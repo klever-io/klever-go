@@ -1,8 +1,12 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"math"
+	"os"
 	"reflect"
 
 	logger "github.com/klever-io/klever-go-logger"
@@ -118,17 +122,21 @@ type Config struct {
 	// StartInEpoch is enable or not
 	StartInEpoch bool `yaml:"startInEpoch"`
 
+	// StartInEpochCheckpoint, set from --start-in-epoch-checkpoint, pins the epoch start blocks the
+	// start in epoch bootstrap accepts. Nil means the bootstrap trusts the peer majority alone.
+	StartInEpochCheckpoint *EpochStartCheckpoint `yaml:"-"`
+
 	// Config for import DB Mode
 	ImportDbConfig ImportDbConfig `yaml:"importDbConfig"`
 
-	// EnableEpochs configuration
-	EnableEpochs EnableEpochs
+	// EnableEpochs is loaded from enableEpochs.yaml, never from config.yaml
+	EnableEpochs EnableEpochs `yaml:"-"`
 
-	// gasSchedule configuration
-	GasScheduleConfig GasScheduleConfig
+	// GasScheduleConfig is loaded from enableEpochs.yaml, never from config.yaml
+	GasScheduleConfig GasScheduleConfig `yaml:"-"`
 
-	// Shuffler
-	MaxNodesChangeEnableEpoch []MaxNodesChangeConfig
+	// MaxNodesChangeEnableEpoch is loaded from enableEpochs.yaml, never from config.yaml
+	MaxNodesChangeEnableEpoch []MaxNodesChangeConfig `yaml:"-"`
 
 	ConsensusMonitorList []string                   `yaml:"consensusMonitorList"`
 	ConsensusMonitoring  *ConsensusMonitoringConfig `yaml:"consensusMonitoring"`
@@ -146,6 +154,21 @@ type VirtualMachineConfig struct {
 	TimeOutForSCExecutionInMilliseconds uint32                 `yaml:"timeOutForSCExecutionInMilliseconds"`
 	TimeOutTolerancePercentage          uint32                 `yaml:"timeOutTolerancePercentage"` // Percentage to add for cosigner tolerance (e.g., 20 = 20%)
 	WasmerSIGSEGVPassthrough            bool                   `yaml:"wasmerSIGSEGVPassthrough"`
+	// CompiledCodeWarmUp is read from the execution section only; the querying VMs ignore it
+	CompiledCodeWarmUp CompiledCodeWarmUpConfig `yaml:"compiledCodeWarmUp"`
+}
+
+// CompiledCodeWarmUpConfig controls the precompilation of smart-contract modules called by the
+// transactions entering the pool (KLC-3001)
+type CompiledCodeWarmUpConfig struct {
+	// Enabled is a pointer so an absent key can be told apart from false: a config written
+	// before this setting existed has no key and keeps the warm-up on. Read it through IsEnabled.
+	Enabled *bool `yaml:"enabled"`
+}
+
+// IsEnabled reports whether the warm-up runs: only an explicit false turns it off
+func (c CompiledCodeWarmUpConfig) IsEnabled() bool {
+	return c.Enabled == nil || *c.Enabled
 }
 
 // VirtualMachineServicesConfig holds configuration for the Virtual Machine(s): both querying and execution services.
@@ -157,8 +180,11 @@ type VirtualMachineServicesConfig struct {
 
 // QueryVirtualMachineConfig holds the configuration for the virtual machine(s) used in query process
 type QueryVirtualMachineConfig struct {
-	VirtualMachineConfig
-	NumConcurrentVMs int `yaml:"numConcurrentVMs"`
+	VirtualMachineConfig `yaml:",inline"`
+	NumConcurrentVMs     int `yaml:"numConcurrentVMs"`
+	// MaxQueryWaitInMilliseconds bounds how long a query waits for a busy query VM
+	// before it is refused. 0 means the default (1 second).
+	MaxQueryWaitInMilliseconds uint32 `yaml:"maxQueryWaitInMilliseconds"`
 }
 
 // VirtualMachineGasConfig holds the configuration for the virtual machine(s) gas operations
@@ -172,106 +198,103 @@ type WasmVMVersionByEpoch struct {
 	Version    string `yaml:"version"`
 }
 
+// loadYAMLStrict decodes a yaml file into out, rejecting keys that match no struct tag so a typo
+// fails at boot instead of leaving the field at its zero value.
+func loadYAMLStrict(path string, kind string, out interface{}) error {
+	data, err := tools.ReadFile(path)
+	if err != nil {
+		// A missing file is left to the caller, which may fall back to defaults.
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Error("failed to load "+kind+" file", "file", path, "error", err)
+		}
+		return err
+	}
+	if err := decodeSingleYAMLDocument(data, out); err != nil {
+		err = fmt.Errorf("%s file %s: %w", kind, path, err)
+		log.Error("failed to unmarshal "+kind, "error", err)
+		return err
+	}
+	return nil
+}
+
+// decodeSingleYAMLDocument decodes data strictly and rejects a second document, which
+// yaml.UnmarshalStrict would silently skip.
+func decodeSingleYAMLDocument(data []byte, out interface{}) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.SetStrict(true)
+	if err := dec.Decode(out); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	// Trailing empty documents (a final "---") are allowed; any content after the first is not.
+	for {
+		var extra interface{}
+		err := dec.Decode(&extra)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if extra != nil {
+			return errors.New("multiple YAML documents are not supported")
+		}
+	}
+}
+
 // LoadFromPath of all config files
 func LoadFromPath(relativePath string) (Config, error) {
 	var config Config
-	data, err := tools.ReadFile(relativePath)
-	if err != nil {
-		log.Error("failed to load config file", "file", relativePath, err)
-		return config, err
-	}
-	if err := yaml.Unmarshal(data, &config); err != nil {
-		log.Error("failed to unmarshal config", err)
-		return config, err
-	}
-
-	return config, nil
+	err := loadYAMLStrict(relativePath, "config", &config)
+	return config, err
 }
 
 // LoadAPIConfig of all config files
 func LoadAPIConfig(relativePath string) (APIRoutesConfig, error) {
 	var config APIRoutesConfig
-	data, err := tools.ReadFile(relativePath)
-
-	if err != nil {
-		log.Error("failed to load API config file", "file", relativePath, err)
-		return config, err
-	}
-	if err := yaml.Unmarshal(data, &config); err != nil {
-		log.Error("failed to unmarshal config", err)
-		return config, err
-	}
-	return config, nil
+	err := loadYAMLStrict(relativePath, "API config", &config)
+	return config, err
 }
 
 // LoadExternalConfig of all config files
 func LoadExternalConfig(relativePath string) (ExternalConfig, error) {
 	var config ExternalConfig
-	data, err := tools.ReadFile(relativePath)
-	if err != nil {
-		log.Error("failed to load External config file", "file", relativePath, err)
-		return config, err
-	}
-	if err := yaml.Unmarshal(data, &config); err != nil {
-		log.Error("failed to unmarshal config", err)
-		return config, err
-	}
-
-	return config, nil
+	err := loadYAMLStrict(relativePath, "external config", &config)
+	return config, err
 }
 
 // LoadEnableEpochsConfig -
 func LoadEnableEpochsConfig(relativePath string) (EnableEpochsConfig, error) {
 	var config EnableEpochsConfig
-	data, err := tools.ReadFile(relativePath)
-
-	if err != nil {
-		log.Error("failed to load EnableEpochs config file", "file", relativePath, err)
-		return config, err
-	}
-	if err := yaml.Unmarshal(data, &config); err != nil {
-		log.Error("failed to unmarshal enable epochs config", err)
-		return config, err
-	}
-	return config, nil
+	err := loadYAMLStrict(relativePath, "enable epochs config", &config)
+	return config, err
 }
 
 // LoadGasScheduleConfig returns a map[string]uint64 of gas costs read from the provided config file
 func LoadGasScheduleConfig(filepath string) (map[string]map[string]uint64, error) {
 	gasScheduleConfig := make(map[string]interface{})
-
-	data, err := tools.ReadFile(filepath)
-	if err != nil {
-		log.Error("failed to load gas schedule file", "file", filepath, err)
-		return nil, err
-	}
-
-	if err := yaml.Unmarshal(data, &gasScheduleConfig); err != nil {
-		log.Error("failed to unmarshal gas schedule", err)
+	if err := loadYAMLStrict(filepath, "gas schedule", &gasScheduleConfig); err != nil {
 		return nil, err
 	}
 
 	flattenedGasSchedule := make(map[string]map[string]uint64)
 	for libType, costs := range gasScheduleConfig {
 		flattenedGasSchedule[libType] = make(map[string]uint64)
-		costsMap := costs.(map[interface{}]interface{})
+		costsMap, ok := costs.(map[interface{}]interface{})
+		if !ok {
+			return nil, fmt.Errorf("failed to unmarshal gas schedule section %s: not a map of costs", libType)
+		}
 		for operationName, cost := range costsMap {
 			operationNameStr, ok := operationName.(string)
 			if !ok {
 				return nil, errors.New("failed to unmarshal gas schedule operation name")
 			}
 
-			var costUint64 uint64
-			switch costTyped := cost.(type) {
-			case int:
-				costUint64 = uint64(costTyped) // #nosec G115
-			case int64:
-				costUint64 = uint64(costTyped) // #nosec G115
-			case float64:
-				costUint64 = uint64(costTyped) // #nosec G115
-			default:
-				log.Error("failed to unmarshal gas schedule cost - unknown type", "type", reflect.TypeOf(cost))
-				return nil, fmt.Errorf("failed to unmarshal gas schedule cost - unknown type: %v", reflect.TypeOf(cost))
+			costUint64, err := gasScheduleCostToUint64(cost)
+			if err != nil {
+				return nil, fmt.Errorf("failed to unmarshal gas schedule cost %s.%s: %w", libType, operationNameStr, err)
 			}
 
 			flattenedGasSchedule[libType][operationNameStr] = costUint64
@@ -279,4 +302,28 @@ func LoadGasScheduleConfig(filepath string) (map[string]map[string]uint64, error
 	}
 
 	return flattenedGasSchedule, nil
+}
+
+// gasScheduleCostToUint64 converts a decoded gas schedule cost to uint64. A negative cost would wrap to a
+// huge uint64 and a fractional one would be truncated, so both are rejected.
+func gasScheduleCostToUint64(cost interface{}) (uint64, error) {
+	switch costTyped := cost.(type) {
+	case int:
+		if costTyped >= 0 {
+			return uint64(costTyped), nil // #nosec G115 -- checked non-negative
+		}
+	case int64:
+		if costTyped >= 0 {
+			return uint64(costTyped), nil // #nosec G115 -- checked non-negative
+		}
+	case float64:
+		if costTyped >= 0 && costTyped == math.Trunc(costTyped) && costTyped < math.MaxUint64 {
+			return uint64(costTyped), nil // #nosec G115 -- checked non-negative, integral and in range
+		}
+	default:
+		log.Error("failed to unmarshal gas schedule cost - unknown type", "type", reflect.TypeOf(cost))
+		return 0, fmt.Errorf("unknown type: %v", reflect.TypeOf(cost))
+	}
+
+	return 0, fmt.Errorf("%v is not a non-negative integer", cost)
 }

@@ -1,6 +1,7 @@
 package shared
 
 import (
+	"fmt"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -52,7 +53,7 @@ func RespondWithInvalidAppContext(c *gin.Context) {
 	)
 }
 
-// RespondWithValidationError will be called when the application's context is invalid
+// RespondWithValidationError responds with HTTP 400, no data and the given error message
 func RespondWithValidationError(c *gin.Context, errMsg string) {
 	RespondWith(
 		c,
@@ -61,4 +62,14 @@ func RespondWithValidationError(c *gin.Context, errMsg string) {
 		errMsg,
 		ReturnCodeRequestError,
 	)
+}
+
+// ValidationErrorMessage prefixes err with the generic validation error, as "<validation>: <err>"
+func ValidationErrorMessage(err error) string {
+	return fmt.Sprintf("%s: %s", errors.ErrValidation.Error(), err.Error())
+}
+
+// RespondWithRequestError responds with HTTP 400, no data and err wrapped by ValidationErrorMessage
+func RespondWithRequestError(c *gin.Context, err error) {
+	RespondWithValidationError(c, ValidationErrorMessage(err))
 }

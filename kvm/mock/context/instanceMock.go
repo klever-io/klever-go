@@ -1,8 +1,10 @@
 package mock
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 
 	executorwrapper "github.com/klever-io/klever-go/kvm/executor/wrapper"
@@ -12,6 +14,11 @@ import (
 )
 
 var _ executor.Instance = (*InstanceMock)(nil)
+
+// mutBreakpoints guards BreakpointValue in the accessors, which a timed-out
+// execution calls from the timeout goroutine, as the wasmer2 instance does. It
+// is package-level because InstanceMock is copied by value.
+var mutBreakpoints sync.Mutex
 
 type mockMethod func() *InstanceMock
 
@@ -25,7 +32,7 @@ type InstanceMock struct {
 	Data            executor.VMHooks
 	GasLimit        uint64
 	BreakpointValue vmhost.BreakpointValue
-	Memory          executor.Memory
+	Memory          *MemoryMock
 	Host            vmhost.VMHost
 	T               testing.TB
 	Address         []byte
@@ -89,11 +96,15 @@ func (instance *InstanceMock) SetGasLimit(gasLimit uint64) {
 
 // SetBreakpointValue mocked method
 func (instance *InstanceMock) SetBreakpointValue(value uint64) {
+	mutBreakpoints.Lock()
+	defer mutBreakpoints.Unlock()
 	instance.BreakpointValue = vmhost.BreakpointValue(value)
 }
 
 // GetBreakpointValue mocked method
 func (instance *InstanceMock) GetBreakpointValue() uint64 {
+	mutBreakpoints.Lock()
+	defer mutBreakpoints.Unlock()
 	return uint64(instance.BreakpointValue)
 }
 
@@ -155,12 +166,12 @@ func (instance *InstanceMock) MaxDeclaredTableSize() uint32 {
 
 // MemLoad returns the contents from the given offset of the WASM memory.
 func (instance *InstanceMock) MemLoad(memPtr executor.MemPtr, length executor.MemLength) ([]byte, error) {
-	return executor.MemLoadFromMemory(instance.Memory, memPtr, length)
+	return executor.MemLoadBytes(instance.Memory.Contents, memPtr, length)
 }
 
 // MemStore stores the given data in the WASM memory at the given offset.
 func (instance *InstanceMock) MemStore(memPtr executor.MemPtr, data []byte) error {
-	return executor.MemStoreToMemory(instance.Memory, memPtr, data)
+	return executor.MemStoreBytes(instance.Memory.Contents, memPtr, data)
 }
 
 // MemLength returns the length of the allocated memory. Only called directly in tests.
@@ -175,7 +186,7 @@ func (instance *InstanceMock) MemGrow(pages uint32) error {
 
 // MemDump yields the entire contents of the memory. Only used in tests.
 func (instance *InstanceMock) MemDump() []byte {
-	return instance.Memory.Data()
+	return bytes.Clone(instance.Memory.Contents)
 }
 
 // IsFunctionImported mocked method

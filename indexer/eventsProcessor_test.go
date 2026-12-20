@@ -22,14 +22,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// countingLogsProc wraps a real LogsAndEventsHandler, counting PrepareLogsForDB calls so a
-// test can assert the conversion never ran at all — a stash-based check (e.g. asserting
-// PreparedBlockData.LogsDB stayed nil) can't distinguish "never called" from "called, then
-// its result discarded before the stash," which a gate moved just slightly later would
+// countingLogsProc wraps a real LogsAndEventsHandler, counting calls so a test can assert
+// a conversion never ran at all — a check on its result can't distinguish "never called"
+// from "called, then its result discarded," which a gate moved just slightly later would
 // still pass.
 type countingLogsProc struct {
-	inner                 LogsAndEventsHandler
-	prepareLogsForDBCalls int32
+	inner                               LogsAndEventsHandler
+	prepareLogsForDBCalls               int32
+	extractDataFromLogsCalls            int32
+	extractTransactionDataFromLogsCalls int32
 }
 
 func (c *countingLogsProc) PrepareLogsForDB(logsAndEvents []*nodeData.LogData, txsMap map[string]*data.Transaction, timestamp int64) []*data.Logs {
@@ -37,8 +38,14 @@ func (c *countingLogsProc) PrepareLogsForDB(logsAndEvents []*nodeData.LogData, t
 	return c.inner.PrepareLogsForDB(logsAndEvents, txsMap, timestamp)
 }
 
-func (c *countingLogsProc) ExtractDataFromLogs(pool *indexer.Pool, txs []*data.Transaction, timestamp int64, full bool) *data.PreparedLogsResults {
-	return c.inner.ExtractDataFromLogs(pool, txs, timestamp, full)
+func (c *countingLogsProc) ExtractDataFromLogs(pool *indexer.Pool, txs []*data.Transaction, timestamp int64) *data.PreparedLogsResults {
+	atomic.AddInt32(&c.extractDataFromLogsCalls, 1)
+	return c.inner.ExtractDataFromLogs(pool, txs, timestamp)
+}
+
+func (c *countingLogsProc) ExtractTransactionDataFromLogs(pool *indexer.Pool, txs []*data.Transaction) {
+	atomic.AddInt32(&c.extractTransactionDataFromLogsCalls, 1)
+	c.inner.ExtractTransactionDataFromLogs(pool, txs)
 }
 
 type indexerStub struct {
@@ -659,7 +666,7 @@ func TestEventsProcessor_SaveBlock_SkipsLogConversionWithNoSubscriber(t *testing
 
 // TestEventsProcessor_SaveBlock_SkipsLogConversionWithNoSubscriber_PinsGateOrdering asserts
 // PrepareLogsForDB itself was never called, via a call-counting wrapper — not just that no
-// event was observed, or that a stash field stayed nil. Either of those weaker checks would
+// event was observed. That weaker check would
 // still pass if the gate moved to just after the PrepareLogsForDB call (but before using
 // its result), which would still pay the conversion cost the fix exists to avoid.
 func TestEventsProcessor_SaveBlock_SkipsLogConversionWithNoSubscriber_PinsGateOrdering(t *testing.T) {
@@ -903,19 +910,22 @@ func TestEventsProcessor_SaveBlock_DispatchesAllEventsAndPreparesIndexer(t *test
 	require.NotNil(t, prepared)
 	require.NotEmpty(t, prepared.Txs)
 	require.NotNil(t, prepared.Altered)
+	require.NotEmpty(t, prepared.Accounts, "the dispatched account documents ride along so the indexer does not build them again")
 }
 
-// TestEventsProcessor_SaveBlock_PreparesLogsResultsWhenIndexerActive guards the fix for a
-// real data race: SaveTransactions (elasticProcessor, invoked asynchronously via
-// indexer.SaveBlock -> dispatcher.Add) used to call ExtractDataFromLogs itself, mutating
-// tx.HasLogs/tx.HasOperations on the same *data.Transaction pointers the websocket hub
-// concurrently json.Marshals via dispatchTransactionEvents on a different goroutine
-// (caught under -race). SaveBlock must now run ExtractDataFromLogs synchronously, before
-// either consumer can touch prepared.Txs, and stash the result on prepared.LogsResults
-// (plus PrepareLogsForDB's own result on prepared.LogsDB) for the elastic worker to reuse
-// instead of recomputing.
-func TestEventsProcessor_SaveBlock_PreparesLogsResultsWhenIndexerActive(t *testing.T) {
+// TestEventsProcessor_SaveBlock_LeavesElasticOnlyLogWorkToTheWorker pins what the commit
+// goroutine does with a block's logs when both the websocket and the indexer are active:
+// only the per-tx pass the websocket payload reports (HasLogs/HasOperations/SCAddresses/
+// Status), before the hub can marshal those structs. The ScDeploys/AlteredSCs extraction and
+// the logs conversion are Elasticsearch-only, so the elastic worker runs both on its own
+// detached copy instead of the commit goroutine paying for them; nothing from them is
+// handed over, so a queued work item does not keep converted logs in memory while
+// Elasticsearch stalls.
+func TestEventsProcessor_SaveBlock_LeavesElasticOnlyLogWorkToTheWorker(t *testing.T) {
 	saveAndRestoreEventQueue(t, true)
+	original := GetLogsSubscriberChecker()
+	SetLogsSubscriberChecker(func() bool { return false })
+	t.Cleanup(func() { SetLogsSubscriberChecker(original) })
 
 	acc := createTestAccountStub()
 	accountsDB := &mock.AccountsStub{
@@ -937,6 +947,8 @@ func TestEventsProcessor_SaveBlock_PreparesLogsResultsWhenIndexerActive(t *testi
 		AccountsDB:               accountsDB,
 	})
 	require.NoError(t, err)
+	counting := &countingLogsProc{inner: ep.logsAndEventsProc}
+	ep.logsAndEventsProc = counting
 
 	contract := transaction.TransferContract{ToAddress: []byte("receiver"), Amount: 100}
 	tx, err := createTransactionHandlerMock(&contract, transaction.TXContract_TransferContractType, []byte("sender"))
@@ -951,14 +963,15 @@ func TestEventsProcessor_SaveBlock_PreparesLogsResultsWhenIndexerActive(t *testi
 
 	ep.SaveBlock(&indexer.ArgsSaveBlockData{Header: header, TransactionsPool: pool})
 
+	assert.Equal(t, int32(1), atomic.LoadInt32(&counting.extractTransactionDataFromLogsCalls), "the websocket payload's per-tx fields are set on the commit goroutine")
+	assert.Equal(t, int32(0), atomic.LoadInt32(&counting.extractDataFromLogsCalls), "the Elasticsearch-only extraction belongs to the worker")
+	assert.Equal(t, int32(0), atomic.LoadInt32(&counting.prepareLogsForDBCalls), "without logs subscribers nothing converts the logs on the commit goroutine")
+
 	prepared, ok := receivedPrepared.(*data.PreparedBlockData)
 	require.True(t, ok)
-	require.NotNil(t, prepared.LogsResults, "LogsResults must be computed synchronously when both ws and indexer are active")
-	require.NotNil(t, prepared.LogsDB, "LogsDB must be stashed for the elastic worker to reuse")
-	require.Len(t, prepared.LogsDB, 1)
 	require.NotEmpty(t, prepared.TxsMap)
 	for _, dbTx := range prepared.TxsMap {
-		assert.True(t, dbTx.HasLogs, "ExtractDataFromLogs must have already set HasLogs before args.Prepared was handed off")
+		assert.True(t, dbTx.HasLogs, "the detached copy carries the per-tx fields set before the handoff")
 	}
 }
 
@@ -1006,10 +1019,10 @@ func TestEventsProcessor_SaveBlock_DoesNotMutatePool(t *testing.T) {
 	require.Len(t, pool.Txs, 2, "SaveBlock must not drain TransactionsPool.Txs — work item still reads it for ComputeSizeOfTxs")
 }
 
-// When ws is disabled and only the indexer is enabled, SaveBlock must NOT
-// prep on the commit goroutine — the worker re-preps via the fallback in
-// elasticProcessor.SaveTransactions, keeping commit-thread cost flat.
-func TestEventsProcessor_SaveBlock_IndexerOnlySkipsCommitThreadPrep(t *testing.T) {
+// When ws is disabled and only the indexer is enabled, eventsProcessor must not
+// prep itself: dataIndexer.SaveBlock preps through PrepareBlockData, still on the
+// commit goroutine, and only when the accounts index needs it.
+func TestEventsProcessor_SaveBlock_IndexerOnlyLeavesPrepToIndexer(t *testing.T) {
 	testQueue := saveAndRestoreEventQueue(t, false)
 
 	acc := createTestAccountStub()
@@ -1049,7 +1062,7 @@ func TestEventsProcessor_SaveBlock_IndexerOnlySkipsCommitThreadPrep(t *testing.T
 	default:
 	}
 
-	require.Nil(t, receivedPrepared, "Prepared must be nil when ws is disabled — worker re-preps on its own goroutine")
+	require.Nil(t, receivedPrepared, "Prepared must be nil when ws is disabled — the indexer preps through PrepareBlockData")
 }
 
 func TestEventsProcessor_SaveBlock_NoOpWhenNothingEnabled(t *testing.T) {
@@ -1776,3 +1789,50 @@ func BenchmarkEventsProcessor_SaveBlock_500tx_IndexerOnly(b *testing.B) {
 }
 func BenchmarkEventsProcessor_SaveBlock_50tx_Both(b *testing.B)  { benchSaveBlock(b, 50, true, true) }
 func BenchmarkEventsProcessor_SaveBlock_500tx_Both(b *testing.B) { benchSaveBlock(b, 500, true, true) }
+
+// TestDetachPreparedBlockData covers what the websocket path hands the indexer: its own
+// transaction structs. The hub marshals the prepared transactions on its own goroutines
+// while the indexer worker writes hasLogs, hasOperations, scAddresses and the status onto
+// the structs it was given, so the two must not share pointers.
+func TestDetachPreparedBlockData(t *testing.T) {
+	t.Parallel()
+
+	require.Nil(t, detachPreparedBlockData(nil), "a block without transactions has nothing to detach")
+
+	first := &data.Transaction{Hash: "aa", Sender: "s1"}
+	second := &data.Transaction{Hash: "bb", Sender: "s2"}
+	accounts := map[string]*data.AccountInfo{"s1": {Address: "s1"}}
+	kda := []*data.AccountKDA{{AccountAddress: "s1"}}
+	prepared := &data.PreparedBlockData{
+		Txs:         []*data.Transaction{first, second},
+		TxsMap:      map[string]*data.Transaction{"aa": first, "bb": second},
+		Altered:     &data.AlteredData{},
+		Accounts:    accounts,
+		AccountsKDA: kda,
+	}
+
+	detached := detachPreparedBlockData(prepared)
+
+	require.Len(t, detached.Txs, 2)
+	require.NotSame(t, first, detached.Txs[0], "the indexer must get its own struct")
+	require.NotSame(t, second, detached.Txs[1])
+	require.Same(t, detached.Txs[0], detached.TxsMap["aa"], "the map must point at the copies, not at the originals")
+	require.Same(t, detached.Txs[1], detached.TxsMap["bb"])
+	require.Same(t, prepared.Altered, detached.Altered, "altered data is read, not written, on the indexer path")
+	require.Equal(t, accounts, detached.Accounts, "the account snapshot resolved for the dispatch must reach the indexer")
+	require.Equal(t, kda, detached.AccountsKDA)
+
+	mapOnly := &data.Transaction{Hash: "cc", Sender: "s3"}
+	withMapOnly := detachPreparedBlockData(&data.PreparedBlockData{
+		Txs:    []*data.Transaction{first},
+		TxsMap: map[string]*data.Transaction{"aa": first, "cc": mapOnly},
+	})
+	require.NotSame(t, mapOnly, withMapOnly.TxsMap["cc"], "a transaction that exists only in the map must be copied too")
+	require.Equal(t, "s3", withMapOnly.TxsMap["cc"].Sender)
+
+	detached.Txs[0].SCAddresses = []string{"klv1contract"}
+	detached.Txs[0].HasLogs = true
+	require.Nil(t, first.SCAddresses, "a write on the indexer's copy must not reach the websocket's struct")
+	require.False(t, first.HasLogs)
+	require.Equal(t, "s1", detached.Txs[0].Sender, "the copy carries the prepared content")
+}

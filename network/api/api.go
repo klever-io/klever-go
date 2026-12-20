@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"reflect"
+	"strconv"
 
 	"github.com/klever-io/klever-go/network/api/vm"
 
@@ -32,6 +33,7 @@ import (
 	"github.com/klever-io/klever-go/network/api/middleware"
 	"github.com/klever-io/klever-go/network/api/network"
 	"github.com/klever-io/klever-go/network/api/node"
+	"github.com/klever-io/klever-go/network/api/proof"
 	"github.com/klever-io/klever-go/network/api/shared"
 	"github.com/klever-io/klever-go/network/api/transaction"
 	valStats "github.com/klever-io/klever-go/network/api/validator"
@@ -52,6 +54,11 @@ const (
 	subscribeRoute   = "/subscribe"
 
 	nodePackage = "node"
+
+	pprofPackage = "debug"
+	pprofRoute   = "/pprof"
+	// maxPprofSeconds is the longest profiling window a request may ask for.
+	maxPprofSeconds = 60
 
 	// defaultLogWSMaxConnections is the node-wide /log cap used when logWebSocketConnections
 	// resolves to 0 (a config.yaml predating the key). It cannot be disabled: before the cap
@@ -139,6 +146,7 @@ func RegisterRoutes(ctx context.Context, ws *gin.Engine, routesConfig config.API
 
 	registerRouteGroup(ws, "node", routesConfig, authHandler, node.Routes)
 	registerRouteGroup(ws, "address", routesConfig, authHandler, address.Routes)
+	registerRouteGroup(ws, "proof", routesConfig, authHandler, proof.Routes)
 	registerRouteGroup(ws, "network", routesConfig, authHandler, network.Routes)
 	registerRouteGroup(ws, "transaction", routesConfig, authHandler, transaction.Routes)
 	registerRouteGroup(ws, "validator", routesConfig, authHandler, valStats.Routes)
@@ -149,7 +157,7 @@ func RegisterRoutes(ctx context.Context, ws *gin.Engine, routesConfig config.API
 
 	apiHandler, ok := kleverFacade.(MainAPIHandler)
 	if ok && apiHandler.PprofEnabled() {
-		pprof.Register(ws)
+		registerPprof(ws, routesConfig, authHandler)
 	}
 	if routesConfig.IsRouteEnabled(logPackage, logRoute) {
 		var logMaxConns, logMaxConnsPerIP uint32
@@ -169,15 +177,7 @@ func RegisterRoutes(ctx context.Context, ws *gin.Engine, routesConfig config.API
 		log.Warn("subscribe route has secured:true but open:false; /subscribe will not be registered. Set open:true to enable it (secured then requires Basic Auth).")
 	}
 
-	// Upgrading the binary does not rewrite an operator's api.yaml, so a node installed
-	// before the diagnostic routes were secured keeps serving cached internal state and
-	// network topology unauthenticated with nothing to signal it. The edit is the
-	// operator's to make.
-	for _, route := range nodeDiagnosticRoutes {
-		if routesConfig.IsRouteEnabled(nodePackage, route) && !routesConfig.IsRouteSecured(nodePackage, route) {
-			log.Warn("node diagnostic route is open but not secured; it answers unauthenticated. Add secured:true to it in api.yaml.", "route", nodePackage+route)
-		}
-	}
+	warnUnsecuredDiagnosticRoutes(routesConfig)
 
 	if routesConfig.IsRouteEnabled(subscribePackage, subscribeRoute) {
 		var postConnUrl, postConnApiKey string
@@ -190,6 +190,11 @@ func RegisterRoutes(ctx context.Context, ws *gin.Engine, routesConfig config.API
 			subscribeOpts.MaxConnectionsPerIP = apiHandler.WSMaxConnectionsPerIP()
 			hubLimits.MaxAddressesPerSubscribe = wsocket.ClampUint32ToInt(apiHandler.WSMaxAddressesPerSubscribe())
 			hubLimits.MaxAddressesPerClient = wsocket.ClampUint32ToInt(apiHandler.WSMaxAddressesPerClient())
+			hubLimits.MaxAddressesPerIP = wsocket.ClampUint32ToInt(apiHandler.WSMaxAddressesPerIP())
+			hubLimits.MaxTotalAddresses = wsocket.ClampUint32ToInt(apiHandler.WSMaxTotalAddresses())
+			hubLimits.MaxAddressesPerIPv6Prefix48 = wsocket.ClampUint32ToInt(apiHandler.WSMaxAddressesPerIPv6Prefix48())
+			hubLimits.SubscribeRatePerSec = wsocket.ClampUint32ToInt(apiHandler.WSSubscribeRatePerSec())
+			hubLimits.SubscribeBurst = wsocket.ClampUint32ToInt(apiHandler.WSSubscribeBurst())
 			hubLimits.PostWorkers = wsocket.ClampUint32ToInt(apiHandler.WSPostWorkers())
 			hubLimits.PostQueueSize = wsocket.ClampUint32ToInt(apiHandler.WSPostQueueSize())
 			appStatusHandler = apiHandler.AppStatusHandler()
@@ -234,6 +239,59 @@ func RegisterDefaultValidators() error {
 	return nil
 }
 
+// Upgrading the binary does not rewrite an operator's api.yaml, so a node installed
+// before the diagnostic routes were secured keeps serving cached internal state and
+// network topology unauthenticated with nothing to signal it. The edit is the
+// operator's to make.
+func warnUnsecuredDiagnosticRoutes(routesConfig config.APIRoutesConfig) {
+	for _, route := range nodeDiagnosticRoutes {
+		if routesConfig.IsRouteEnabled(nodePackage, route) && !routesConfig.IsRouteSecured(nodePackage, route) {
+			log.Warn("node diagnostic route is open but not secured; it answers unauthenticated. Add secured:true to it in api.yaml.", "route", nodePackage+route)
+		}
+	}
+}
+
+// registerPprof runs only with the pprof flag on. The shipped default is the flag off and
+// open:false, so that combination stays quiet.
+func registerPprof(ws *gin.Engine, routesConfig config.APIRoutesConfig, authHandler gin.HandlerFunc) {
+	if !routesConfig.IsRouteEnabled(pprofPackage, pprofRoute) {
+		log.Warn("pprof routes are not registered; set open:true on debug /pprof in api.yaml")
+		return
+	}
+
+	group := ws.Group("")
+	if routesConfig.IsRouteSecured(pprofPackage, pprofRoute) {
+		group.Use(authHandler)
+	} else {
+		log.Warn("pprof route is open but not secured; it answers unauthenticated. Add secured:true to it in api.yaml.", "route", pprofPackage+pprofRoute)
+	}
+	group.Use(hidePprofCmdline, rejectLongPprof)
+	pprof.RouteRegister(group)
+}
+
+// hidePprofCmdline answers 404 on /cmdline: it returns the full argv, and the node takes
+// secrets as flags (--ws-conn-api-key, --bugsnag-key).
+func hidePprofCmdline(c *gin.Context) {
+	if c.FullPath() == pprof.DefaultPrefix+"/cmdline" {
+		c.AbortWithStatus(http.StatusNotFound)
+	}
+}
+
+// rejectLongPprof refuses a seconds value above maxPprofSeconds. It reads the value as
+// net/http/pprof does, with FormValue, so a multipart body on a GET is checked too. POST
+// /symbol is left alone: FormValue would consume the body it reads.
+func rejectLongPprof(c *gin.Context) {
+	if c.Request.Method != http.MethodGet {
+		return
+	}
+	sec, err := strconv.ParseFloat(c.Request.FormValue("seconds"), 64)
+	if err != nil || sec <= maxPprofSeconds {
+		return
+	}
+	c.String(http.StatusBadRequest, "seconds must be at most "+strconv.Itoa(maxPprofSeconds))
+	c.Abort()
+}
+
 func registerLoggerWsRoute(
 	ws *gin.Engine,
 	marshalizer marshal.Marshalizer,
@@ -260,6 +318,9 @@ func registerLoggerWsRoute(
 	// origin at will on cached credentials, and on an unsecured /log a bare GET does the same.
 	// One budget for the route, as /subscribe has: one line per window with the count.
 	upgradeFailWarn := clientSocket.NewDropWarner(clientSocket.PeerDrivenLogWindow)
+	// A panic in the stream is just as peer-driven on an unsecured /log: its own budget, so a
+	// reproducible one buys a line per window rather than a stack trace per reconnect.
+	streamPanicWarn := clientSocket.NewDropWarner(clientSocket.PeerDrivenLogWindow)
 
 	// Only an authenticated (secured) /log may apply a client-supplied logger profile to the
 	// process-global logger; on an unauthenticated /log profiles are ignored (GHSA-9v8p-frvj-2pcm).
@@ -291,7 +352,7 @@ func registerLoggerWsRoute(
 
 		// Streaming no longer runs on the request goroutine, so gin.Recovery() no longer
 		// contains it; SafeGo does, and release() runs on the unwind.
-		shared.SafeGo(log, "/log stream", conn, func() {
+		shared.SafeGo(log, "/log stream", conn, streamPanicWarn, func() {
 			defer release()
 			ls.StartSendingBlocking()
 		})

@@ -17,12 +17,13 @@ import (
 )
 
 // TestExtractDataFromLogs_LightweightModeSkipsExpensiveProcessors guards the fix for a
-// finding a security audit raised: making ExtractDataFromLogs run unconditionally (for
+// finding a security audit raised: running the log extraction unconditionally (for
 // websocket payload parity, regardless of whether Elasticsearch is enabled) newly exposed
 // ws-only nodes to the scDeploy/scInvocation processors' address-decoding of
 // contract-controlled event topics — expensive, and previously reachable only on
-// ES-enabled nodes. full=false must skip those processors (and their pubKeyConverter.Encode
-// calls) entirely, while still setting the informative tx.Status flag every caller needs.
+// ES-enabled nodes. ExtractTransactionDataFromLogs must skip those processors (and their
+// pubKeyConverter.Encode calls) entirely, while still setting the per-tx fields
+// (HasLogs/HasOperations/Status) the websocket payload reports.
 func TestExtractDataFromLogs_LightweightModeSkipsExpensiveProcessors(t *testing.T) {
 	var encodeCalls int
 	pubKeyConverter := &mock.PubkeyConverterStub{
@@ -64,8 +65,7 @@ func TestExtractDataFromLogs_LightweightModeSkipsExpensiveProcessors(t *testing.
 	}
 
 	lightTxs := newTxs()
-	lightResult := lep.ExtractDataFromLogs(pool, lightTxs, 100, false)
-	assert.Empty(t, lightResult.ScDeploys, "lightweight mode must not populate ScDeploys")
+	lep.ExtractTransactionDataFromLogs(pool, lightTxs)
 	assert.Equal(t, 0, encodeCalls, "lightweight mode must never call pubKeyConverter.Encode")
 	assert.True(t, lightTxs[0].HasLogs)
 	assert.True(t, lightTxs[0].HasOperations, "the cheap informativeLogsProcessor path must still mark HasOperations")
@@ -73,7 +73,7 @@ func TestExtractDataFromLogs_LightweightModeSkipsExpensiveProcessors(t *testing.
 		"informativeLogsProcessor's Status override must survive in lightweight mode — it's what the websocket payload reports")
 
 	fullTxs := newTxs()
-	fullResult := lep.ExtractDataFromLogs(pool, fullTxs, 100, true)
+	fullResult := lep.ExtractDataFromLogs(pool, fullTxs, 100)
 	assert.NotEmpty(t, fullResult.ScDeploys, "full mode must populate ScDeploys as before")
 	assert.Greater(t, encodeCalls, 0, "full mode must still call pubKeyConverter.Encode")
 	assert.True(t, fullTxs[0].HasLogs)
@@ -120,7 +120,7 @@ func TestExtractDataFromLogs_ForgedSCDeployEventIgnored(t *testing.T) {
 			}}}
 			txs := []*data.Transaction{{Hash: hex.EncodeToString([]byte("txhash1"))}}
 
-			result := lep.ExtractDataFromLogs(pool, txs, 100, true)
+			result := lep.ExtractDataFromLogs(pool, txs, 100)
 			assert.Empty(t, result.ScDeploys)
 			assert.Equal(t, 0, encodeCalls)
 		})

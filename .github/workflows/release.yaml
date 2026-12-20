@@ -6,18 +6,19 @@ on:
       - 'v*'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   setup-and-lint:
     uses: ./.github/workflows/go-setup-lint.yaml
     with:
-      go-version: ${{ vars.GO_VERSION || '1.25.7' }}
-      golangci-lint-version: ${{ vars.GOLANGCI_VERSION || 'latest' }}
-    secrets:
-      git-user: ${{ secrets.GIT_USER }}
-      git-pass: ${{ secrets.GIT_PASS }}
+      go-version: ${{ vars.GO_VERSION }}
+      golangci-lint-version: ${{ vars.GOLANGCI_VERSION || 'v2.15.0' }}
 
   build:
     permissions:
+      id-token: write
       contents: write
     needs: [setup-and-lint]
     runs-on: ${{ matrix.os }}
@@ -38,21 +39,22 @@ jobs:
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       VERSION: ${{ github.ref_name }}
-      GCP_PROJECT: ${{ secrets.GCP_PROJECT }}
 
     steps:
       - name: Cleanup bin directory
         run: rm -rf bin/*
 
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Go Setup
         uses: ./.github/actions/go-setup-action
         with:
-          go-version: ${{ vars.GO_VERSION || '1.25.7' }}
+          go-version: ${{ vars.GO_VERSION }}
+          # Release output must not come from a cache that other jobs write
+          cache-enabled: 'false'
 
       - name: Build
         run: |
@@ -82,7 +84,7 @@ jobs:
 
       - name: Create Release
         id: create_release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           files: |
             bin/klevergo-node${{ matrix.extension }}
@@ -103,33 +105,34 @@ jobs:
         run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_ENV
 
       - name: Configure GCP service account
-        uses: google-github-actions/auth@v3
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
-          credentials_json: '${{ secrets.GCP_CLOUD_RUN_SA }}'
+          workload_identity_provider: projects/1045602110429/locations/global/workloadIdentityPools/github-actions/providers/github-releases
+          service_account: gh-release-uploads@common-staging-310514.iam.gserviceaccount.com
 
       - name: Upload operator files to bucket
-        uses: 'google-github-actions/upload-cloud-storage@v3'
+        uses: google-github-actions/upload-cloud-storage@6397bd7208e18d13ba2619ee21b9873edc94427a # v3.0.0
         with:
           path: 'bin/klevergo-operator${{ matrix.extension }}'
           destination: 'kleverchain-public/koperator/${{ matrix.name }}/${{ env.VERSION }}'
           predefinedAcl: 'publicRead'
 
       - name: Upload node files to bucket
-        uses: 'google-github-actions/upload-cloud-storage@v3'
+        uses: google-github-actions/upload-cloud-storage@6397bd7208e18d13ba2619ee21b9873edc94427a # v3.0.0
         with:
           path: 'bin/klevergo-node${{ matrix.extension }}'
           destination: 'kleverchain-public/knode/${{ matrix.name }}/${{ env.VERSION }}'
           predefinedAcl: 'publicRead'
 
       - name: Upload benchmark files to bucket
-        uses: 'google-github-actions/upload-cloud-storage@v3'
+        uses: google-github-actions/upload-cloud-storage@6397bd7208e18d13ba2619ee21b9873edc94427a # v3.0.0
         with:
           path: 'bin/klevergo-benchmark${{ matrix.extension }}'
           destination: 'kleverchain-public/kbenchmark/${{ matrix.name }}/${{ env.VERSION }}'
           predefinedAcl: 'publicRead'
 
       - name: Upload Klever Blockchain IDE operator files to bucket
-        uses: 'google-github-actions/upload-cloud-storage@v3'
+        uses: google-github-actions/upload-cloud-storage@6397bd7208e18d13ba2619ee21b9873edc94427a # v3.0.0
         with:
           path: 'bin/${{ matrix.name }}'
           destination: 'kleverchain-public/koperator/${{ matrix.name }}/${{ env.VERSION }}'

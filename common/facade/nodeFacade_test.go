@@ -8,6 +8,8 @@ import (
 	"github.com/klever-io/klever-go/common/mock"
 	"github.com/klever-io/klever-go/config"
 	"github.com/klever-io/klever-go/core"
+	"github.com/klever-io/klever-go/data/api"
+	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/network/api/models"
 	"github.com/klever-io/klever-go/statusHandler"
 	"github.com/stretchr/testify/require"
@@ -52,6 +54,11 @@ func TestNodeFacade_WSLimitGetters(t *testing.T) {
 	args.WsAntifloodConfig.LogWebSocketConnectionsPerIP = 13
 	args.WsAntifloodConfig.WebSocketMaxAddressesPerSubscribe = 78
 	args.WsAntifloodConfig.WebSocketMaxAddressesPerClient = 9012
+	args.WsAntifloodConfig.WebSocketMaxAddressesPerIP = 345678
+	args.WsAntifloodConfig.WebSocketMaxTotalAddresses = 9876543
+	args.WsAntifloodConfig.WebSocketMaxAddressesPerIPv6Prefix48 = 456789
+	args.WsAntifloodConfig.WebSocketSubscribeRatePerSec = 21
+	args.WsAntifloodConfig.WebSocketSubscribeBurst = 43
 	args.WsAntifloodConfig.WebSocketPostWorkers = 34
 	args.WsAntifloodConfig.WebSocketPostQueueSize = 5678
 
@@ -64,6 +71,11 @@ func TestNodeFacade_WSLimitGetters(t *testing.T) {
 	require.Equal(t, uint32(13), nf.LogWSMaxConnectionsPerIP())
 	require.Equal(t, uint32(78), nf.WSMaxAddressesPerSubscribe())
 	require.Equal(t, uint32(9012), nf.WSMaxAddressesPerClient())
+	require.Equal(t, uint32(345678), nf.WSMaxAddressesPerIP())
+	require.Equal(t, uint32(9876543), nf.WSMaxTotalAddresses())
+	require.Equal(t, uint32(456789), nf.WSMaxAddressesPerIPv6Prefix48())
+	require.Equal(t, uint32(21), nf.WSSubscribeRatePerSec())
+	require.Equal(t, uint32(43), nf.WSSubscribeBurst())
 	require.Equal(t, uint32(34), nf.WSPostWorkers())
 	require.Equal(t, uint32(5678), nf.WSPostQueueSize())
 }
@@ -357,4 +369,61 @@ func TestNodeFacade_GetAccountTotals(t *testing.T) {
 	resp, err := nf.GetAccountTotals()
 	require.NoError(t, err)
 	require.Same(t, expected, resp)
+}
+
+func TestNodeFacade_ProofForwarding(t *testing.T) {
+	t.Parallel()
+
+	expected := &state.MerkleProof{RootHash: []byte{0x01}}
+	args := createMockArgNodeFacade()
+	args.Node = &mock.NodeHandlerStub{
+		GetProofCalled: func(address string) (*state.MerkleProof, error) {
+			require.Equal(t, "addr", address)
+			return expected, nil
+		},
+		GetProofForRootCalled: func(rootHash []byte, address string) (*state.MerkleProof, error) {
+			require.Equal(t, []byte{0x02}, rootHash)
+			require.Equal(t, "addr", address)
+			return expected, nil
+		},
+		VerifyProofCalled: func(rootHash []byte, address string, proof [][]byte) (bool, error) {
+			require.Equal(t, []byte{0x03}, rootHash)
+			require.Equal(t, "addr", address)
+			require.Equal(t, [][]byte{{0x04}}, proof)
+			return true, nil
+		},
+	}
+	nf, err := facade.NewNodeFacade(args)
+	require.NoError(t, err)
+
+	proof, err := nf.GetProof("addr")
+	require.NoError(t, err)
+	require.Same(t, expected, proof)
+
+	proof, err = nf.GetProofForRootHash([]byte{0x02}, "addr")
+	require.NoError(t, err)
+	require.Same(t, expected, proof)
+
+	ok, err := nf.VerifyProof([]byte{0x03}, "addr", [][]byte{{0x04}})
+	require.NoError(t, err)
+	require.True(t, ok)
+}
+
+func TestNodeFacade_GetEpochStartCheckpoint(t *testing.T) {
+	t.Parallel()
+
+	expected := &api.EpochStartCheckpoint{Epoch: 7, Checkpoint: "7:aa:bb"}
+	args := createMockArgNodeFacade()
+	args.Node = &mock.NodeHandlerStub{
+		GetEpochStartCheckpointCalled: func(epoch uint32) (*api.EpochStartCheckpoint, error) {
+			require.Equal(t, uint32(7), epoch)
+			return expected, nil
+		},
+	}
+	nf, err := facade.NewNodeFacade(args)
+	require.NoError(t, err)
+
+	checkpoint, err := nf.GetEpochStartCheckpoint(7)
+	require.NoError(t, err)
+	require.Same(t, expected, checkpoint)
 }

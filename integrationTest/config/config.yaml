@@ -1,16 +1,16 @@
 p2p:
   node:
     port: 37373-38383
-    seed:
     maximumExpectedPeerCount: 0
     thresholdMinConnectedPeers: 0
     broadcastIP:
   kadDhtPeerDiscovery:
     enabled: true
+    type: continuous
+    maxSeeders: 2
     refreshIntervalInSec: 10
     protocolID: /klv/kad/0.0.1
-    initialPeerList:
-      - /ip4/127.0.0.1/tcp/37373/p2p/16Uiu2HAkw5SNNtSvH1zJiQ6Gc3WoGNSxiyNueRKe6fuAuh57G3Bk
+    initialPeerList: []
     bucketSize: 100
     routingTableRefreshIntervalInSec: 300
   sharding:
@@ -23,7 +23,11 @@ p2p:
     #  `ListsSharder` will split the peers based on the shard membership (intra, cross or unknown)
     #  `OneListSharder` will do just the connection triming (upto TargetPeerCount value) not taking into account
     #              the shard membership of the connected peers
-    #  `NilListSharder` will disable connection trimming (sharder is off)
+    #  `NilListSharder` will disable the sharder's own connection trimming (sharder is off).
+    #              It does not select the connection manager: regular nodes, whatever the
+    #              sharder, run a trimming connection manager that protects known
+    #              validators (see connectionManager in config/node/config.yaml); seed
+    #              nodes always run a no-op one.
     type: NilListSharder
 
 logs:
@@ -164,12 +168,24 @@ antiflood:
     sameSourceRequests: 10000
     # SameSourceResetIntervalInSec time frame between counter reset, in seconds
     sameSourceResetIntervalInSec: 1
-    # EndpointsThrottlers represents a map for maximum simultaneous go routines for an endpoint
+    # EndpointsThrottlers represents a map for maximum simultaneous go routines for an endpoint.
+    # A request over the limit gets 429 system_busy. Enforced since KLC-2941: before it, a
+    # misspelled yaml tag made every entry a no-op, so these limits are new to production.
     endpointsThrottlers:
       - endpoint: /transaction/:hash
         maxNumGoRoutines: 10
       - endpoint: /transaction/send
         maxNumGoRoutines: 2
+      - endpoint: /transaction/simulate
+        maxNumGoRoutines: 1
+      - endpoint: /vm/hex
+        maxNumGoRoutines: 10
+      - endpoint: /vm/string
+        maxNumGoRoutines: 10
+      - endpoint: /vm/int
+        maxNumGoRoutines: 10
+      - endpoint: /vm/query
+        maxNumGoRoutines: 10
 
   txAccumulator:
     # MaxAllowedTimeInMilliseconds is used as a time frame in which the node gathers transactions.
@@ -212,11 +228,6 @@ trieSnapshotDB:
   batchDelaySeconds: 1
   maxBatchSize: 40000
   maxOpenFiles: 10
-
-trieStorageManagerConfig:
-  pruningBufferLen: 100000
-  snapshotsBufferLen: 1000000
-  maxSnapshots: 3
 
 trieStorageManager:
   pruningBufferLen: 100000
@@ -397,11 +408,17 @@ storages:
 
 dbLookupExtensions:
   enabled: false
-  BlocksMetadataStorage:
+  blocksMetadataStorage:
     cache:
       name: DbLookupExtensions.BlocksMetadataStorage
       capacity: 20000
       type: LRU
+    db:
+      filePath: DbLookupExtensions_BlocksMetadata
+      type: LvlDBSerial
+      batchDelaySeconds: 2
+      maxBatchSize: 20000
+      maxOpenFiles: 10
   blockHashByTxHashStorage:
     cache:
       name: DbLookupExtensions.BlockHashByTxHashStorage
@@ -413,7 +430,7 @@ dbLookupExtensions:
       batchDelaySeconds: 2
       maxBatchSize: 20000
       maxOpenFiles: 10
-  EpochByHashStorage:
+  epochByHashStorage:
     cache:
       name: DbLookupExtensions.EpochByHashStorage
       capacity: 20000
@@ -422,7 +439,7 @@ dbLookupExtensions:
       filePath: DbLookupExtensions_EpochByHash
       type: LvlDBSerial
       batchDelaySeconds: 2
-      maxBatchSiz: 20000
+      maxBatchSize: 20000
       maxOpenFiles: 10
 
 storagePruning:
@@ -505,15 +522,6 @@ txSignMarshalizer:
 marshalizer:
   type: protobuf
 
-elasticSearch:
-  url: "http://localhost:9200"
-  username: basic_auth_username
-  password: basic_auth_password
-
-maxNodesChangeEnableEpoch:
-  - epochEnable: 0
-    nodesToShuffle: 4
-
 #Ratings configuration
 
 # proposer-validator importanceRatio = 1 =>
@@ -581,95 +589,30 @@ virtualMachine:
     wasmerSIGSEGVPassthrough: false # must be false for release
     wasmVMVersions:
       - startEpoch: 0
-        version: "v1.0"
+        version: "v1.5"
       - startEpoch: 1
-        version: "v1.0"
+        version: "v1.5"
 
   querying:
+    # Each query goes to the next VM round-robin before it waits, so with more than one VM a
+    # query can be refused as busy while another VM is idle.
     numConcurrentVMs: 1
+    # A query waits at most this long for a busy query VM, then is refused as busy. 0 = 1 second.
+    # It also bounds the wait for the transaction simulator, which runs smart contract
+    # transactions for /transaction/send, /transaction/simulate and /transaction/estimate-fee.
+    maxQueryWaitInMilliseconds: 1000
     timeOutForSCExecutionInMilliseconds: 500 # 0.5 seconds = 500 milliseconds
     wasmerSIGSEGVPassthrough: false # must be false for release
     wasmVMVersions:
       - startEpoch: 0
-        version: "v1.0"
+        version: "v1.5"
       - startEpoch: 1
-        version: "v1.0"
+        version: "v1.5"
 
   gasConfig:
     # The following values define the maximum amount of gas to be allocated for VM Queries coming from API
     # If set to 0, then MaxUInt64 will be used
     metaMaxGasPerVmQuery: 1500000000  # Set reasonable limit
-
-builtInFunctions:
-  maxNumAddressesInTransferRole: 100
-
-hardfork:
-  enableTrigger: true
-  enableTriggerFromP2P: true
-  publicKeyToListenFrom: "153dae6cb3963260f309959bf285537b77ae16d82e9933147be7827f7394de8dc97d9d9af41e970bc72aecb44b77e819621081658c37f7000d21e2d0e8963df83233407bde9f46369ba4fcd03b57f40b80b06c191a428cfb5c447ec510e79307"
-  closeAfterExportInMinutes: 10000
-  afterHardFork: false
-  importFolder: "export"
-  startSlot: 10000
-  startNonce: 10000
-  startEpoch: 100
-  genesisTime: 0
-  validatorGracePeriodInEpochs: 1 #defines how long is the rating computation disabled after hardfork
-  exportStateStorageConfig:
-    cache:
-      name: "HardFork.ExportStateStorageConfig"
-      capacity: 5000
-      type: "LRU"
-    db:
-      filePath: "ExportStateStorage/MainDB"
-      type: "LvlDBSerial"
-      batchDelaySeconds: 2
-      maxBatchSize: 1000
-      maxOpenFiles: 10
-  exportKeysStorageConfig:
-    cache:
-      name: "HardFork.ExportKeysStorageConfig"
-      capacity: 5000
-      type: "LRU"
-    db:
-      filePath: "ExportKeysStorageConfig/MainDB"
-      type: "LvlDBSerial"
-      batchDelaySeconds: 2
-      maxBatchSize: 1000
-      maxOpenFiles: 10
-  exportTriesStorageConfig:
-    cache:
-      name: "HardFork.ExportTriesStorageConfig"
-      capacity: 5000
-      type: "LRU"
-    db:
-      filePath: "ExportTrieStorage/MainTrie"
-      type: "LvlDBSerial"
-      batchDelaySeconds: 2
-      maxBatchSize: 1000
-      maxOpenFiles: 10
-  importStateStorageConfig:
-    cache:
-      name: "HardFork.ImportStateStorageConfig"
-      capacity: 5000
-      type: "LRU"
-    db:
-      filePath: "ExportStateStorage/MainDB"
-      type: "LvlDBSerial"
-      batchDelaySeconds: 2
-      maxBatchSize: 1000
-      maxOpenFiles: 10
-  importKeysStorageConfig:
-    cache:
-      name: "HardFork.ImportKeysStorageConfig"
-      capacity: 5000
-      type: "LRU"
-    db:
-      filePath: "ExportKeysStorageConfig/MainDB"
-      type: "LvlDBSerial"
-      batchDelaySeconds: 2
-      maxBatchSize: 1000
-      maxOpenFiles: 10
 
 trieSync:
   numConcurrentTrieSyncers: 200

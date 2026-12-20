@@ -8,6 +8,7 @@ import (
 
 	"github.com/klever-io/klever-go/common/mock"
 	ptx "github.com/klever-io/klever-go/core/process/transaction"
+	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/indexer/data"
 	"github.com/klever-io/klever-go/kapps"
 	"github.com/stretchr/testify/assert"
@@ -1115,5 +1116,195 @@ func Test_serializedDataForUpdateAccounts(t *testing.T) {
 			require.NoError(t, json.Unmarshal(lines[1], &doc), "source line is not valid JSON for name %q: %s", name, lines[1])
 			require.Equal(t, name, doc.Script.Params.Name)
 		}
+	})
+}
+
+func Test_convertCreateValidatorContract(t *testing.T) {
+	cp := &commonProcessor{
+		addressPubkeyConverter: &mock.PubkeyConverterStub{
+			EncodeCalled: func(pkBytes []byte) string {
+				if len(pkBytes) == 0 {
+					return ""
+				}
+				return "klv1" + hex.EncodeToString(pkBytes)
+			},
+		},
+	}
+
+	cases := []struct {
+		name  string
+		input *transaction.CreateValidatorContract
+		want  data.CreateValidatorContract
+	}{
+		{
+			"missing config",
+			&transaction.CreateValidatorContract{
+				OwnerAddress: []byte{1, 2},
+			},
+			data.CreateValidatorContract{
+				OwnerAddress: "klv10102",
+				Config: data.ValidatorConfig{
+					URIs: []*data.URI{},
+				},
+			},
+		},
+		{
+			"full config",
+			&transaction.CreateValidatorContract{
+				OwnerAddress: []byte{1, 2},
+				Config: &transaction.ValidatorConfig{
+					BLSPublicKey:        []byte{3, 4},
+					RewardAddress:       []byte{5, 6},
+					CanDelegate:         true,
+					Commission:          1000,
+					MaxDelegationAmount: 5000,
+					Logo:                "logo",
+					URIs:                map[string]string{"site": "https://klever.io"},
+					Name:                "validator",
+				},
+			},
+			data.CreateValidatorContract{
+				OwnerAddress: "klv10102",
+				Config: data.ValidatorConfig{
+					BLSPublicKey:        "0304",
+					RewardAddress:       "klv10506",
+					CanDelegate:         true,
+					Commission:          1000,
+					MaxDelegationAmount: 5000,
+					Logo:                "logo",
+					URIs:                []*data.URI{{Key: "site", Value: "https://klever.io"}},
+					Name:                "validator",
+				},
+			},
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			got := cp.convertCreateValidatorContract(tt.input)
+			assert.Equal(t, transaction.TXContract_CreateValidatorContractType, got.Type)
+			assert.Equal(t, tt.want, got.Parameter)
+		})
+	}
+}
+
+func Test_convertValidatorConfigContract(t *testing.T) {
+	cp := &commonProcessor{
+		addressPubkeyConverter: &mock.PubkeyConverterStub{
+			EncodeCalled: func(pkBytes []byte) string {
+				if len(pkBytes) == 0 {
+					return ""
+				}
+				return "klv1" + hex.EncodeToString(pkBytes)
+			},
+		},
+	}
+
+	cases := []struct {
+		name  string
+		input *transaction.ValidatorConfigContract
+		want  data.ValidatorConfigContract
+	}{
+		{
+			"missing config",
+			&transaction.ValidatorConfigContract{},
+			data.ValidatorConfigContract{
+				Config: data.ValidatorConfig{
+					URIs: []*data.URI{},
+				},
+			},
+		},
+		{
+			"full config",
+			&transaction.ValidatorConfigContract{
+				Config: &transaction.ValidatorConfig{
+					BLSPublicKey:        []byte{3, 4},
+					RewardAddress:       []byte{5, 6},
+					CanDelegate:         true,
+					Commission:          1000,
+					MaxDelegationAmount: 5000,
+					Logo:                "logo",
+					URIs:                map[string]string{"site": "https://klever.io"},
+					Name:                "validator",
+				},
+			},
+			data.ValidatorConfigContract{
+				Config: data.ValidatorConfig{
+					BLSPublicKey:        "0304",
+					RewardAddress:       "klv10506",
+					CanDelegate:         true,
+					Commission:          1000,
+					MaxDelegationAmount: 5000,
+					Logo:                "logo",
+					URIs:                []*data.URI{{Key: "site", Value: "https://klever.io"}},
+					Name:                "validator",
+				},
+			},
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			got := cp.convertValidatorConfigContract(tt.input)
+			assert.Equal(t, transaction.TXContract_ValidatorConfigContractType, got.Type)
+			assert.Equal(t, tt.want, got.Parameter)
+		})
+	}
+}
+
+// TestPrepareSerializedDataForATransaction_WritesSmartContractAddressesOnUpdate covers the
+// half of the field that the upsert body cannot: a document that already exists receives
+// only what the script writes, so a resync or an import-db replay would leave scAddresses
+// off every existing document unless the script sets it. The payload is parsed rather
+// than matched as text, because a quoting mistake inside the script source is exactly
+// the kind of defect a substring check reads as a pass.
+func TestPrepareSerializedDataForATransaction_WritesSmartContractAddressesOnUpdate(t *testing.T) {
+	t.Parallel()
+
+	decode := func(t *testing.T, payload []byte) map[string]interface{} {
+		t.Helper()
+
+		var body map[string]interface{}
+		require.NoError(t, json.Unmarshal(payload, &body), "the bulk item must be valid JSON")
+
+		return body
+	}
+
+	t.Run("with contracts", func(t *testing.T) {
+		t.Parallel()
+
+		tx := &data.Transaction{Hash: "h1", SCAddresses: []string{"klv1a", "klv1b"}}
+		_, payload, err := prepareSerializedDataForATransaction(tx, txIndex)
+		require.NoError(t, err)
+
+		body := decode(t, payload)
+		script := body["script"].(map[string]interface{})
+		params := script["params"].(map[string]interface{})
+
+		require.Equal(t, []interface{}{"klv1a", "klv1b"}, params["scAddresses"],
+			"an existing document gets the field through the script parameters")
+		require.Contains(t, script["source"], "ctx._source.scAddresses = params.scAddresses")
+		require.Contains(t, script["source"], "params.scAddresses != null",
+			"the script must guard the write, so a transaction without contracts never writes an empty array")
+		require.Equal(t, "h1", params["hash"], "the hash write the script always did must survive")
+
+		upsert := body["upsert"].(map[string]interface{})
+		require.Equal(t, []interface{}{"klv1a", "klv1b"}, upsert["scAddresses"],
+			"a new document gets the field through the upsert body")
+	})
+
+	t.Run("without contracts", func(t *testing.T) {
+		t.Parallel()
+
+		tx := &data.Transaction{Hash: "h2"}
+		_, payload, err := prepareSerializedDataForATransaction(tx, txIndex)
+		require.NoError(t, err)
+
+		body := decode(t, payload)
+		params := body["script"].(map[string]interface{})["params"].(map[string]interface{})
+		require.Nil(t, params["scAddresses"], "null, so the guarded script leaves the document alone")
+
+		upsert := body["upsert"].(map[string]interface{})
+		require.NotContains(t, upsert, "scAddresses", "omitempty keeps the field off a document without contracts")
 	})
 }

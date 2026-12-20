@@ -39,8 +39,6 @@ type BlockchainHookStub struct {
 	SaveCompiledCodeCalled                  func(codeHash []byte, code []byte)
 	GetCodeCalled                           func(account state.UserAccountHandler) []byte
 	GetKDATokenCalled                       func(address []byte, tokenID []byte, nonce uint64) (*kapps.KDAData, *kapps.UserKDA, error)
-	GetSnapshotCalled                       func() int
-	RevertToSnapshotCalled                  func(snapshot int) error
 	ExecuteSmartContractCallOnOtherVMCalled func(input *vmcommon.ContractCallInput) (*vmcommon.VMOutput, error)
 	TransferValueOnlyCalled                 func(destination []byte, sender []byte, value *big.Int) error
 	KDATransferCalled                       func(sender []byte, tc *transaction.TransferContract) error
@@ -53,7 +51,11 @@ type BlockchainHookStub struct {
 	LastBlockCalled                         func() data.HeaderHandler
 	SetCurrentHeaderCalled                  func(hdr data.HeaderHandler)
 	GetSFTMetaCalled                        func(tokenID []byte, nonce uint64) (*kapps.MetaV2, error)
+	CountContractAccountReadCalled          func() error
 	IncreaseNonceCalled                     func(address []byte) error
+	CompiledCodeGenerationCalled            func() uint64
+	SaveCompiledCodeIfCurrentCalled         func(generation uint64, isCurrent func() bool, codeHash []byte, code []byte) bool
+	RegisterCompiledCodesClearedCalled      func(handler func())
 }
 
 func (b *BlockchainHookStub) GetSFTMeta(tokenID []byte, nonce uint64) (*kapps.MetaV2, error) {
@@ -62,6 +64,14 @@ func (b *BlockchainHookStub) GetSFTMeta(tokenID []byte, nonce uint64) (*kapps.Me
 	}
 
 	return &kapps.MetaV2{}, nil
+}
+
+func (b *BlockchainHookStub) CountContractAccountRead() error {
+	if b.CountContractAccountReadCalled != nil {
+		return b.CountContractAccountReadCalled()
+	}
+
+	return nil
 }
 
 func (b *BlockchainHookStub) GetBlockHash(nonce uint64) ([]byte, error) {
@@ -282,20 +292,31 @@ func (b *BlockchainHookStub) KDATransfer(sender []byte, tc *transaction.Transfer
 func (b *BlockchainHookStub) ClearCompiledCodes() {
 }
 
-// GetSnapshot mocked method
-func (b *BlockchainHookStub) GetSnapshot() int {
-	if b.GetSnapshotCalled != nil {
-		return b.GetSnapshotCalled()
+// CompiledCodeGeneration mocked method
+func (b *BlockchainHookStub) CompiledCodeGeneration() uint64 {
+	if b.CompiledCodeGenerationCalled != nil {
+		return b.CompiledCodeGenerationCalled()
 	}
-	return 1
+	return 0
 }
 
-// RevertToSnapshot mocked method
-func (b *BlockchainHookStub) RevertToSnapshot(snapshot int) error {
-	if b.RevertToSnapshotCalled != nil {
-		return b.RevertToSnapshotCalled(snapshot)
+// SaveCompiledCodeIfCurrent mocked method, defaults to SaveCompiledCode when isCurrent holds
+func (b *BlockchainHookStub) SaveCompiledCodeIfCurrent(generation uint64, isCurrent func() bool, codeHash []byte, code []byte) bool {
+	if b.SaveCompiledCodeIfCurrentCalled != nil {
+		return b.SaveCompiledCodeIfCurrentCalled(generation, isCurrent, codeHash, code)
 	}
-	return nil
+	if isCurrent != nil && !isCurrent() {
+		return false
+	}
+	b.SaveCompiledCode(codeHash, code)
+	return true
+}
+
+// RegisterCompiledCodesClearedHandler mocked method
+func (b *BlockchainHookStub) RegisterCompiledCodesClearedHandler(handler func()) {
+	if b.RegisterCompiledCodesClearedCalled != nil {
+		b.RegisterCompiledCodesClearedCalled(handler)
+	}
 }
 
 // ExecuteSmartContractCallOnOtherVM -

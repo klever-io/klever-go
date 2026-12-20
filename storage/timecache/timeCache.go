@@ -100,10 +100,18 @@ func (tc *TimeCache) Sweep() {
 
 // ResetAll remove all keys from cache
 func (tc *TimeCache) ResetAll() {
-	tc.mut.RLock()
-	defer tc.mut.RUnlock()
+	tc.mut.Lock()
+	defer tc.mut.Unlock()
 
 	tc.data = make(map[string]*span)
+}
+
+// Remove removes the key from the time cache
+func (tc *TimeCache) Remove(key string) {
+	tc.mut.Lock()
+	defer tc.mut.Unlock()
+
+	delete(tc.data, key)
 }
 
 // Has returns if the key is still found in the time cache

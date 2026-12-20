@@ -10,6 +10,7 @@ import (
 	logger "github.com/klever-io/klever-go-logger"
 	"github.com/klever-io/klever-go/common"
 	"github.com/klever-io/klever-go/core"
+	"github.com/klever-io/klever-go/core/kapp"
 	"github.com/klever-io/klever-go/core/process/kda/kdautils"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/data/vm"
@@ -65,45 +66,10 @@ func (host *vmHost) doRunSmartContractCreate(input *vmcommon.ContractCreateInput
 
 	// perform transfer value from sender to new contract
 	// execution already ordered by the caller
-	for _, kda := range input.KDATransfers {
-		if kda.IsExecuted() {
-			log.Warn("doRunSmartContractCreate skip executed transfers", "assetID", string(kda.KDATokenName), "amount", kda.KDAValue.Int64())
-			continue
-		}
-
-		// Reject oversized/invalid transfer values instead of letting
-		// Int64() silently narrow them: otherwise a value such as 2^64+500 would wrap to a small
-		// amount on the ledger while the original oversized value still reaches the new contract as
-		// call value, fabricating unpaid call value on the deploy path.
-		amount, err := host.validatedCreateTransferValue(kda.KDAValue)
-		if err != nil {
-			log.Trace("doRunSmartContractCreate invalid transfer value", "error", err,
-				"assetID", string(kda.KDATokenName), "value", kda.KDAValue)
-			vmOutput = output.CreateVMOutputInCaseOfError(err)
-			return vmOutput
-		}
-
-		accKapp := blockchain.GetKAppController().GetAccountsKApp()
-		resultCode, err := accKapp.Transfer(transaction.TXContract_SmartContractType, input.CallerAddr, &transaction.TransferContract{
-			ToAddress:    address,
-			AssetID:      kda.KDATokenName,
-			Amount:       amount,
-			KDARoyalties: kda.KDARoyalties,
-			KLVRoyalties: kda.KLVRoyalties,
-		})
-		if err == nil && resultCode != transaction.Transaction_Ok {
-			err = fmt.Errorf("transfer failed with result code: %d", resultCode)
-		}
-		if err != nil {
-			log.Trace("doRunSmartContractCreate during transfer", "error", err,
-				"assetID", string(kda.KDATokenName), "amount", kda.KDAValue.Int64(),
-				"kdaRoyalties", kda.KDARoyalties, "klvRoyalties", kda.KLVRoyalties)
-			vmOutput = output.CreateVMOutputInCaseOfError(err)
-			return vmOutput
-		}
-
-		// mark as executed
-		kda.SetExecuted()
+	accKapp := func() kapp.AccountsKapp { return blockchain.GetKAppController().GetAccountsKApp() }
+	if err = payCreateTransfers(host.ForkController(), accKapp, input.CallerAddr, address, input.KDATransfers); err != nil {
+		vmOutput = output.CreateVMOutputInCaseOfError(err)
+		return vmOutput
 	}
 
 	vmOutput, err = host.performCodeDeploymentAtContractCreate(codeDeployInput)
@@ -121,8 +87,151 @@ func (host *vmHost) doRunSmartContractCreate(input *vmcommon.ContractCreateInput
 	return vmOutput
 }
 
-func (host *vmHost) validatedCreateTransferValue(value *big.Int) (int64, error) {
-	if host.ForkController().FixAuditChangesV3() {
+// payCreateTransfers pays the pending KDA transfers of a deploy from caller to the new contract,
+// in the order the caller gave them, and marks each one executed once it is paid. From
+// FixAuditChangesV7 they settle as one accounts TransferBatch, which checks all of them before
+// moving any: a transfer that fails its checks leaves no other transfer of the deploy paid.
+// Before the fork each transfer is paid before the next one is read. accKapp is only called once
+// there is a transfer to pay.
+func payCreateTransfers(
+	forks core.ForkController,
+	accKapp func() kapp.AccountsKapp,
+	caller, contract []byte,
+	transfers []*vmcommon.KDATransfer,
+) error {
+	if forks.FixAuditChangesV7() {
+		return payCreateTransfersAtOnce(forks, accKapp, caller, contract, transfers)
+	}
+
+	for _, kda := range transfers {
+		if kda.IsExecuted() {
+			logSkippedCreateTransfer(kda)
+			continue
+		}
+
+		contractTransfer, err := createTransferContract(forks, contract, kda)
+		if err != nil {
+			return err
+		}
+
+		resultCode, err := accKapp().Transfer(transaction.TXContract_SmartContractType, caller, contractTransfer)
+		if err = createTransferError(kda, resultCode, err); err != nil {
+			return err
+		}
+
+		// mark as executed
+		kda.SetExecuted()
+	}
+
+	return nil
+}
+
+// payCreateTransfersAtOnce is payCreateTransfers from FixAuditChangesV7. An invalid value is
+// reported after the transfers before it are checked, which is the error the legacy loop reports,
+// since it pays those transfers before it reads the invalid value.
+func payCreateTransfersAtOnce(
+	forks core.ForkController,
+	accKapp func() kapp.AccountsKapp,
+	caller, contract []byte,
+	transfers []*vmcommon.KDATransfer,
+) error {
+	pending := make([]*vmcommon.KDATransfer, 0, len(transfers))
+	contracts := make([]*transaction.TransferContract, 0, len(transfers))
+
+	for _, kda := range transfers {
+		if kda.IsExecuted() {
+			logSkippedCreateTransfer(kda)
+			continue
+		}
+
+		contractTransfer, err := createTransferContract(forks, contract, kda)
+		if err != nil {
+			if len(contracts) > 0 {
+				resultCode, errChecks := accKapp().ValidateTransfers(transaction.TXContract_SmartContractType, caller, contracts)
+				if errChecks = createTransferError(nil, resultCode, errChecks); errChecks != nil {
+					return errChecks
+				}
+			}
+			return err
+		}
+
+		pending = append(pending, kda)
+		contracts = append(contracts, contractTransfer)
+	}
+
+	if len(contracts) == 0 {
+		return nil
+	}
+
+	resultCode, err := accKapp().TransferBatch(transaction.TXContract_SmartContractType, caller, contracts)
+	if err = createTransferError(nil, resultCode, err); err != nil {
+		return err
+	}
+
+	// If moving value fails after earlier transfers were applied, none is marked executed, where the
+	// legacy loop marked the ones it paid. That is safe only because the error fails the deploy and
+	// the transaction is reset: nothing reads IsExecuted after a failed deploy.
+	for _, kda := range pending {
+		// mark as executed
+		kda.SetExecuted()
+	}
+
+	return nil
+}
+
+// createTransferContract builds the account transfer that pays kda to the new contract.
+//
+// It rejects oversized or invalid transfer values instead of letting Int64() silently narrow
+// them: otherwise a value such as 2^64+500 would wrap to a small amount on the ledger while the
+// original oversized value still reaches the new contract as call value, fabricating unpaid call
+// value on the deploy path.
+func createTransferContract(forks core.ForkController, contract []byte, kda *vmcommon.KDATransfer) (*transaction.TransferContract, error) {
+	amount, err := validatedCreateTransferValue(forks, kda.KDAValue)
+	if err != nil {
+		log.Trace("doRunSmartContractCreate invalid transfer value", "error", err,
+			"assetID", string(kda.KDATokenName), "value", kda.KDAValue)
+		return nil, err
+	}
+
+	return &transaction.TransferContract{
+		ToAddress:    contract,
+		AssetID:      kda.KDATokenName,
+		Amount:       amount,
+		KDARoyalties: kda.KDARoyalties,
+		KLVRoyalties: kda.KLVRoyalties,
+	}, nil
+}
+
+// createTransferError is the error a deploy reports for a failed transfer: err, or the result code
+// when the transfer failed without one. kda is the transfer that failed, or nil for a batch.
+func createTransferError(kda *vmcommon.KDATransfer, resultCode transaction.Transaction_TXResultCode, err error) error {
+	if err == nil && resultCode != transaction.Transaction_Ok {
+		err = fmt.Errorf("transfer failed with result code: %d", resultCode)
+	}
+	if err == nil {
+		return nil
+	}
+
+	if kda == nil {
+		log.Trace("doRunSmartContractCreate during transfer batch", "error", err)
+		return err
+	}
+	log.Trace("doRunSmartContractCreate during transfer", "error", err,
+		"assetID", string(kda.KDATokenName), "amount", kda.KDAValue.Int64(),
+		"kdaRoyalties", kda.KDARoyalties, "klvRoyalties", kda.KLVRoyalties)
+
+	return err
+}
+
+// logSkippedCreateTransfer logs a deploy transfer skipped because it was already executed.
+func logSkippedCreateTransfer(kda *vmcommon.KDATransfer) {
+	log.Warn("doRunSmartContractCreate skip executed transfers", "assetID", string(kda.KDATokenName), "amount", kda.KDAValue.Int64())
+}
+
+// validatedCreateTransferValue returns a deploy transfer value as int64. From FixAuditChangesV3 it
+// refuses a nil, negative or oversized value; before it, nil is zero and Int64 narrows the rest.
+func validatedCreateTransferValue(forks core.ForkController, value *big.Int) (int64, error) {
+	if forks.FixAuditChangesV3() {
 		if value == nil || value.Sign() < 0 || !value.IsInt64() {
 			return 0, common.ErrInvalidValue
 		}
@@ -135,13 +244,24 @@ func (host *vmHost) validatedCreateTransferValue(value *big.Int) (int64, error) 
 	return value.Int64(), nil
 }
 
-func (host *vmHost) performCodeDeployment(input vmhost.CodeDeployInput, initFunction func() error) (*vmcommon.VMOutput, error) {
+func (host *vmHost) performCodeDeployment(
+	input vmhost.CodeDeployInput,
+	allowUnchangedCode bool,
+	initFunction func() error,
+) (*vmcommon.VMOutput, error) {
 	log.Trace("performCodeDeployment", "address", input.ContractAddress, "len(code)", len(input.ContractCode), "metadata", input.ContractCodeMetadata)
 
 	_, _, metering, output, runtime, _ := host.GetContexts()
 	err := metering.DeductInitialGasForDirectDeployment(input)
 	if err != nil {
 		output.SetReturnCode(vmcommon.VMOutOfGas)
+		return nil, err
+	}
+
+	// after the charge, sized on the new code, and before arming the verification, which only
+	// StartWasmerInstance disarms
+	err = host.verifyCodeSize(input, allowUnchangedCode)
+	if err != nil {
 		return nil, err
 	}
 
@@ -169,11 +289,11 @@ func (host *vmHost) performCodeDeployment(input vmhost.CodeDeployInput, initFunc
 }
 
 func (host *vmHost) performCodeDeploymentAtContractCreate(input vmhost.CodeDeployInput) (*vmcommon.VMOutput, error) {
-	return host.performCodeDeployment(input, host.callInitFunction)
+	return host.performCodeDeployment(input, false, host.callInitFunction)
 }
 
 func (host *vmHost) performCodeDeploymentAtContractUpgrade(input vmhost.CodeDeployInput) (*vmcommon.VMOutput, error) {
-	return host.performCodeDeployment(input, host.callUpgradeFunction)
+	return host.performCodeDeployment(input, true, host.callUpgradeFunction)
 }
 
 // doRunSmartContractUpgrade upgrades a contract directly
@@ -374,17 +494,16 @@ func (host *vmHost) ExecuteOnDestContext(input *vmcommon.ContractCallInput) (vmO
 
 	scExecutionInput := input
 
-	blockchain := host.Blockchain()
-
-	blockchain.PushState()
-
 	// if ExecuteOnDestContext is called with an embedded builtin function call
 	// then parser the builtin function call and execute it i.e. (with_kda_transfer , with_klv_transfer)
-	if host.IsBuiltinFunctionName(input.Function) {
+	isBuiltinCall := host.IsBuiltinFunctionName(input.Function)
+	if isBuiltinCall {
+		host.Output().PushState()
+
 		// scExecutionInput will have the function call embedded as the new input function call
 		scExecutionInput, vmOutput, err = host.handleBuiltinFunctionCall(input)
 		if err != nil {
-			blockchain.PopSetActiveState()
+			host.Output().PopSetActiveState()
 			host.Runtime().AddError(err, input.Function)
 			vmOutput = host.Output().CreateVMOutputInCaseOfError(err)
 			return
@@ -399,10 +518,12 @@ func (host *vmHost) ExecuteOnDestContext(input *vmcommon.ContractCallInput) (vmO
 		host.addNewBackTransfersFromVMOutput(vmOutput, scExecutionInput.CallerAddr, scExecutionInput.RecipientAddr)
 	}
 
-	if err != nil {
-		blockchain.PopSetActiveState()
-	} else {
-		blockchain.PopDiscard()
+	if isBuiltinCall {
+		if err != nil {
+			host.Output().PopSetActiveState()
+		} else {
+			host.Output().PopDiscard()
+		}
 	}
 
 	return
@@ -453,7 +574,10 @@ func (host *vmHost) handleFunctionCallOnOtherVM(input *vmcommon.ContractCallInpu
 		return nil, err
 	}
 
-	output.AddToActiveState(vmOutput)
+	err = output.AddToActiveState(vmOutput)
+	if err != nil {
+		return nil, err
+	}
 
 	return vmOutput, nil
 }
@@ -467,7 +591,10 @@ func (host *vmHost) handleBuiltinFunctionCall(input *vmcommon.ContractCallInput)
 		return nil, nil, err
 	}
 
-	output.AddToActiveState(builtinOutput)
+	err = output.AddToActiveState(builtinOutput)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	return postBuiltinInput, builtinOutput, nil
 }
@@ -508,8 +635,8 @@ func (host *vmHost) executeOnDestContextNoBuiltinFunction(input *vmcommon.Contra
 		runtime.AddError(err, input.Function)
 	}()
 
-	// Perform a value transfer to the called SC. If the execution fails, this
-	// transfer will not persist.
+	// Perform a value transfer to the called SC. It is settled immediately; if the
+	// execution fails, the transaction aborts and is reset as a whole (KLC-2686).
 	for _, transfer := range input.KDATransfers {
 		if transfer.IsExecuted() {
 			log.Trace("executeOnDestContextNoBuiltinFunction skip executed transfers", "assetID", string(transfer.KDATokenName), "amount", transfer.KDAValue.Int64())
@@ -596,10 +723,11 @@ func (host *vmHost) ExecuteOnSameContext(input *vmcommon.ContractCallInput) erro
 		return vmhost.ErrBuiltinCallOnSameContextDisallowed
 	}
 
-	managedTypes, blockchain, metering, output, runtime, _ := host.GetContexts()
+	managedTypes, _, metering, output, runtime, _ := host.GetContexts()
 
-	// Back up the states of the contexts (except Storage, which aren't affected
-	// by ExecuteOnSameContext())
+	// Back up the states of the contexts, except Storage, which ExecuteOnSameContext()
+	// doesn't affect, and Blockchain, which has no state stack: its transfers are only
+	// undone by the transaction-level reset
 	managedTypes.PushState()
 	managedTypes.InitState()
 	output.PushState()
@@ -617,8 +745,6 @@ func (host *vmHost) ExecuteOnSameContext(input *vmcommon.ContractCallInput) erro
 	metering.PushState()
 	metering.InitStateFromContractCallInput(&input.VMInput)
 
-	blockchain.PushState()
-
 	var err error
 
 	defer func() {
@@ -629,8 +755,8 @@ func (host *vmHost) ExecuteOnSameContext(input *vmcommon.ContractCallInput) erro
 		host.finishExecuteOnSameContext(deferredErr)
 	}()
 
-	// Perform a value transfer to the called SC. If the execution fails, this
-	// transfer will not persist.
+	// Perform a value transfer to the called SC. It is settled immediately; if the
+	// execution fails, the transaction aborts and is reset as a whole (KLC-2686).
 	for _, transfer := range input.KDATransfers {
 		if transfer.IsExecuted() {
 			log.Trace("ExecuteOnSameContext skip executed transfers", "assetID", string(transfer.KDATokenName), "amount", transfer.KDAValue.Int64())
@@ -666,14 +792,13 @@ func (host *vmHost) ExecuteOnSameContext(input *vmcommon.ContractCallInput) erro
 }
 
 func (host *vmHost) finishExecuteOnSameContext(executeErr error) {
-	managedTypes, blockchain, metering, output, runtime, _ := host.GetContexts()
+	managedTypes, _, metering, output, runtime, _ := host.GetContexts()
 
 	if output.ReturnCode() != vmcommon.Ok || executeErr != nil {
 		// Execution failed: restore contexts as if the execution didn't happen.
 		managedTypes.PopSetActiveState()
 		metering.PopSetActiveState()
 		output.PopSetActiveState()
-		blockchain.PopSetActiveState()
 		runtime.PopSetActiveState()
 		return
 	}
@@ -685,7 +810,6 @@ func (host *vmHost) finishExecuteOnSameContext(executeErr error) {
 
 	metering.PopMergeActiveState()
 	output.PopDiscard()
-	blockchain.PopDiscard()
 	managedTypes.PopSetActiveState()
 	runtime.PopSetActiveState()
 	// Restore remaining gas to the caller (parent) Wasmer instance
@@ -752,9 +876,14 @@ func (host *vmHost) CreateNewContract(input *vmcommon.ContractCreateInput, creat
 		CodeDeployerAddress:  input.CallerAddr,
 	}
 
-	err = metering.UseGasForIndirectDeployment(codeDeployInput)
-	if err != nil {
-		return
+	// from FixAuditChangesV6 each deploy hook charges this itself, before the BoundGasLimit that
+	// fixes input.GasProvided; charging it here, after, let the caller commit its whole remaining
+	// gas to the new contract and then be charged the code cost on top of it
+	if !host.ForkController().FixAuditChangesV6() {
+		err = metering.UseGasForIndirectDeployment(codeDeployInput)
+		if err != nil {
+			return
+		}
 	}
 
 	if runtime.ReadOnly() {
@@ -778,6 +907,11 @@ func (host *vmHost) CreateNewContract(input *vmcommon.ContractCreateInput, creat
 	}
 
 	codeDeployInput.ContractAddress = newContractAddress
+
+	err = host.verifyCodeSize(codeDeployInput, false)
+	if err != nil {
+		return
+	}
 
 	err = host.verifyNoStartSectionOnDeploy(codeDeployInput.ContractCode)
 	if err != nil {
@@ -837,6 +971,30 @@ func (host *vmHost) verifyNoStartSectionOnDeploy(contractCode []byte) error {
 	return err
 }
 
+// verifyCodeSize rejects code that would not fit a state trie leaf, before it is compiled. With
+// allowUnchangedCode, an upgrade keeping the current code passes, so a contract deployed oversized
+// before the fork can still change its metadata.
+func (host *vmHost) verifyCodeSize(input vmhost.CodeDeployInput, allowUnchangedCode bool) error {
+	if !host.ForkController().FixAuditChangesV7() || uint64(len(input.ContractCode)) <= common.MaxLeafSize {
+		return nil
+	}
+
+	if allowUnchangedCode {
+		// compares the code rather than the hash, because GetCodeHash would miss code staged in this tx
+		currentCode, err := host.Blockchain().GetCode(input.ContractAddress)
+		if err != nil && !errors.Is(err, vmhost.ErrContractNotFound) {
+			log.Trace("verifyCodeSize/GetCode", "err", err)
+			return err
+		}
+		if bytes.Equal(input.ContractCode, currentCode) {
+			return nil
+		}
+	}
+
+	log.Trace("verifyCodeSize", "err", vmhost.ErrContractCodeTooLarge, "len(code)", len(input.ContractCode))
+	return vmhost.ErrContractCodeTooLarge
+}
+
 func (host *vmHost) checkUpgradePermission(vmInput *vmcommon.ContractCallInput) error {
 	contract, err := host.Blockchain().GetUserAccount(vmInput.RecipientAddr)
 	if err != nil {
@@ -889,6 +1047,12 @@ func (host *vmHost) executeUpgrade(input *vmcommon.ContractCallInput) error {
 	err = metering.DeductInitialGasForIndirectDeployment(codeDeployInput)
 	if err != nil {
 		output.SetReturnCode(vmcommon.VMOutOfGas)
+		return err
+	}
+
+	// same ordering as performCodeDeployment
+	err = host.verifyCodeSize(codeDeployInput, true)
+	if err != nil {
 		return err
 	}
 
@@ -1159,9 +1323,13 @@ func (host *vmHost) callBuiltinFunction(input *vmcommon.ContractCallInput) (*vmc
 
 		parsedTransfer, err = host.kdaTransferParser.ParseKDATransfers(input.RecipientAddr, input.Arguments)
 		if err != nil {
+			metering.UseGas(input.GasProvided)
 			return nil, nil, err
 		}
 
+		// From FixAuditChangesV7 the usage counter in ProcessBuiltInFunction counts the pending
+		// entries of input.KDATransfers and no longer parses Arguments, so the parsed transfers must
+		// be appended here, before the hook.
 		input.KDATransfers = append(input.KDATransfers, parsedTransfer.KDATransfers...)
 
 		// A transfer already flagged executed here was settled to input.RecipientAddr as it stands
@@ -1178,6 +1346,13 @@ func (host *vmHost) callBuiltinFunction(input *vmcommon.ContractCallInput) (*vmc
 			log.Trace("callBuiltinFunction skip transfers settled to another recipient",
 				"settledTo", input.RecipientAddr, "recipient", parsedTransfer.RcvAddr,
 				"carried", len(transfersOwedToRecipient), "of", len(input.KDATransfers))
+		}
+
+		// A zero-value transfer is settled without moving anything, whatever asset id or nonce it
+		// names, so from FixAuditChangesV6 it is not the recipient's call value either (KLC-2830).
+		// The helper returns a new slice: transfersOwedToRecipient may still alias input.KDATransfers.
+		if host.ForkController().FixAuditChangesV6() {
+			transfersOwedToRecipient = vmhost.WithoutZeroValueTransfers(transfersOwedToRecipient)
 		}
 
 		// recipient may be updated by the parser

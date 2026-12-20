@@ -29,6 +29,7 @@ import (
 	"github.com/klever-io/klever-go/network/api/middleware"
 	"github.com/klever-io/klever-go/network/api/models"
 	"github.com/klever-io/klever-go/network/api/node"
+	"github.com/klever-io/klever-go/network/api/proof"
 	transactionAPI "github.com/klever-io/klever-go/network/api/transaction"
 	"github.com/klever-io/klever-go/network/api/validator"
 	"github.com/klever-io/klever-go/node/heartbeat/data"
@@ -49,6 +50,7 @@ const DefaultRestPortOff = "off"
 
 var _ = address.FacadeHandler(&nodeFacade{})
 var _ = node.FacadeHandler(&nodeFacade{})
+var _ = proof.FacadeHandler(&nodeFacade{})
 var _ = transactionAPI.FacadeHandler(&nodeFacade{})
 var _ = validator.FacadeHandler(&nodeFacade{})
 
@@ -415,6 +417,36 @@ func (nf *nodeFacade) WSMaxAddressesPerClient() uint32 {
 	return nf.wsAntifloodConfig.WebSocketMaxAddressesPerClient
 }
 
+// WSMaxAddressesPerIP returns the per-source-IP address budget for /subscribe (0 = built-in
+// default).
+func (nf *nodeFacade) WSMaxAddressesPerIP() uint32 {
+	return nf.wsAntifloodConfig.WebSocketMaxAddressesPerIP
+}
+
+// WSMaxTotalAddresses returns the node-wide address budget for /subscribe (0 = built-in
+// default).
+func (nf *nodeFacade) WSMaxTotalAddresses() uint32 {
+	return nf.wsAntifloodConfig.WebSocketMaxTotalAddresses
+}
+
+// WSMaxAddressesPerIPv6Prefix48 returns the IPv6 /48 address budget for /subscribe (0 = built-in
+// default).
+func (nf *nodeFacade) WSMaxAddressesPerIPv6Prefix48() uint32 {
+	return nf.wsAntifloodConfig.WebSocketMaxAddressesPerIPv6Prefix48
+}
+
+// WSSubscribeRatePerSec returns the per-connection subscribe/unsubscribe rate for /subscribe
+// (0 = built-in default).
+func (nf *nodeFacade) WSSubscribeRatePerSec() uint32 {
+	return nf.wsAntifloodConfig.WebSocketSubscribeRatePerSec
+}
+
+// WSSubscribeBurst returns the per-connection subscribe/unsubscribe burst for /subscribe
+// (0 = built-in default).
+func (nf *nodeFacade) WSSubscribeBurst() uint32 {
+	return nf.wsAntifloodConfig.WebSocketSubscribeBurst
+}
+
 // WSPostWorkers returns the cap on concurrent postWSConnection mirror requests
 // (0 = built-in default).
 func (nf *nodeFacade) WSPostWorkers() uint32 {
@@ -444,6 +476,11 @@ func (nf *nodeFacade) GetBlockByHash(hash string, withTxs bool) (*dataAPI.Block,
 // GetBlockByNonce returns the block for a given nonce
 func (nf *nodeFacade) GetBlockByNonce(nonce uint64, withTxs bool) (*dataAPI.Block, error) {
 	return nf.node.GetBlockByNonce(nonce, withTxs)
+}
+
+// GetEpochStartCheckpoint returns the start in epoch checkpoint of the given epoch
+func (nf *nodeFacade) GetEpochStartCheckpoint(epoch uint32) (*dataAPI.EpochStartCheckpoint, error) {
+	return nf.node.GetEpochStartCheckpoint(epoch)
 }
 
 /****************
@@ -504,6 +541,21 @@ func (nf *nodeFacade) GetAccount(address string) (state.UserAccountHandler, erro
 	return nf.node.GetAccount(address)
 }
 
+// GetProof returns a Merkle proof of the account under the current state root.
+func (nf *nodeFacade) GetProof(address string) (*state.MerkleProof, error) {
+	return nf.node.GetProof(address)
+}
+
+// GetProofForRootHash returns a Merkle proof of the account under rootHash.
+func (nf *nodeFacade) GetProofForRootHash(rootHash []byte, address string) (*state.MerkleProof, error) {
+	return nf.node.GetProofForRootHash(rootHash, address)
+}
+
+// VerifyProof reports whether proof shows the account included under rootHash.
+func (nf *nodeFacade) VerifyProof(rootHash []byte, address string, proof [][]byte) (bool, error) {
+	return nf.node.VerifyProof(rootHash, address, proof)
+}
+
 // GetNextNonce returns account next nonce
 func (nf *nodeFacade) GetNextNonce(address string) (*models.AccountNonceResponse, error) {
 	nonce, firstPendingNonce, txPending, err := nf.node.GetNextNonce(address)
@@ -547,6 +599,11 @@ func (nf *nodeFacade) GetAvailableClaim(address string, assetId string) (*models
 		AllStakingRewards: allStakingRewards,
 		Allowance:         allowance,
 	}, nil
+}
+
+// GetAvailableClaimList returns the rewards available for each of the given assets in an account
+func (nf *nodeFacade) GetAvailableClaimList(ctx context.Context, address string, assetIds []string) (map[string]*models.AvailableClaimResponse, map[string]error, error) {
+	return nf.node.GetAvailableClaimList(ctx, address, assetIds)
 }
 
 // GetAsset returns an assetResponse containing information

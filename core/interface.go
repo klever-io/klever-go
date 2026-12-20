@@ -45,7 +45,7 @@ type EpochSubscriberHandler interface {
 // Throttler can monitor the number of the currently running go routines
 type Throttler interface {
 	CanProcess() bool
-	StartProcessing()
+	TryStartProcessing() bool
 	EndProcessing()
 	IsInterfaceNil() bool
 }
@@ -88,6 +88,16 @@ type ForkController interface {
 	// notifier's current one, for callers that run before the notifier has been advanced
 	// to the header's epoch.
 	FixAuditChangesV5InEpoch(epoch uint32) bool
+	FixAuditChangesV6() bool
+	// FixAuditChangesV6InEpoch reports the gate for an explicit epoch instead of the
+	// notifier's current one, for callers that run before the notifier has been advanced
+	// to the header's epoch.
+	FixAuditChangesV6InEpoch(epoch uint32) bool
+	FixAuditChangesV7() bool
+	// FixAuditChangesV7InEpoch reports the gate for an explicit epoch instead of the
+	// notifier's current one, for callers that run before the notifier has been advanced
+	// to the header's epoch.
+	FixAuditChangesV7InEpoch(epoch uint32) bool
 	IsInterfaceNil() bool
 }
 

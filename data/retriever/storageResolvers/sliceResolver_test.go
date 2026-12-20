@@ -2,6 +2,7 @@ package storageResolvers
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/klever-io/klever-go/common/mock"
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/data/endProcess"
+	"github.com/klever-io/klever-go/storage"
 	"github.com/klever-io/klever-go/tools/check"
 	"github.com/stretchr/testify/assert"
 )
@@ -261,4 +263,35 @@ func TestSliceResolver_SendErroredShouldReturnErr(t *testing.T) {
 	assert.True(t, errors.Is(err, expectedErr))
 	assert.Equal(t, 1, numSendCalled)
 	assert.Equal(t, len(hashes), numGetCalled)
+}
+
+// A batch whose first miss is a failed read of the import source and whose last is a plain miss
+// still ends the import as failed.
+func TestSliceResolver_RequestDataFromHashArrayKeepsAnEarlierUnreadableSource(t *testing.T) {
+	t.Parallel()
+
+	errRead := fmt.Errorf("%w: Epoch_2/MiniBlocks: file missing", storage.ErrImportSourceUnreadable)
+	arg := createMockSliceResolverArg()
+	arg.Storage = &mock.StorerStub{
+		GetCalled: func(key []byte) ([]byte, error) {
+			if string(key) == "hash1" {
+				return nil, errRead
+			}
+
+			return nil, storage.ErrKeyNotFound
+		},
+	}
+	arg.ChanGracefullyClose = make(chan endProcess.ArgEndProcess, 1)
+	sr, _ := NewSliceResolver(arg)
+
+	err := sr.RequestDataFromHashArray([][]byte{[]byte("hash1"), []byte("hash2")}, 0)
+	assert.ErrorIs(t, err, storage.ErrImportSourceUnreadable)
+	assert.ErrorIs(t, err, storage.ErrKeyNotFound)
+
+	select {
+	case argClose := <-arg.ChanGracefullyClose:
+		assert.Equal(t, core.ImportFailed, argClose.Reason)
+	case <-time.After(timeout):
+		assert.Fail(t, "did not write on end chan")
+	}
 }

@@ -50,12 +50,14 @@ type HeaderHandler interface {
 	SetBurnedUnclaimed(burned int64)
 	GetStakingRewards() int64
 	GetReserved() []byte
+	GetHeaderUnknownFields() []byte
 	GetPrevEpochStartSlot() uint64
 
 	GetBlockHeader() interface{}
 	GetTxHashes() [][]byte
 	GetTxResults() []uint32
 	ComputeRootHash(hasher hashing.Hasher) ([]byte, error)
+	DropBlockLevelUnknownFields()
 
 	IsInterfaceNil() bool
 	Clone() HeaderHandler
@@ -145,6 +147,7 @@ type Trie interface {
 	RootHash() ([]byte, error)
 	Commit() error
 	Recreate(root []byte) (Trie, error)
+	RecreateFromMainDb(root []byte) (Trie, error)
 	String() string
 	ResetOldHashes() [][]byte
 	AppendToOldHashes([][]byte)
@@ -230,7 +233,7 @@ type ValidatorInfoHandler interface {
 // GoRoutineThrottler can monitor the number of the currently running go routines
 type GoRoutineThrottler interface {
 	CanProcess() bool
-	StartProcessing()
+	TryStartProcessing() bool
 	EndProcessing()
 	IsInterfaceNil() bool
 }

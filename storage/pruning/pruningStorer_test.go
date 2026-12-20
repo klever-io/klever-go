@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -181,6 +183,35 @@ func TestNewShardedPruningStorer_OkValsShouldWork(t *testing.T) {
 	assert.False(t, ps.IsInterfaceNil())
 }
 
+func TestNewPruningStorer_EpochFailingToInitShouldReleaseItsPersister(t *testing.T) {
+	t.Parallel()
+
+	epochPath := filepath.Join(t.TempDir(), "Epoch_0", "id")
+	errInit := errors.New("init failed")
+	args := getDefaultArgs()
+	args.PathManager = &mock.PathManagerStub{PathForEpochCalled: func(_ uint32, _ string) string {
+		return epochPath
+	}}
+	args.PersisterFactory = &mock.PersisterFactoryStub{
+		CreateCalled: func(path string) (storage.Persister, error) {
+			db, err := leveldb.NewSerialDB(path, 1, 20, 10)
+			if err != nil {
+				return nil, err
+			}
+
+			return &initFailingPersister{Persister: db, err: errInit}, nil
+		},
+	}
+
+	ps, err := pruning.NewPruningStorer(args)
+	require.ErrorIs(t, err, errInit)
+	require.Nil(t, ps)
+
+	db, err := leveldb.NewSerialDB(epochPath, 1, 20, 10)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+}
+
 func TestPruningStorer_PutAndGetShouldWork(t *testing.T) {
 	t.Parallel()
 
@@ -268,6 +299,76 @@ func TestPruningStorer_Put_ShouldPutInSpecifiedEpoch(t *testing.T) {
 	assert.Equal(t, testVal, res)
 }
 
+func TestPruningStorer_PutInEpoch_ShouldPutInTheGivenEpoch(t *testing.T) {
+	t.Parallel()
+
+	args := getDefaultArgs()
+	args.StartingEpoch = 1
+	persistersByPath := make(map[string]storage.Persister)
+	args.PersisterFactory = &mock.PersisterFactoryStub{
+		CreateCalled: func(path string) (storage.Persister, error) {
+			if _, ok := persistersByPath[path]; ok {
+				return persistersByPath[path], nil
+			}
+			newPers := memorydb.New()
+			persistersByPath[path] = newPers
+
+			return newPers, nil
+		},
+	}
+	ps, _ := pruning.NewPruningStorer(args)
+	ps.SetEpochForPutOperation(1)
+
+	testKey, testVal := []byte("key1"), []byte("val1")
+	err := ps.PutInEpoch(testKey, testVal, 0)
+	assert.Nil(t, err)
+
+	ps.ClearCache()
+
+	_, err = ps.GetFromEpoch(testKey, 1)
+	assert.NotNil(t, err)
+
+	res, err := ps.GetFromEpoch(testKey, 0)
+	assert.Nil(t, err)
+	assert.Equal(t, testVal, res)
+}
+
+func TestPruningStorer_PutInEpoch_PruningDisabledShouldPutInTheOnlyPersister(t *testing.T) {
+	t.Parallel()
+
+	args := getDefaultArgs()
+	args.PruningEnabled = false
+	persistersByPath := make(map[string]storage.Persister)
+	args.PersisterFactory = &mock.PersisterFactoryStub{
+		CreateCalled: func(path string) (storage.Persister, error) {
+			if _, ok := persistersByPath[path]; ok {
+				return persistersByPath[path], nil
+			}
+			newPers := memorydb.New()
+			persistersByPath[path] = newPers
+
+			return newPers, nil
+		},
+	}
+	ps, _ := pruning.NewPruningStorer(args)
+
+	epochs := []uint32{0, 1, 37}
+	testVal := []byte("val1")
+	for _, epoch := range epochs {
+		err := ps.PutInEpoch([]byte(fmt.Sprintf("key%d", epoch)), testVal, epoch)
+		assert.Nil(t, err)
+	}
+
+	ps.ClearCache()
+
+	assert.Equal(t, 1, len(persistersByPath))
+	for _, epoch := range epochs {
+		res, err := ps.Get([]byte(fmt.Sprintf("key%d", epoch)))
+		assert.Nil(t, err)
+		assert.Equal(t, testVal, res)
+	}
+}
+
 func TestPruningStorer_RemoveShouldWork(t *testing.T) {
 	t.Parallel()
 
@@ -291,6 +392,131 @@ func TestPruningStorer_RemoveShouldWork(t *testing.T) {
 	res, err = ps.Get(testKey)
 	assert.NotNil(t, err)
 	assert.Nil(t, res)
+}
+
+// Remove stops at the newest epoch; RemoveFromAllActivePersisters also clears the older one.
+func TestPruningStorer_RemoveFromAllActivePersistersClearsOlderEpochs(t *testing.T) {
+	t.Parallel()
+
+	args := getDefaultArgs()
+	ps, _ := pruning.NewPruningStorer(args)
+
+	testKey, testVal := []byte("key"), []byte("value")
+	require.Nil(t, ps.Put(testKey, testVal))
+	require.Nil(t, ps.ChangeEpochSimple(1))
+	require.Equal(t, []uint32{1, 0}, ps.GetActivePersistersEpochs())
+
+	require.Nil(t, ps.Remove(testKey))
+	res, err := ps.SearchFirst(testKey)
+	require.Nil(t, err, "Remove only reaches the newest epoch")
+	require.Equal(t, testVal, res)
+
+	require.Nil(t, ps.RemoveFromAllActivePersisters(testKey))
+	_, err = ps.SearchFirst(testKey)
+	require.ErrorIs(t, err, storage.ErrKeyNotFound)
+}
+
+// A Get racing the removal must not put the removed value back in the cache.
+func TestPruningStorer_RemoveFromAllActivePersistersRacingGet(t *testing.T) {
+	t.Parallel()
+
+	args := getDefaultArgs()
+	ps, _ := pruning.NewPruningStorer(args)
+
+	for i := 0; i < 2000; i++ {
+		testKey := []byte(fmt.Sprintf("key%d", i))
+		require.Nil(t, ps.Put(testKey, []byte("value")))
+		ps.ClearCache()
+
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_, _ = ps.Get(testKey)
+				}
+			}
+		}()
+
+		require.Nil(t, ps.RemoveFromAllActivePersisters(testKey))
+		close(stop)
+		<-done
+
+		_, err := ps.Get(testKey)
+		require.NotNil(t, err, "iteration %d: removed value came back from the cache", i)
+	}
+}
+
+// A rollback across an epoch boundary can leave the epoch a key was written in outside the
+// active window; RemoveFromEpoch still deletes it there, so it does not come back later.
+func TestPruningStorer_RemoveFromEpochOutsideTheActiveWindow(t *testing.T) {
+	t.Parallel()
+
+	newStorer := func(t *testing.T, numOfActivePersisters uint32) *pruning.PruningStorer {
+		// reopening a path returns the same db, as with a real one on disk
+		persistersByPath := make(map[string]storage.Persister)
+		args := getDefaultArgs()
+		args.DbPath = "Epoch_0"
+		args.PersisterFactory = &mock.PersisterFactoryStub{
+			CreateCalled: func(path string) (storage.Persister, error) {
+				if p, ok := persistersByPath[path]; ok {
+					return p, nil
+				}
+				p := memorydb.New()
+				persistersByPath[path] = p
+				return p, nil
+			},
+		}
+		args.NumOfActivePersisters = numOfActivePersisters
+		args.NumOfEpochsToKeep = 3
+
+		ps, err := pruning.NewPruningStorer(args)
+		require.Nil(t, err)
+		return ps
+	}
+	key, val := []byte("tx_hash"), []byte("log")
+
+	t.Run("epoch dropped from the window by a rollback", func(t *testing.T) {
+		t.Parallel()
+
+		ps := newStorer(t, 2)
+		require.Nil(t, ps.ChangeEpochSimple(1))
+		ps.SetEpochForPutOperation(1)
+		require.Nil(t, ps.Put(key, val))
+
+		// rolled back to an epoch-0 epoch-start block
+		require.Nil(t, ps.ChangeEpochWithExisting(0))
+		require.Equal(t, []uint32{0}, ps.GetActivePersistersEpochs())
+
+		require.Nil(t, ps.RemoveFromEpoch(key, 1))
+
+		require.Nil(t, ps.ChangeEpochSimple(1))
+		require.Equal(t, []uint32{1, 0}, ps.GetActivePersistersEpochs())
+		_, err := ps.SearchFirst(key)
+		require.ErrorIs(t, err, storage.ErrKeyNotFound)
+	})
+
+	t.Run("closed epoch persister", func(t *testing.T) {
+		t.Parallel()
+
+		ps := newStorer(t, 1)
+		require.Nil(t, ps.Put(key, val))
+		require.Nil(t, ps.ChangeEpochSimple(1))
+		require.Equal(t, []uint32{1}, ps.GetActivePersistersEpochs())
+		ps.ClearCache()
+		stored, err := ps.GetFromEpoch(key, 0)
+		require.Nil(t, err)
+		require.Equal(t, val, stored)
+
+		require.Nil(t, ps.RemoveFromEpoch(key, 0))
+
+		_, err = ps.GetFromEpoch(key, 0)
+		require.NotNil(t, err)
+	})
 }
 
 func TestPruningStorer_DestroyUnitShouldWork(t *testing.T) {
@@ -760,4 +986,294 @@ func TestDirectories(t *testing.T) {
 	}
 
 	_ = os.RemoveAll("user-directory")
+}
+
+// destroyCounter counts the DestroyClosed calls made on the persisters it wraps.
+type destroyCounter struct {
+	mut   sync.Mutex
+	count int
+}
+
+func (dc *destroyCounter) destroyed() int {
+	dc.mut.Lock()
+	defer dc.mut.Unlock()
+
+	return dc.count
+}
+
+type countingPersister struct {
+	storage.Persister
+	counter *destroyCounter
+}
+
+func (cp *countingPersister) DestroyClosed() error {
+	cp.counter.mut.Lock()
+	cp.counter.count++
+	cp.counter.mut.Unlock()
+
+	return cp.Persister.DestroyClosed()
+}
+
+type initFailingPersister struct {
+	storage.Persister
+	err error
+}
+
+func (ip *initFailingPersister) Init() error {
+	return ip.err
+}
+
+// newImportSourceStorerArgs mirrors the pruning storers import-db opens over the
+// import source: numOfActivePersisters forced equal to numOfEpochsToKeep, opened
+// at an epoch that already has older epochs on disk.
+func newImportSourceStorerArgs(cleanOldEpochsData bool, counter *destroyCounter) *pruning.StorerArgs {
+	args := getDefaultArgs()
+	args.CleanOldEpochsData = cleanOldEpochsData
+	args.StartingEpoch = 5
+	args.NumOfEpochsToKeep = 3
+	args.NumOfActivePersisters = 3
+	args.PersisterFactory = &mock.PersisterFactoryStub{
+		CreateCalled: func(path string) (storage.Persister, error) {
+			return &countingPersister{Persister: memorydb.New(), counter: counter}, nil
+		},
+	}
+
+	return args
+}
+
+func TestPruningStorer_ChangeEpochPastTheCurrentOneDestroysOldEpochsWhenCleaningIsOn(t *testing.T) {
+	t.Parallel()
+
+	counter := &destroyCounter{}
+	ps, err := pruning.NewPruningStorer(newImportSourceStorerArgs(true, counter))
+	require.NoError(t, err)
+
+	// epochs 3..5 are open; each epoch pushed past the current one destroys the oldest kept epoch
+	require.NoError(t, ps.ChangeEpochSimple(6))
+	require.Equal(t, 1, counter.destroyed(), "epoch 3 is destroyed when epoch 6 opens")
+
+	require.NoError(t, ps.ChangeEpochSimple(7))
+	require.Equal(t, 2, counter.destroyed(), "epoch 4 is destroyed when epoch 7 opens")
+}
+
+func TestPruningStorer_ChangeEpochPastTheCurrentOneDestroysNothingWhenCleaningIsOff(t *testing.T) {
+	t.Parallel()
+
+	counter := &destroyCounter{}
+	ps, err := pruning.NewPruningStorer(newImportSourceStorerArgs(false, counter))
+	require.NoError(t, err)
+
+	require.NoError(t, ps.ChangeEpochSimple(6))
+	require.NoError(t, ps.ChangeEpochSimple(7))
+
+	require.Zero(t, counter.destroyed(), "with cleaning off, no epoch of the import source may be destroyed")
+}
+
+// closeTrackingPersister records whether it was closed or destroyed.
+type closeTrackingPersister struct {
+	storage.Persister
+	mut       sync.Mutex
+	closed    bool
+	destroyed bool
+}
+
+func (ctp *closeTrackingPersister) Close() error {
+	ctp.mut.Lock()
+	ctp.closed = true
+	ctp.mut.Unlock()
+
+	return ctp.Persister.Close()
+}
+
+func (ctp *closeTrackingPersister) Destroy() error {
+	ctp.mut.Lock()
+	ctp.destroyed = true
+	ctp.mut.Unlock()
+
+	return ctp.Persister.Destroy()
+}
+
+func (ctp *closeTrackingPersister) DestroyClosed() error {
+	ctp.mut.Lock()
+	ctp.destroyed = true
+	ctp.mut.Unlock()
+
+	return ctp.Persister.DestroyClosed()
+}
+
+// When an older epoch fails to open, the epochs a storer had already opened
+// are closed, not left open and not destroyed: a storer that is never built
+// holds no database open, and over the import source every epoch stays on disk.
+func TestPruningStorer_FailedEpochOpenClosesTheEpochsAlreadyOpened(t *testing.T) {
+	t.Parallel()
+
+	errOpen := errors.New("damaged epoch")
+	opened := make([]*closeTrackingPersister, 0)
+
+	args := getDefaultArgs()
+	args.StartingEpoch = 5
+	args.NumOfEpochsToKeep = 3
+	args.NumOfActivePersisters = 3
+	args.PersisterFactory = &mock.PersisterFactoryStub{
+		CreateCalled: func(path string) (storage.Persister, error) {
+			// epochs open from the newest down: 5 and 4 open, 3 fails
+			if len(opened) == 2 {
+				return nil, errOpen
+			}
+			persister := &closeTrackingPersister{Persister: memorydb.New()}
+			opened = append(opened, persister)
+
+			return persister, nil
+		},
+	}
+
+	ps, err := pruning.NewPruningStorer(args)
+	require.Nil(t, ps)
+	require.ErrorIs(t, err, errOpen)
+
+	require.Len(t, opened, 2)
+	for _, persister := range opened {
+		require.True(t, persister.closed, "an epoch opened before the failure is left open")
+		require.False(t, persister.destroyed, "an epoch opened before the failure is destroyed")
+	}
+}
+
+// When the bloom filter cannot be built after the epochs were opened, they are
+// closed, with pruning on (epochs kept by epoch) and off (one persister).
+func TestPruningStorer_FailedBloomFilterClosesTheEpochsAlreadyOpened(t *testing.T) {
+	t.Parallel()
+
+	for _, pruningEnabled := range []bool{true, false} {
+		opened := make([]*closeTrackingPersister, 0)
+
+		args := getDefaultArgs()
+		args.PruningEnabled = pruningEnabled
+		args.StartingEpoch = 5
+		args.NumOfEpochsToKeep = 3
+		args.NumOfActivePersisters = 2
+		args.BloomFilterConf = storageUnit.BloomConfig{Size: 2048, HashFunc: []storageUnit.HasherType{"not a hasher"}}
+		args.PersisterFactory = &mock.PersisterFactoryStub{
+			CreateCalled: func(path string) (storage.Persister, error) {
+				persister := &closeTrackingPersister{Persister: memorydb.New()}
+				opened = append(opened, persister)
+
+				return persister, nil
+			},
+		}
+
+		ps, err := pruning.NewPruningStorer(args)
+		require.Nil(t, ps)
+		require.Error(t, err)
+
+		require.NotEmpty(t, opened)
+		for _, persister := range opened {
+			require.True(t, persister.closed, "pruning enabled %v: an epoch opened before the failure is left open", pruningEnabled)
+			require.False(t, persister.destroyed, "pruning enabled %v: an epoch opened before the failure is destroyed", pruningEnabled)
+		}
+	}
+}
+
+// newStorerFailingLaterOpens returns a storer whose epoch opens fail with errOpen once it is built
+func newStorerFailingLaterOpens(t *testing.T, errOpen error) *pruning.PruningStorer {
+	t.Helper()
+
+	failOpens := false
+	args := getDefaultArgs()
+	args.PersisterFactory = &mock.PersisterFactoryStub{
+		CreateCalled: func(path string) (storage.Persister, error) {
+			if failOpens {
+				return nil, errOpen
+			}
+
+			return memorydb.New(), nil
+		},
+	}
+
+	ps, err := pruning.NewPruningStorer(args)
+	require.NoError(t, err)
+	failOpens = true
+
+	return ps
+}
+
+// An import source epoch that is on disk but cannot be opened when the epoch changes is reported by
+// every later miss, so the import stops as failed instead of looking like the end of the data.
+func TestPruningStorer_UnreadableImportSourceEpochIsReportedByMisses(t *testing.T) {
+	t.Parallel()
+
+	errUnreadable := fmt.Errorf("%w: Epoch_1/id: damaged", storage.ErrImportSourceUnreadable)
+	ps := newStorerFailingLaterOpens(t, errUnreadable)
+	require.NoError(t, ps.Put([]byte("present"), []byte("value")))
+
+	require.ErrorIs(t, ps.ChangeEpochSimple(1), storage.ErrImportSourceUnreadable)
+
+	_, err := ps.SearchFirst([]byte("missing"))
+	require.ErrorIs(t, err, storage.ErrKeyNotFound)
+	require.ErrorIs(t, err, storage.ErrImportSourceUnreadable)
+	_, err = ps.Get([]byte("missing"))
+	require.ErrorIs(t, err, storage.ErrImportSourceUnreadable)
+
+	got, err := ps.SearchFirst([]byte("present"))
+	require.NoError(t, err, "a key that is found is still returned")
+	require.Equal(t, []byte("value"), got)
+	require.NoError(t, ps.Close())
+}
+
+// Any other failure to open an epoch keeps a miss a plain key-not-found.
+func TestPruningStorer_OtherEpochOpenFailureLeavesMissesUnchanged(t *testing.T) {
+	t.Parallel()
+
+	ps := newStorerFailingLaterOpens(t, errors.New("disk full"))
+	require.Error(t, ps.ChangeEpochSimple(1))
+
+	_, err := ps.SearchFirst([]byte("missing"))
+	require.ErrorIs(t, err, storage.ErrKeyNotFound)
+	require.NotErrorIs(t, err, storage.ErrImportSourceUnreadable)
+	_, err = ps.Get([]byte("missing"))
+	require.NotErrorIs(t, err, storage.ErrImportSourceUnreadable)
+	require.NoError(t, ps.Close())
+}
+
+// A read that fails on an open import source database is reported by a miss in every persister,
+// so the import stops as failed; a plain error from a persister is not.
+func TestPruningStorer_FailedSourceReadIsReportedByMisses(t *testing.T) {
+	t.Parallel()
+
+	errRead := fmt.Errorf("%w: Epoch_0/id: file missing", storage.ErrImportSourceUnreadable)
+	for _, tc := range []struct {
+		name       string
+		errGet     error
+		unreadable bool
+	}{
+		{name: "failed source read", errGet: errRead, unreadable: true},
+		{name: "other error", errGet: errors.New("closed")},
+	} {
+		args := getDefaultArgs()
+		args.PersisterFactory = &mock.PersisterFactoryStub{
+			CreateCalled: func(path string) (storage.Persister, error) {
+				return &failingGetPersister{Persister: memorydb.New(), errGet: tc.errGet}, nil
+			},
+		}
+		ps, err := pruning.NewPruningStorer(args)
+		require.NoError(t, err)
+
+		_, errSearch := ps.SearchFirst([]byte("key"))
+		require.ErrorIs(t, errSearch, storage.ErrKeyNotFound, tc.name)
+		_, errGet := ps.Get([]byte("key"))
+		_, errFromEpoch := ps.GetFromEpoch([]byte("key"), 0)
+		for _, errLookup := range []error{errSearch, errGet, errFromEpoch} {
+			require.Equal(t, tc.unreadable, errors.Is(errLookup, storage.ErrImportSourceUnreadable), "%s: %v", tc.name, errLookup)
+		}
+		require.NoError(t, ps.Close())
+	}
+}
+
+// failingGetPersister fails every Get with errGet.
+type failingGetPersister struct {
+	storage.Persister
+	errGet error
+}
+
+func (fgp *failingGetPersister) Get(_ []byte) ([]byte, error) {
+	return nil, fgp.errGet
 }

@@ -2,6 +2,7 @@ package coordinator_test
 
 import (
 	"bytes"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -26,6 +27,7 @@ import (
 	"github.com/klever-io/klever-go/storage/storageUnit"
 	"github.com/klever-io/klever-go/vmcommon"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const MaxGasLimitPerBlock = uint64(100000)
@@ -371,6 +373,52 @@ func TestTransactionCoordinator_CreateBlockStarted(t *testing.T) {
 	assert.Equal(t, 0, len(txs))
 }
 
+// A rejected candidate's logs are dropped by the next CreateBlockStarted, so only the
+// committed block's logs are persisted.
+func TestTransactionCoordinator_SaveLogsToStorageOnlyPersistsCommittedBlock(t *testing.T) {
+	t.Parallel()
+
+	stored := make([]string, 0)
+	txLogsProcessor, _ := transactionLog.NewTxLogProcessor(transactionLog.ArgTxLogProcessor{
+		Storer: &commonMock.StorerStub{
+			PutCalled: func(key, data []byte) error {
+				stored = append(stored, string(key))
+				return nil
+			},
+		},
+		Marshalizer:          &commonMock.MarshalizerMock{},
+		SaveInStorageEnabled: true,
+	})
+
+	tc, err := coordinator.NewTransactionCoordinator(
+		&commonMock.HasherMock{},
+		&commonMock.MarshalizerMock{},
+		&commonMock.AccountsStub{},
+		&commonMock.AccountsStub{},
+		&commonMock.RequestHandlerStub{},
+		&commonMock.PreProcessorMock{},
+		&commonMock.FeeAccumulatorStub{},
+		&commonMock.FeeHandlerStub{},
+		txLogsProcessor,
+		newForkController(),
+		&commonMock.SCProcessorMock{},
+	)
+	require.Nil(t, err)
+
+	logs := []*vmcommon.LogEntry{{Address: []byte("addr")}}
+	tc.CreateBlockStarted()
+	// candidate A executes an SC tx and is rejected
+	require.Nil(t, txLogsProcessor.SaveLog([]byte("txA"), nil, &transaction.SmartContract{}, 0, logs))
+
+	tc.CreateBlockStarted()
+	// candidate B executes an SC tx and is committed
+	require.Nil(t, txLogsProcessor.SaveLog([]byte("txB"), nil, &transaction.SmartContract{}, 0, logs))
+	require.Empty(t, stored)
+
+	require.Nil(t, tc.SaveLogsToStorage())
+	require.Equal(t, []string{"txB"}, stored)
+}
+
 func TestTransactionCoordinator_CreateMarshalizedDataNilBody(t *testing.T) {
 	t.Parallel()
 
@@ -584,6 +632,56 @@ func TestTransactionCoordinator_RestoreBlockDataFromStorage(t *testing.T) {
 	nrTxs, err = tc.RestoreBlockDataFromStorage(body)
 	assert.Equal(t, 1, nrTxs)
 	assert.Nil(t, err)
+}
+
+// KLC-2978: restoring a rolled-back block into the pools deletes its stored logs, even when
+// the tx restore fails.
+func TestTransactionCoordinator_RestoreBlockDataFromStorageRemovesTheBlockLogs(t *testing.T) {
+	t.Parallel()
+
+	cache, err := storageUnit.NewCache(storageUnit.CacheConfig{Type: storageUnit.LRUCache, Capacity: 10, Shards: 1})
+	require.Nil(t, err)
+	logsStorer, err := storageUnit.NewStorageUnit(cache, memorydb.New())
+	require.Nil(t, err)
+	txLogs, err := transactionLog.NewTxLogProcessor(transactionLog.ArgTxLogProcessor{
+		Storer:               logsStorer,
+		Marshalizer:          &commonMock.MarshalizerMock{},
+		SaveInStorageEnabled: true,
+	})
+	require.Nil(t, err)
+
+	errRestore := errors.New("tx missing from storage")
+	tc, err := coordinator.NewTransactionCoordinator(
+		&commonMock.HasherMock{},
+		&commonMock.MarshalizerMock{},
+		&commonMock.AccountsStub{},
+		&commonMock.AccountsStub{},
+		&commonMock.RequestHandlerStub{},
+		&commonMock.PreProcessorMock{
+			RestoreBlockDataIntoPoolsCalled: func(_ *block.Block) (int, error) {
+				return 0, errRestore
+			},
+		},
+		&commonMock.FeeAccumulatorStub{},
+		&commonMock.FeeHandlerStub{},
+		txLogs,
+		newForkController(),
+		&commonMock.SCProcessorMock{},
+	)
+	require.Nil(t, err)
+
+	txHash := []byte("tx_hash1")
+	logs := []*vmcommon.LogEntry{{Identifier: []byte("event"), Address: []byte("sc")}}
+	require.Nil(t, txLogs.SaveLog(txHash, []byte("sender"), &transaction.SmartContract{Address: []byte("sc")}, 0, logs))
+	require.Nil(t, txLogs.SaveLogsToStorage())
+	_, err = logsStorer.Get(txHash)
+	require.Nil(t, err)
+
+	_, err = tc.RestoreBlockDataFromStorage(&block.Block{Header: &block.BlockHeader{Epoch: 1}, TxHashes: [][]byte{txHash}})
+	require.Equal(t, errRestore, err)
+
+	_, err = logsStorer.Get(txHash)
+	require.NotNil(t, err)
 }
 
 func TestTransactionCoordinator_RemoveTxsFromPool(t *testing.T) {
@@ -926,7 +1024,8 @@ func TestShardProcessor_ProcessBlockInvalidFees_ShouldFail(t *testing.T) {
 		}
 
 		processResult, err := tc.ProcessBlockTransactions(&body, haveTime, false)
-		assert.Equal(t, process.ErrInvalidTXFees, err)
+		assert.ErrorIs(t, err, process.ErrInvalidTXFees)
+		assert.ErrorIs(t, err, process.ErrBlockExecutionNotMatchingHeader)
 		assert.Nil(t, processResult)
 	})
 
@@ -941,7 +1040,8 @@ func TestShardProcessor_ProcessBlockInvalidFees_ShouldFail(t *testing.T) {
 		}
 
 		processResult, err := tc.ProcessBlockTransactions(&body, haveTime, false)
-		assert.Equal(t, process.ErrInvalidKAppsFees, err)
+		assert.ErrorIs(t, err, process.ErrInvalidKAppsFees)
+		assert.ErrorIs(t, err, process.ErrBlockExecutionNotMatchingHeader)
 		assert.Nil(t, processResult)
 	})
 

@@ -17,14 +17,21 @@ type RateChange struct {
 	Validator uint32
 }
 
+// ElectionParams holds the epoch-start randomness and the election limits the end-of-epoch economics applies
+type ElectionParams struct {
+	Randomness     []byte
+	MinNodes       uint32
+	NodesToShuffle uint32
+}
+
 type ValidatorsKapp interface {
 	SetKAppController(controller KAppController) error
-	Register(tc *transaction.CreateValidatorContract) (transaction.Transaction_TXResultCode, error)
+	Register(sender []byte, tc *transaction.CreateValidatorContract) (transaction.Transaction_TXResultCode, error)
 	UpdateValidator(sender []byte, tc *transaction.ValidatorConfigContract) (transaction.Transaction_TXResultCode, error)
 	Delegate(sender []byte, blockTime int64, blockEpoch uint32, tc *transaction.DelegateContract) (transaction.Transaction_TXResultCode, [][]byte, error)
 	Undelegate(blockEpoch uint32, validator []byte, sender []byte, tc *transaction.UndelegateContract) (transaction.Transaction_TXResultCode, error)
 	Unjail(sender []byte, tc *transaction.UnjailContract) (transaction.Transaction_TXResultCode, error)
-	ProcessEconomicsEndOfEpoch(currentEpoch uint32, validatorInfos []*state.ValidatorInfo) error
+	ProcessEconomicsEndOfEpoch(currentEpoch uint32, validatorInfos []*state.ValidatorInfo, election ElectionParams) error
 	SaveUpdatesForNodesMap(nodeOwners [][]byte, peerType string) (bool, error)
 	GetValidatorsInfo(validators [][]byte) ([]ValidatorAccountInfoHandler, error)
 	DecreaseTempRating(validator []byte, isProposer bool) error
@@ -78,6 +85,8 @@ type KDAFeesPoolKapp interface {
 	Compute(klvAmount int64, info data.KDAFeeHandler) (int64, error)
 	ComputeUncached(klvAmount int64, info data.KDAFeeHandler) (int64, error)
 	Swap(sender state.UserAccountHandler, klvAmount int64, info data.KDAFeeHandler) error
+	SwapBandwidthFee(sender state.UserAccountHandler, bandwidthFee int64, totalFee int64, info data.KDAFeeHandler) error
+	SwapKAppFee(sender state.UserAccountHandler, bandwidthFee int64, kappFee int64, info data.KDAFeeHandler) error
 	Validate(senderAddress []byte, klvFee int64, info data.KDAFeeHandler) error
 	ChangePoolOwner(poolID []byte, sender []byte, newOwner []byte) (transaction.Transaction_TXResultCode, error)
 	GetPoolOwner(assetID []byte) ([]byte, error)
@@ -103,6 +112,8 @@ type AccountsKapp interface {
 	SetAccountsCacher(cacher state.AccountsCacher) error
 	GetAccountsCacher() state.AccountsCacher
 	Transfer(cType transaction.TXContract_ContractType, sender []byte, tc *transaction.TransferContract) (transaction.Transaction_TXResultCode, error)
+	TransferBatch(cType transaction.TXContract_ContractType, sender []byte, tcs []*transaction.TransferContract) (transaction.Transaction_TXResultCode, error)
+	ValidateTransfers(cType transaction.TXContract_ContractType, sender []byte, tcs []*transaction.TransferContract) (transaction.Transaction_TXResultCode, error)
 	Freeze(sender []byte, tc *transaction.FreezeContract) (transaction.Transaction_TXResultCode, error)
 	Unfreeze(sender []byte, tc *transaction.UnfreezeContract) (transaction.Transaction_TXResultCode, error)
 	Delegate(sender []byte, tc *transaction.DelegateContract) (transaction.Transaction_TXResultCode, error)
@@ -183,6 +194,9 @@ type ProposalKapp interface {
 	GetAccountProposalVotes(proposalKapp state.KAppAccountHandler, encodedAddr string) ([]ProposalVoteIndexEntry, error)
 	SetAccountProposalVotes(proposalKapp state.KAppAccountHandler, encodedAddr string, entries []ProposalVoteIndexEntry) error
 	PreForkVoteIDBound(proposalKapp state.KAppAccountHandler, controller *kapps.ProposalController) (uint64, error)
+	GetVoter(proposalKapp state.KAppAccountHandler, proposal *kapps.ProposalData, proposalID uint64, encodedAddr string) (*kapps.ProposalData_VoteDetail, error)
+	SetVoter(proposalKapp state.KAppAccountHandler, proposal *kapps.ProposalData, proposalID uint64, encodedAddr string, detail *kapps.ProposalData_VoteDetail) error
+	RemoveVoter(proposalKapp state.KAppAccountHandler, proposal *kapps.ProposalData, proposalID uint64, encodedAddr string) error
 	IsInterfaceNil() bool
 }
 
@@ -238,6 +252,8 @@ type KappContext interface {
 	IsScSimulation() bool
 	SetExecutionTime(duration time.Duration)
 	GetExecutionTime() time.Duration
+	// NextIDIndex returns the index of the next id derived in this transaction and advances it
+	NextIDIndex() uint64
 }
 
 // SystemReceiptTypeStart marks the beginning of system receipt types (Debug, Warning, Error)

@@ -114,6 +114,15 @@ var ErrNilBlockPool = errors.New("nil block pool")
 // ErrNilTxHash signals that an operation has been attempted with a nil hash
 var ErrNilTxHash = errors.New("nil transaction hash")
 
+// ErrInvalidTxHashLength signals that a transaction hash does not have the hasher size
+var ErrInvalidTxHashLength = errors.New("invalid transaction hash length")
+
+// ErrBlockBodyNotMatchingHeader signals that a block's transaction list does not match its signed header
+var ErrBlockBodyNotMatchingHeader = errors.New("block body does not match header")
+
+// ErrBlockExecutionNotMatchingHeader signals that executing a block did not reproduce the fees or state roots in its signed header
+var ErrBlockExecutionNotMatchingHeader = errors.New("block execution does not match header")
+
 // ErrInvalidRcvAddr signals that an invalid receiver address was provided
 var ErrInvalidRcvAddr = errors.New("invalid receiver address")
 
@@ -146,6 +155,9 @@ var ErrNilPubKeysBitmap = errors.New("nil public keys bitmap")
 
 // ErrNotEnoughValidBlocksInStorage signals that bootstrap from storage failed due to not enough valid blocks stored
 var ErrNotEnoughValidBlocksInStorage = errors.New("not enough valid blocks to start from storage")
+
+// ErrCannotFallBackToGenesis signals that stored blocks cannot be loaded and a node whose start epoch is above 0 cannot resync from genesis
+var ErrCannotFallBackToGenesis = errors.New("stored blocks cannot be loaded and a node whose start epoch is above 0 cannot fall back to genesis")
 
 // ErrNilSlotManager -
 var ErrNilSlotManager = errors.New("nil slot manager")
@@ -213,6 +225,9 @@ var ErrAccountStateDirty = errors.New("accountState was dirty before starting to
 // ErrRootStateDoesNotMatch signals that root state does not match
 var ErrRootStateDoesNotMatch = errors.New("root state does not match")
 
+// ErrStateNotAvailable signals that the state of a block is no longer available in storage
+var ErrStateNotAvailable = errors.New("state not available for block")
+
 // ErrTxRootHashDoesNotMatch signals that tx root hash does not match
 var ErrTxRootHashDoesNotMatch = errors.New("tx root hash does not match")
 
@@ -253,6 +268,15 @@ var ErrNilTransactionVersionChecker = errors.New("nil transaction version checke
 var ErrNilForkController = errors.New("nil fork controller")
 
 var ErrStoreProtectedKey = errors.New("cannot persist storage update to protected key")
+
+// ErrStorageKeyTooLong signals a storage update whose key exceeds common.MaxStorageKeyLength
+var ErrStorageKeyTooLong = errors.New("cannot persist storage update with a key longer than the maximum storage key length")
+
+// ErrInvalidOutputAccountAddressLength signals a VM output account whose address length is not the public key length
+var ErrInvalidOutputAccountAddressLength = errors.New("cannot persist output account with an invalid address length")
+
+// ErrContractCodeTooLarge signals a deployed or upgraded contract code longer than common.MaxLeafSize
+var ErrContractCodeTooLarge = errors.New("cannot persist contract code larger than the maximum leaf size")
 
 // ErrNilAddressContainer signals that an operation has been attempted to or with a nil AddressContainer implementation
 var ErrNilAddressContainer = errors.New("nil AddressContainer")
@@ -439,6 +463,9 @@ var ErrNilFallbackHeaderValidator = errors.New("nil fallback header validator")
 
 // ErrReservedFieldNotSupportedYet signals that reserved field is not empty
 var ErrReservedFieldNotSupportedYet = errors.New("reserved field not supported yet")
+
+// ErrHeaderUnknownFields signals that the header carries fields the node does not recognise
+var ErrHeaderUnknownFields = errors.New("header carries unknown fields")
 
 // ErrBlockProposerSignatureMissing signals that block proposer signature is missing from the block aggregated sig
 var ErrBlockProposerSignatureMissing = errors.New("block proposer signature is missing")
@@ -648,6 +675,9 @@ var ErrSystemBusy = errors.New("system busy")
 // ErrInvalidMaxGasLimitPerTx signals that an invalid max gas limit per tx has been read from config file
 var ErrInvalidMaxGasLimitPerTx = errors.New("invalid max gas limit per tx")
 
+// ErrMaxGasLimitPerBlockExceeded signals that a transaction does not fit the block gas limit
+var ErrMaxGasLimitPerBlockExceeded = errors.New("max gas limit per block exceeded")
+
 // ErrInvalidNonceRequest signals that invalid nonce was requested
 var ErrInvalidNonceRequest = errors.New("invalid nonce request")
 
@@ -714,8 +744,14 @@ var ErrInvalidVMType = errors.New("invalid VM type")
 // ErrSmartContractDeploymentIsDisabled signals that smart contract deployment was disabled
 var ErrSmartContractDeploymentIsDisabled = errors.New("smart Contract deployment is disabled")
 
-// ErrUpgradeNotAllowed signals that upgrade is not allowed
-var ErrUpgradeNotAllowed = errors.New("upgrade is allowed only for owner")
+// ErrUpgradeContractNotFound signals that an upgrade targeted an account that is not a contract
+var ErrUpgradeContractNotFound = errors.New("contract not found for upgrade")
+
+// ErrUpgradeContractNotUpgradeable signals that the contract was deployed without the upgradeable flag
+var ErrUpgradeContractNotUpgradeable = errors.New("contract is not upgradeable")
+
+// ErrUpgradeCallerNotOwner signals that the upgrade caller is not the contract owner
+var ErrUpgradeCallerNotOwner = errors.New("upgrade caller is not the contract owner")
 
 // ErrEmptyConsensusGroup is raised when an operation is attempted with an empty consensus group
 var ErrEmptyConsensusGroup = errors.New("consensusGroup is empty")
@@ -734,6 +770,9 @@ var ErrNilAllowExternalQueriesChan = errors.New("nil channel for signaling the a
 
 // ErrQueriesNotAllowedYet signals that the node is not ready yet to process VM Queries
 var ErrQueriesNotAllowedYet = errors.New("node is not ready yet to process VM Queries")
+
+// ErrQueryServiceBusy signals that a VM query waited too long for its query VM and was refused
+var ErrQueryServiceBusy = errors.New("VM query service is busy, try again later")
 
 // ErrNilKDATransferParser signals that a nil KDA transfer parser has been provided
 var ErrNilKDATransferParser = errors.New("nil kda transfer parser")

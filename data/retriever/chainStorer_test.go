@@ -214,3 +214,37 @@ func TestCloseAll_Ok(t *testing.T) {
 	err := b.CloseAll()
 	require.Nil(t, err)
 }
+
+func TestUnitType_StringVals(t *testing.T) {
+	t.Parallel()
+
+	tcs := []struct {
+		u retriever.UnitType
+		s string
+	}{
+		{retriever.TransactionUnit, "TransactionUnit"},
+		{retriever.BlockUnit, "BlockUnit"},
+		{retriever.HdrNonceHashDataUnit, "HdrNonceHashDataUnit"},
+		{retriever.HeartbeatUnit, "HeartbeatUnit"},
+		{retriever.BootstrapUnit, "BootstrapUnit"},
+		{retriever.StatusMetricsUnit, "StatusMetricsUnit"},
+		{retriever.TxLogsUnit, "TxLogsUnit"},
+		{retriever.EpochByHashUnit, "EpochByHashUnit"},
+		{retriever.BlockHashByTxHashUnit, "BlockHashByTxHashUnit"},
+		{retriever.BlocksMetadataUnit, "BlocksMetadataUnit"},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.s, func(t *testing.T) {
+			assert.Equal(t, tc.s, tc.u.String())
+		})
+	}
+}
+
+func TestUnitType_UnknownType(t *testing.T) {
+	t.Parallel()
+
+	var unit retriever.UnitType = 10
+
+	assert.Equal(t, "unknown type 10", unit.String())
+}

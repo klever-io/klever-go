@@ -1,20 +1,29 @@
 p2p:
   node:
     port: 37373-38383
-    seed:
-    # legacySeed enables the frozen Go 1.18 PRNG for deterministic peer ID generation.
-    # Set to true only for nodes with p2p.node.seed configured that need to preserve
-    # their original peer ID from builds compiled with Go 1.18.
-    legacySeed: false
     maximumExpectedPeerCount: 0
     thresholdMinConnectedPeers: 0
     broadcastIP:
   kadDhtPeerDiscovery:
     enabled: true
+    #available options:
+    #  `continuous` connects to the first seednode of initialPeerList that answers and goes back to the
+    #              seednodes only when the node falls below thresholdMinConnectedPeers
+    #  `optimized` keeps up to maxSeeders seednodes of initialPeerList connected and protected from
+    #              connection trimming, topping them up every 5 minutes (every refreshIntervalInSec
+    #              while connected to none). Requires sharding type `NilListSharder`, and refuses to
+    #              start on a malformed initialPeerList entry or one naming this node; `continuous`
+    #              skips those entries instead
+    type: continuous
+    # how many seednodes the `optimized` discoverer keeps connected (0 = all of them)
+    maxSeeders: 2
     refreshIntervalInSec: 10
     protocolID: /klv/kad/0.0.1
-    initialPeerList:
-      - /ip4/127.0.0.1/tcp/37373/p2p/16Uiu2HAmLnwsbHvKiBrxKF1d4Zr1KCqfQ115C4FmarTuvsVWubAz
+    # Seednode addresses in the form /ip4/<ip>/tcp/<port>/p2p/<peerID>. For a local seednode
+    # (`make seednode`), copy the peer ID it logs on startup (also the label of its
+    # ./config/p2pKey.pem), e.g. /ip4/127.0.0.1/tcp/37373/p2p/<peerID>.
+    initialPeerList: []
+    # not applied: the DHT uses kad-dht's default bucket size (20)
     bucketSize: 100
     routingTableRefreshIntervalInSec: 300
   sharding:
@@ -27,20 +36,37 @@ p2p:
     #  `ListsSharder` will split the peers based on the shard membership (intra, cross or unknown)
     #  `OneListSharder` will do just the connection triming (upto TargetPeerCount value) not taking into account
     #              the shard membership of the connected peers
-    #  `NilListSharder` will disable connection trimming (sharder is off)
+    #  `NilListSharder` will disable the sharder's own connection trimming (sharder is off).
+    #              It does not disable libp2p's connection manager: every regular node,
+    #              whatever the sharder, runs the connection manager configured under
+    #              connectionManager below, which protects known validators and caps
+    #              unknown inbound peers. Seed nodes always run a no-op connection manager.
     type: NilListSharder
-  # Optional libp2p ResourceManager tuning. Omitting this section is equivalent
-  # to strategy "" / "default": libp2p's auto-scaled DefaultResourceManager
-  # (memory budget = TotalRAM/8) is used. Available strategies:
-  #   ""        leave libp2p's auto-scaled DefaultResourceManager in place.
-  #   "default" same as "" — explicit libp2p auto-scale.
-  #   "null"    disable libp2p resource limits (bounded only by OS ulimit and RAM).
-  #   "scaled"  auto-scale limits as if the host had `scaledMemoryMiB` MiB of memory.
-  # Example: lift caps on a small host without going fully unbounded:
-  #
-  # resourceManager:
-  #   strategy: scaled
-  #   scaledMemoryMiB: 16384
+  # libp2p ResourceManager. strategy: "" (regular node: same as scaled, with the configured
+  # scaledMemoryMiB or 4096 MiB when unset; seed: libp2p default), "default" (libp2p auto-scaled),
+  # "null" (no limits), "scaled" (limits as if the host had scaledMemoryMiB of RAM; on a regular
+  # node 4096 gives up to 416 inbound / 736 total connections, 96 of the inbound ones reserved for
+  # connections still in their handshake).
+  # Design: scaledLimits in network/p2p/libp2p/netMessenger.go.
+  resourceManager:
+    strategy: scaled
+    scaledMemoryMiB: 4096
+  # libp2p connection manager of regular nodes (seed nodes ignore it). Design and trim/cap
+  # ordering: network/p2p/libp2p/peerProtector.go. 0 or missing selects the default.
+  #   lowWater: connections kept for unprotected peers after a trim (default 100; below highWater;
+  #     at most 100000)
+  #   highWater: connection count that triggers a trim (default 300; at most 100000)
+  #   gracePeriodInSec: minimum age before a connection can be trimmed (default 60; 11 to 3600)
+  #   maxUnprotectedInboundConns: inbound cap for peers that are not known validators (default 100;
+  #     at most 100000; keep it below the ResourceManager inbound limit)
+  #     When more non-validators dial in than the cap allows, each newcomer displaces an
+  #     established observer, so observers connecting and dropping about every minute is expected,
+  #     not a fault.
+  connectionManager:
+    lowWater: 100
+    highWater: 300
+    gracePeriodInSec: 60
+    maxUnprotectedInboundConns: 100
   # Optional caps on the inbound direct-send streams this node accepts (KLC-2433).
   # Omitting this section, or leaving a knob at 0, keeps the built-in defaults:
   # 4 streams per peer and 512 across all peers. A well-behaved peer reuses a
@@ -91,6 +117,9 @@ preferences:
   identity:
   # RedundancyLevel represents the level of redundancy used by the node (-1 = disabled, 0 = main instance (default),
   # 1 = first backup, 2 = second backup, etc.)
+  # Main and backup machines must never share a p2p key file (--p2p-key-pem-file): a backup with the main machine's
+  # peer ID cannot see the main as active and starts signing with the same validator key. Do not copy p2pKey.pem
+  # along with validatorKey.pem. A backup ignores the default key path and loads one only when --p2p-key-pem-file is set.
   redundancyLevel: 0
   # statics pooling interval
   statusPollingIntervalSec: 2
@@ -242,17 +271,43 @@ antiflood:
     # WebSocketMaxAddressesPerClient caps the total addresses one connection may watch across all
     # of its subscribe calls. 0 = default.
     webSocketMaxAddressesPerClient: 50000
+    # WebSocketMaxAddressesPerIP and WebSocketMaxTotalAddresses cap watched addresses per source IP
+    # (IPv6 by /56) and node-wide. Behind a proxy all clients share one IP: raise per-IP up to the total.
+    # The total is the memory bound: every other address cap above it is lowered to it, with a warning.
+    # 0 = default.
+    webSocketMaxAddressesPerIP: 100000
+    webSocketMaxTotalAddresses: 2000000
+    # WebSocketMaxAddressesPerIPv6Prefix48 caps watched addresses across all IPv6 sources in one /48.
+    # 0 = default (400000, capped at the total, and raised silently to follow WebSocketMaxAddressesPerIP).
+    webSocketMaxAddressesPerIPv6Prefix48: 0
+    # WebSocketSubscribeRatePerSec and WebSocketSubscribeBurst rate-limit subscribe/unsubscribe frames
+    # per connection (token bucket). 0 = default.
+    # Public nodes: also set GOMEMLIMIT and secured: true on /subscribe (docs/node-api-hardening.md).
+    webSocketSubscribeRatePerSec: 10
+    webSocketSubscribeBurst: 20
     # WebSocketPostWorkers bounds concurrent postWSConnection mirror requests. 0 = default.
     webSocketPostWorkers: 8
     # WebSocketPostQueueSize bounds pending mirror sends queued behind webSocketPostWorkers
     # before new ones are dropped. 0 = default.
     webSocketPostQueueSize: 1000
-    # EndpointsThrottlers represents a map for maximum simultaneous go routines for an endpoint
+    # EndpointsThrottlers represents a map for maximum simultaneous go routines for an endpoint.
+    # A request over the limit gets 429 system_busy. Enforced since KLC-2941: before it, a
+    # misspelled yaml tag made every entry a no-op, so these limits are new to production.
     endpointsThrottlers:
       - endpoint: /transaction/:hash
         maxNumGoRoutines: 10
       - endpoint: /transaction/send
         maxNumGoRoutines: 2
+      - endpoint: /transaction/simulate
+        maxNumGoRoutines: 1
+      - endpoint: /vm/hex
+        maxNumGoRoutines: 10
+      - endpoint: /vm/string
+        maxNumGoRoutines: 10
+      - endpoint: /vm/int
+        maxNumGoRoutines: 10
+      - endpoint: /vm/query
+        maxNumGoRoutines: 10
 
   txAccumulator:
     # MaxAllowedTimeInMilliseconds is used as a time frame in which the node gathers transactions.
@@ -295,11 +350,6 @@ trieSnapshotDB:
   batchDelaySeconds: 1
   maxBatchSize: 40000
   maxOpenFiles: 10
-
-trieStorageManagerConfig:
-  pruningBufferLen: 100000
-  snapshotsBufferLen: 1000000
-  maxSnapshots: 3
 
 trieStorageManager:
   pruningBufferLen: 100000
@@ -492,11 +542,17 @@ storages:
 
 dbLookupExtensions:
   enabled: false
-  BlocksMetadataStorage:
+  blocksMetadataStorage:
     cache:
       name: DbLookupExtensions.BlocksMetadataStorage
       capacity: 20000
       type: LRU
+    db:
+      filePath: DbLookupExtensions_BlocksMetadata
+      type: LvlDBSerial
+      batchDelaySeconds: 2
+      maxBatchSize: 20000
+      maxOpenFiles: 10
   blockHashByTxHashStorage:
     cache:
       name: DbLookupExtensions.BlockHashByTxHashStorage
@@ -508,7 +564,7 @@ dbLookupExtensions:
       batchDelaySeconds: 2
       maxBatchSize: 20000
       maxOpenFiles: 10
-  EpochByHashStorage:
+  epochByHashStorage:
     cache:
       name: DbLookupExtensions.EpochByHashStorage
       capacity: 20000
@@ -517,7 +573,7 @@ dbLookupExtensions:
       filePath: DbLookupExtensions_EpochByHash
       type: LvlDBSerial
       batchDelaySeconds: 2
-      maxBatchSiz: 20000
+      maxBatchSize: 20000
       maxOpenFiles: 10
 
 storagePruning:
@@ -600,11 +656,6 @@ txSignMarshalizer:
 marshalizer:
   type: protobuf
 
-elasticSearch:
-  url: "http://localhost:9200"
-  username: basic_auth_username
-  password: basic_auth_password
-
 #Ratings configuration
 
 # proposer-validator importanceRatio = 1 =>
@@ -669,27 +720,40 @@ epochStart:
 virtualMachine:
   execution:
     timeOutForSCExecutionInMilliseconds: 500 # 0.5 seconds = 500 milliseconds
-    TimeOutTolerancePercentage: 15 # 15% tolerance
+    timeOutTolerancePercentage: 15 # 15% tolerance
     wasmerSIGSEGVPassthrough: false # must be false for release
     wasmVMVersions:
       - startEpoch: 0
-        version: "v1.0"
+        version: "v1.5"
+    # Precompiles the wasm module of every smart contract called by a transaction entering the
+    # pool, on a background worker, so the first call after a node start or a gas schedule or
+    # VM change restores a module instead of compiling it inside the execution timeout. It
+    # changes only how long a call takes, never its gas or its result for the same timing; but
+    # timing feeds the SC timeout and the block's timeout tolerance checks, so a borderline call
+    # can time out on a cold node and not on a warm one. Keep the setting the same on all
+    # validators. Turning it off saves the CPU and memory of the background compiles, e.g. on
+    # an observer that never processes smart-contract calls. An absent key means enabled.
+    compiledCodeWarmUp:
+      enabled: true
 
   querying:
+    # Each query goes to the next VM round-robin before it waits, so with more than one VM a
+    # query can be refused as busy while another VM is idle.
     numConcurrentVMs: 1
+    # A query waits at most this long for a busy query VM, then is refused as busy. 0 = 1 second.
+    # It also bounds the wait for the transaction simulator, which runs smart contract
+    # transactions for /transaction/send, /transaction/simulate and /transaction/estimate-fee.
+    maxQueryWaitInMilliseconds: 1000
     timeOutForSCExecutionInMilliseconds: 500 # 0.5 seconds = 500 milliseconds
     wasmerSIGSEGVPassthrough: false # must be false for release
     wasmVMVersions:
       - startEpoch: 0
-        version: "v1.0"
+        version: "v1.5"
 
   gasConfig:
     # The following values define the maximum amount of gas to be allocated for VM Queries coming from API
     # If set to 0, then MaxUInt64 will be used
     metaMaxGasPerVmQuery: 1500000000  # Set reasonable limit
-
-builtInFunctions:
-  maxNumAddressesInTransferRole: 100
 
 trieSync:
   numConcurrentTrieSyncers: 200
@@ -700,6 +764,5 @@ importDbConfig:
   importDBStartInEpoch: 0
   importDBWorkingDir: "./importedDB"
   importDbNoSigCheckFlag: false
-  importDbSaveTrieEpochRootHash: false
 
 consensusMonitorList:

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"math"
@@ -9,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -48,6 +50,7 @@ import (
 	"github.com/klever-io/klever-go/health"
 	"github.com/klever-io/klever-go/indexer"
 	indexerFactory "github.com/klever-io/klever-go/indexer/factory"
+	"github.com/klever-io/klever-go/network/p2p/libp2p/p2pkey"
 	"github.com/klever-io/klever-go/ntp"
 	"github.com/klever-io/klever-go/sharding"
 	storageFactory "github.com/klever-io/klever-go/storage/factory"
@@ -166,7 +169,7 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		log.Info("state pruning disabled via --disable-state-pruning flag")
 	}
 
-	err = applyCompatibleConfigs(log, &cfg)
+	err = applyStartupFlags(ctx, &cfg, log)
 	if err != nil {
 		return err
 	}
@@ -191,10 +194,6 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 
 	if ctx.IsSet(port.Name) {
 		cfg.P2P.Node.Port = ctx.GlobalString(port.Name)
-	}
-
-	if ctx.IsSet(p2pSeed.Name) {
-		cfg.P2P.Node.Seed = ctx.GlobalString(p2pSeed.Name)
 	}
 
 	if !check.IfNil(fileLogging) {
@@ -394,12 +393,27 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		return fmt.Errorf("%w: not able to init slot manager", err)
 	}
 
+	p2pKeyFile := p2pKeyFileToLoad(
+		ctx.GlobalString(p2pKeyPemFile.Name),
+		ctx.IsSet(p2pKeyPemFile.Name),
+		cfg.Preferences.RedundancyLevel,
+	)
+	p2pPrivateKey, p2pKeyFromFile, err := p2pkey.LoadOrGenerate(p2pKeyFile)
+	if err != nil {
+		return err
+	}
+	if p2pKeyFromFile && cfg.Preferences.RedundancyLevel > 0 {
+		log.Warn("backup node is using a p2p key file: it must not be a copy of the main machine's key",
+			"file", p2pKeyFile, "redundancy level", cfg.Preferences.RedundancyLevel)
+	}
+
 	log.Trace("creating network components")
 	networkComponentFactory, err := factory.NewNetworkComponentsFactory(
 		cfg,
 		statusHandlersInfo.StatusHandler,
 		internalMarshalizer,
 		syncer,
+		p2pPrivateKey,
 	)
 	if err != nil {
 		return err
@@ -438,22 +452,15 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		return err
 	}
 
-	argsNodesShuffler := &sharding.NodesShufflerArgs{
-		Nodes:                genesisNodesConfig.MinNumberOfNodes(),
-		MaxNodesEnableConfig: cfg.MaxNodesChangeEnableEpoch,
-	}
-
-	nodesShuffler, err := sharding.NewHashValidatorsShuffler(argsNodesShuffler)
-	if err != nil {
-		return err
-	}
-
 	bootstrapDataProvider, err := storageFactory.NewBootstrapDataProvider(coreComponents.InternalMarshalizer)
 	if err != nil {
 		return err
 	}
 
-	cfg.StartInEpoch = ctx.GlobalBool(startInEpoch.Name)
+	err = applyStartInEpochCheckpoint(ctx, &cfg, coreComponents.Hasher.Size())
+	if err != nil {
+		return err
+	}
 
 	latestStorageDataProvider, err := factory.CreateLatestStorageDataProvider(
 		bootstrapDataProvider,
@@ -488,16 +495,6 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		return err
 	}
 
-	headerIntegrityVerifier, err := headerCheck.NewHeaderIntegrityVerifier(
-		[]byte(genesisNodesConfig.ChainID),
-		cfg.Versions.VersionsByEpochs,
-		cfg.Versions.DefaultVersion,
-		versionsCache,
-	)
-	if err != nil {
-		return err
-	}
-
 	epochNotifier := notifier.NewGenericEpochNotifier()
 
 	epochStartNotifier := notifier.NewEpochStartSubscriptionHandler()
@@ -507,6 +504,28 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 	}
 
 	forkController, err := fork.NewForkController(cfg.EnableEpochs, epochNotifier)
+	if err != nil {
+		return err
+	}
+
+	headerIntegrityVerifier, err := headerCheck.NewHeaderIntegrityVerifier(
+		[]byte(genesisNodesConfig.ChainID),
+		cfg.Versions.VersionsByEpochs,
+		cfg.Versions.DefaultVersion,
+		versionsCache,
+		forkController,
+	)
+	if err != nil {
+		return err
+	}
+
+	argsNodesShuffler := &sharding.NodesShufflerArgs{
+		Nodes:                genesisNodesConfig.MinNumberOfNodes(),
+		MaxNodesEnableConfig: cfg.MaxNodesChangeEnableEpoch,
+		ForkController:       forkController,
+	}
+
+	nodesShuffler, err := sharding.NewHashValidatorsShuffler(argsNodesShuffler)
 	if err != nil {
 		return err
 	}
@@ -654,10 +673,6 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 	}
 
 	log.Trace("creating nodes coordinator")
-	if ctx.IsSet(keepOldEpochsData.Name) {
-		cfg.StoragePruning.CleanOldEpochsData = !ctx.GlobalBool(keepOldEpochsData.Name)
-	}
-
 	nodesCoordinator, err := createNodesCoordinator(
 		genesisNodesConfig,
 		coreComponents,
@@ -775,6 +790,7 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		dataComponents.Datapool.Headers(),
 		coreComponents.InternalMarshalizer,
 		dataComponents.Store,
+		forkController,
 	)
 	if err != nil {
 		return err
@@ -1016,6 +1032,9 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		clockMetricsCloser,
 		currentNode.GetPeerHonestyHandler(),
 		currentNode.GetHeartbeatHandler(),
+		// KLC-3001: stop the warm-up worker before the stores and tries it reads are closed. A nil
+		// warmer (warm-up off) is a nil closer, which closeAllComponents skips.
+		processComponents.CompiledCodeWarmer,
 	}
 
 	log.Trace("creating klever node facade")
@@ -1089,6 +1108,16 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		log.LogIfError(err)
 	}
 
+	return errorForStopReason(sig)
+}
+
+// errorForStopReason turns a failed import into an error, so the node exits with a non-zero code
+// instead of looking like an import that completed
+func errorForStopReason(sig endProcess.ArgEndProcess) error {
+	if sig.Reason == core.ImportFailed {
+		return fmt.Errorf("%s: %s", sig.Reason, sig.Description)
+	}
+
 	return nil
 }
 
@@ -1157,6 +1186,114 @@ func applyPreferencesConfigs(ctx *cli.Context, cfg *config.Config) {
 	if ctx.IsSet(redundancyLevel.Name) {
 		cfg.Preferences.RedundancyLevel = ctx.GlobalInt64(redundancyLevel.Name)
 	}
+}
+
+// applyStartupFlags folds the command-line flags that the compatibility rules
+// can override into cfg, then applies those rules, in that order. It must run
+// before the epoch-start bootstrapper and the data components receive their
+// copies of cfg: the pruning storers and the old-database cleaner read
+// StoragePruning when they are built.
+//
+// --start-in-epoch is applied before applyCompatibleConfigs, so a passed flag
+// beats config.yaml and the import-db rule still has the last word. A
+// --start-in-epoch-checkpoint for a node that rule keeps from starting in
+// epoch is refused here, before any component is built, since it would never
+// be checked; the checkpoint itself is parsed later, once the hash size is
+// known, by applyStartInEpochCheckpoint.
+func applyStartupFlags(ctx *cli.Context, cfg *config.Config, log logger.Logger) error {
+	applyStoragePruningFlags(ctx, cfg, log)
+	applyStartInEpochFlag(ctx, cfg, log)
+
+	err := applyCompatibleConfigs(log, cfg)
+	if err != nil {
+		return err
+	}
+
+	if ctx.GlobalString(startInEpochCheckpoint.Name) != "" && !cfg.StartInEpoch {
+		return common.ErrEpochStartCheckpointWithoutStartInEpoch
+	}
+
+	return nil
+}
+
+// applyStoragePruningFlags folds the storage-pruning command-line flags into
+// cfg. --keep-old-epochs-data only ever turns the old-epoch cleaning off, so
+// a node started with it never deletes an epoch database whatever
+// storagePruning.cleanOldEpochsData says; without it the config is untouched.
+func applyStoragePruningFlags(ctx *cli.Context, cfg *config.Config, log logger.Logger) {
+	if !ctx.GlobalBool(keepOldEpochsData.Name) {
+		return
+	}
+
+	cfg.StoragePruning.CleanOldEpochsData = false
+	log.Info("old epochs data will be kept via --keep-old-epochs-data flag")
+}
+
+// applyStartInEpochFlag folds --start-in-epoch and --start-in-epoch-checkpoint
+// into cfg.StartInEpoch. A passed --start-in-epoch, true or false, overrides
+// startInEpoch from config.yaml, and a checkpoint implies start in epoch, even
+// over --start-in-epoch=false; with neither flag the config value stays.
+func applyStartInEpochFlag(ctx *cli.Context, cfg *config.Config, log logger.Logger) {
+	isSet := ctx.IsSet(startInEpoch.Name)
+	if isSet {
+		cfg.StartInEpoch = ctx.GlobalBool(startInEpoch.Name)
+	}
+
+	if ctx.GlobalString(startInEpochCheckpoint.Name) == "" {
+		return
+	}
+
+	if isSet && !cfg.StartInEpoch {
+		log.Warn("--start-in-epoch=false is ignored: --start-in-epoch-checkpoint implies start in epoch")
+	}
+	cfg.StartInEpoch = true
+}
+
+// applyStartInEpochCheckpoint parses --start-in-epoch-checkpoint into
+// cfg.StartInEpochCheckpoint. It runs once the hash size is known, after
+// applyStartupFlags, which already refused a checkpoint for a node that does
+// not start in epoch.
+func applyStartInEpochCheckpoint(ctx *cli.Context, cfg *config.Config, hashSize int) error {
+	value := ctx.GlobalString(startInEpochCheckpoint.Name)
+	if value == "" {
+		return nil
+	}
+
+	checkpoint, err := parseEpochStartCheckpoint(value, hashSize)
+	if err != nil {
+		return err
+	}
+
+	cfg.StartInEpochCheckpoint = checkpoint
+	return nil
+}
+
+// parseEpochStartCheckpoint parses <epoch>:<hash>:<prevHash>, with hex hashes of hashSize bytes
+func parseEpochStartCheckpoint(value string, hashSize int) (*config.EpochStartCheckpoint, error) {
+	parts := strings.Split(value, ":")
+	if len(parts) != 3 {
+		return nil, common.ErrInvalidEpochStartCheckpoint
+	}
+
+	epoch, err := strconv.ParseUint(parts[0], 10, 32)
+	if err != nil {
+		return nil, fmt.Errorf("%w: epoch %q", common.ErrInvalidEpochStartCheckpoint, parts[0])
+	}
+
+	hashes := make([][]byte, 0, 2)
+	for _, part := range parts[1:] {
+		hash, errDecode := hex.DecodeString(part)
+		if errDecode != nil || len(hash) != hashSize {
+			return nil, fmt.Errorf("%w: hash %q is not %d hex encoded bytes", common.ErrInvalidEpochStartCheckpoint, part, hashSize)
+		}
+		hashes = append(hashes, hash)
+	}
+
+	return &config.EpochStartCheckpoint{
+		Epoch:    tools.SafeU64ToU32(epoch),
+		Hash:     hashes[0],
+		PrevHash: hashes[1],
+	}, nil
 }
 
 func closeAllComponents(
@@ -1315,8 +1452,10 @@ func processConfigImportDBMode(log logger.Logger, configs *config.Config) error 
 	generalConfigs := configs
 	p2pConfigs := &configs.P2P
 
-	if importDbFlags.ImportDBStartInEpoch == 0 {
+	if importDbFlags.ImportDBStartInEpoch == 0 && generalConfigs.StartInEpoch {
 		generalConfigs.StartInEpoch = false
+		log.Warn("start in epoch is turned off: import-db from epoch 0 loads from local storage, " +
+			"whatever --start-in-epoch or startInEpoch in config.yaml say")
 	}
 
 	generalConfigs.Preferences.StatusPollingIntervalSec = 60
@@ -1350,7 +1489,7 @@ func processConfigImportDBMode(log logger.Logger, configs *config.Config) error 
 		"GeneralSettings.StartInEpochEnabled", generalConfigs.StartInEpoch,
 		// "StateTriesConfig.CheckpointsEnabled", generalConfigs.StateTriesConfig.CheckpointsEnabled,
 		"StateTriesConfig.CheckpointRoundsModulus", generalConfigs.StateTriesConfig.CheckpointSlotsModulus,
-		"StoragePruning.NumActivePersisters", generalConfigs.StoragePruning.NumEpochsToKeep,
+		"StoragePruning.NumActivePersisters", generalConfigs.StoragePruning.NumActivePersisters,
 		// "TrieStorageManagerConfig.KeepSnapshots", generalConfigs.TrieStorageManagerConfig.KeepSnapshots,
 		"p2p.ThresholdMinConnectedPeers", p2pConfigs.Node.ThresholdMinConnectedPeers,
 		"no sig check", importDbFlags.ImportDbNoSigCheckFlag,

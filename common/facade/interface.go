@@ -1,6 +1,7 @@
 package facade
 
 import (
+	"context"
 	"encoding/json"
 
 	"github.com/klever-io/klever-go/config"
@@ -51,6 +52,16 @@ type NodeHandler interface {
 	//  about the account correlated with provided address
 	GetAccount(address string) (state.UserAccountHandler, error)
 
+	// GetProof returns a Merkle proof of the account under the current state root.
+	GetProof(address string) (*state.MerkleProof, error)
+
+	// GetProofForRootHash returns a Merkle proof of the account under rootHash.
+	// rootHash is the raw state root. The live trie is not replaced.
+	GetProofForRootHash(rootHash []byte, address string) (*state.MerkleProof, error)
+
+	// VerifyProof reports whether proof shows the account included under rootHash.
+	VerifyProof(rootHash []byte, address string, proof [][]byte) (bool, error)
+
 	// GetNextNonce returns account next nonce
 	GetNextNonce(address string) (uint64, uint64, uint64, error)
 
@@ -62,6 +73,9 @@ type NodeHandler interface {
 
 	// GetAvailableClaim returns the rewards available for a specific asset in an account
 	GetAvailableClaim(address string, assetId string) (int64, map[string]int64, int64, error)
+
+	// GetAvailableClaimList returns the rewards available for each of the given assets in an account
+	GetAvailableClaimList(ctx context.Context, address string, assetIds []string) (map[string]*models.AvailableClaimResponse, map[string]error, error)
 
 	// GetAsset returns an assetResponse containing information
 	//  about the asset correlated with provided assetID
@@ -106,6 +120,7 @@ type NodeHandler interface {
 
 	GetBlockByHash(hash string, withTxs bool) (*api.Block, error)
 	GetBlockByNonce(nonce uint64, withTxs bool) (*api.Block, error)
+	GetEpochStartCheckpoint(epoch uint32) (*api.EpochStartCheckpoint, error)
 
 	SetRedundancy(level int64) error
 	GetRedundancy() int64

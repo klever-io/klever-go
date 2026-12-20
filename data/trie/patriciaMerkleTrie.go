@@ -305,6 +305,28 @@ func (tr *patriciaMerkleTrie) Recreate(root []byte) (data.Trie, error) {
 	return tr.recreate(root)
 }
 
+// RecreateFromMainDb returns a trie for root read only from the main trie DB. Unlike
+// Recreate it never falls back to a snapshot, so it never writes to the main DB.
+func (tr *patriciaMerkleTrie) RecreateFromMainDb(root []byte) (data.Trie, error) {
+	tr.mutOperation.Lock()
+	defer tr.mutOperation.Unlock()
+
+	if emptyTrie(root) {
+		return NewTrie(tr.trieStorage, tr.marshalizer, tr.hasher, tr.maxTrieLevelInMemory)
+	}
+
+	db := tr.trieStorage.Database()
+	if _, err := db.Get(root); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrHashNotFound, err)
+	}
+
+	newTr, _, err := tr.recreateFromDb(root, db, tr.trieStorage)
+	if err != nil {
+		return nil, err
+	}
+	return newTr, nil
+}
+
 func (tr *patriciaMerkleTrie) recreate(root []byte) (*patriciaMerkleTrie, error) {
 	if emptyTrie(root) {
 		return NewTrie(
@@ -495,7 +517,7 @@ func remainingBuffSpace(maxBuffToSend uint64, size uint64) uint64 {
 // GetSerializedNodes returns a batch of serialized nodes from the trie, starting from the given hash.
 //
 // The node at rootHash is always returned, even when it alone exceeds maxBuffToSend: a single leaf may
-// reach state.MaxLeafSize (786KB, three times the resolver's 256KB response budget), and rejecting it
+// reach common.MaxLeafSize (786KB, three times the resolver's 256KB response budget), and rejecting it
 // would leave those leaves unreachable to a syncing peer. The returned batch may therefore be larger
 // than maxBuffToSend; in that case remainingSpace is 0. Callers must derive any aggregate bound from
 // the size of the returned nodes, never from maxBuffToSend alone.

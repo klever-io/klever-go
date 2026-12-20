@@ -2,11 +2,16 @@ package block_test
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +21,7 @@ import (
 	"github.com/klever-io/klever-go/core"
 	consensusMock "github.com/klever-io/klever-go/core/consensus/mock"
 	"github.com/klever-io/klever-go/core/fork"
+	"github.com/klever-io/klever-go/core/kapp"
 	kappcontroller "github.com/klever-io/klever-go/core/kapp/kappController"
 	"github.com/klever-io/klever-go/core/process"
 	blproc "github.com/klever-io/klever-go/core/process/block"
@@ -33,10 +39,13 @@ import (
 	"github.com/klever-io/klever-go/data/state/factory"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/data/trie"
+	"github.com/klever-io/klever-go/data/trie/evictionWaitingList"
 	"github.com/klever-io/klever-go/eventNotifier/epochStart"
 	"github.com/klever-io/klever-go/eventNotifier/notifier"
 	"github.com/klever-io/klever-go/kapps"
 	contextmock "github.com/klever-io/klever-go/kvm/mock/context"
+	"github.com/klever-io/klever-go/kvm/mock/stub"
+	"github.com/klever-io/klever-go/sharding"
 	"github.com/klever-io/klever-go/storage"
 	"github.com/klever-io/klever-go/storage/memorydb"
 	"github.com/klever-io/klever-go/storage/storageUnit"
@@ -142,15 +151,23 @@ func createMockMetaArguments() blproc.ArgMetaProcessor {
 	return arguments
 }
 
+// withCurrentHeaderInEpoch gives the chain a current header in the given epoch, so a
+// test block takes the later-block checks instead of the block 1 checks against genesis.
+func withCurrentHeaderInEpoch(arguments *blproc.ArgMetaProcessor, epoch uint32) {
+	blkc := createTestBlockchain()
+	blkc.GetCurrentBlockHeaderCalled = func() data.HeaderHandler {
+		return &block.Block{Header: &block.BlockHeader{Epoch: epoch}}
+	}
+	arguments.BlockChain = blkc
+}
+
 func createMetaBlockHeader() *block.Block {
 	hdr := block.Block{
 		Header: &block.BlockHeader{
 			Nonce:        1,
 			Slot:         1,
 			ParentHash:   []byte(""),
-			TxRootHash:   []byte("txRootHash"),
 			TrieRoot:     []byte("rootHash"),
-			TxCount:      1,
 			PrevRandSeed: make([]byte, 0),
 			RandSeed:     make([]byte, 0),
 		},
@@ -234,6 +251,7 @@ func initKLVAndKFIintoKapps(kdaKapp, stakingKapp state.KAppAccountHandler) {
 	klvKey := kdautils.ToKDAKey(kdautils.KLVIdentifier, nil)
 	kfiKey := kdautils.ToKDAKey(kdautils.KFIIdentifier, nil)
 	aprKey := kdautils.ToKDAKey([]byte("APR"), nil)
+	seedTime := time.Unix(1700000000, 0)
 
 	staking := kapps.StakingData{
 		InterestType: kapps.StakingData_FPRI,
@@ -269,7 +287,7 @@ func initKLVAndKFIintoKapps(kdaKapp, stakingKapp state.KAppAccountHandler) {
 		TotalStaked:  0,
 		APR: []*kapps.APRData{
 			{
-				Timestamp: time.Now().AddDate(0, 0, -10).Unix(),
+				Timestamp: seedTime.AddDate(0, 0, -10).Unix(),
 				Epoch:     0,
 				Value:     1000,
 			},
@@ -295,7 +313,7 @@ func initKLVAndKFIintoKapps(kdaKapp, stakingKapp state.KAppAccountHandler) {
 		InitialSupply:     10000000000000000,
 		CirculatingSupply: 100000000000000,
 		MaxSupply:         90000000000000000,
-		IssueDate:         time.Now().Unix(),
+		IssueDate:         seedTime.Unix(),
 		Royalties:         &kapps.RoyaltiesData{},
 		Properties: &kapps.PropertiesData{
 			CanFreeze: true,
@@ -318,7 +336,7 @@ func initKLVAndKFIintoKapps(kdaKapp, stakingKapp state.KAppAccountHandler) {
 		InitialSupply:     10000000000000000,
 		CirculatingSupply: 100000000000000,
 		MaxSupply:         90000000000000000,
-		IssueDate:         time.Now().Unix(),
+		IssueDate:         seedTime.Unix(),
 		Royalties:         &kapps.RoyaltiesData{},
 		Properties: &kapps.PropertiesData{
 			CanFreeze: true,
@@ -341,7 +359,7 @@ func initKLVAndKFIintoKapps(kdaKapp, stakingKapp state.KAppAccountHandler) {
 		InitialSupply:     10000000000000000,
 		CirculatingSupply: 100000000000000,
 		MaxSupply:         90000000000000000,
-		IssueDate:         time.Now().Unix(),
+		IssueDate:         seedTime.Unix(),
 		Properties: &kapps.PropertiesData{
 			CanFreeze: true,
 			CanMint:   true,
@@ -649,6 +667,7 @@ func TestMetaProcessor_ProcessWithDirtyAccountShouldErr(t *testing.T) {
 	hdr := block.Block{
 		Header: &block.BlockHeader{
 			Nonce:      1,
+			Slot:       1,
 			ParentHash: []byte(""),
 			TrieRoot:   []byte("roothash"),
 		},
@@ -677,6 +696,7 @@ func createEpochStartHeaderForProcess() *block.Block {
 	return &block.Block{
 		Header: &block.BlockHeader{
 			Nonce:        1,
+			Slot:         1,
 			ParentHash:   []byte(""),
 			TrieRoot:     []byte("roothash"),
 			IsEpochStart: true,
@@ -699,10 +719,15 @@ func TestMetaProcessor_ProcessBlockEpochStartErrorShouldRevertState(t *testing.T
 		prepare     func(hdr *block.Block, arguments *blproc.ArgMetaProcessor)
 	}{
 		{
-			name:        "invalid tx count",
+			// a well-formed body, so only the epoch start rule can reject the transaction
+			name:        "epoch start carrying a transaction",
 			expectedErr: process.ErrInvalidTXCount,
-			prepare: func(hdr *block.Block, _ *blproc.ArgMetaProcessor) {
+			prepare: func(hdr *block.Block, arguments *blproc.ArgMetaProcessor) {
+				arguments.Hasher = &sha256.Sha256{}
+				hdr.TxHashes = [][]byte{bytes.Repeat([]byte{1}, arguments.Hasher.Size())}
+				hdr.TxResults = []uint32{0}
 				hdr.Header.TxCount = 1
+				hdr.Header.TxRootHash, _ = hdr.ComputeRootHash(arguments.Hasher)
 			},
 		},
 		{
@@ -710,6 +735,7 @@ func TestMetaProcessor_ProcessBlockEpochStartErrorShouldRevertState(t *testing.T
 			expectedErr: process.ErrInvalidTXFees,
 			prepare: func(hdr *block.Block, _ *blproc.ArgMetaProcessor) {
 				hdr.Header.TxFees = 1
+				hdr.Header.TxBurnedFees = 1
 			},
 		},
 		{
@@ -824,6 +850,8 @@ func TestMetaProcessor_ProcessBlockEpochStartErrorShouldNotApplySideEffects(t *t
 	tests := []struct {
 		name        string
 		errContains string
+		errIs       []error
+		errIsNot    []error
 		prepare     func(hdr *block.Block, arguments *blproc.ArgMetaProcessor)
 	}{
 		{
@@ -879,6 +907,7 @@ func TestMetaProcessor_ProcessBlockEpochStartErrorShouldNotApplySideEffects(t *t
 		{
 			name:        "account trie root does not match",
 			errContains: process.ErrRootStateDoesNotMatch.Error(),
+			errIs:       []error{process.ErrRootStateDoesNotMatch, process.ErrBlockExecutionNotMatchingHeader},
 			prepare: func(hdr *block.Block, _ *blproc.ArgMetaProcessor) {
 				hdr.Header.TrieRoot = []byte("another root hash")
 			},
@@ -895,8 +924,22 @@ func TestMetaProcessor_ProcessBlockEpochStartErrorShouldNotApplySideEffects(t *t
 			},
 		},
 		{
+			name:        "validator statistics root hash does not match the header",
+			errContains: process.ErrValidatorStatsRootHashDoesNotMatch.Error(),
+			errIs:       []error{process.ErrValidatorStatsRootHashDoesNotMatch},
+			errIsNot:    []error{process.ErrBlockExecutionNotMatchingHeader},
+			prepare: func(_ *block.Block, arguments *blproc.ArgMetaProcessor) {
+				arguments.ValidatorStatisticsProcessor = &mock.ValidatorStatisticsProcessorStub{
+					UpdatePeerStateCalled: func(_ data.HeaderHandler, _ data.HeaderHandler) ([]byte, error) {
+						return []byte("another validators root hash"), nil
+					},
+				}
+			},
+		},
+		{
 			name:        "kapp trie root does not match",
 			errContains: process.ErrRootStateDoesNotMatch.Error(),
+			errIs:       []error{process.ErrRootStateDoesNotMatch, process.ErrBlockExecutionNotMatchingHeader},
 			prepare: func(hdr *block.Block, _ *blproc.ArgMetaProcessor) {
 				// verifyKAppRootHash is the last check before the side effects
 				hdr.Header.KAppsTrieRoot = []byte("another kapp root hash")
@@ -947,6 +990,12 @@ func TestMetaProcessor_ProcessBlockEpochStartErrorShouldNotApplySideEffects(t *t
 			err = mp.ProcessBlock(hdr, haveTime)
 			require.Error(t, err)
 			require.Contains(t, err.Error(), tt.errContains)
+			for _, expected := range tt.errIs {
+				require.ErrorIs(t, err, expected)
+			}
+			for _, unexpected := range tt.errIsNot {
+				assert.False(t, errors.Is(err, unexpected))
+			}
 
 			assert.Zero(t, setEpochValidatorsCalls, "rejected epoch start block must not update the nodes coordinator")
 			assert.Zero(t, indexerCalls, "rejected epoch start block must not notify the indexer")
@@ -1036,6 +1085,9 @@ func TestMetaProcessor_ApplyEpochStartSideEffects(t *testing.T) {
 			assert.Equal(t, uint32(7), gotEpoch)
 			assert.Equal(t, validators, gotValidators)
 
+			assert.Zero(t, indexerCalls, "the indexer waits for the commit")
+			mp.IndexSettledProposals()
+
 			if tt.expectIndexed {
 				assert.Equal(t, 1, indexerCalls)
 				assert.Equal(t, tt.proposalsToIndex, gotProposals)
@@ -1044,6 +1096,68 @@ func TestMetaProcessor_ApplyEpochStartSideEffects(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMetaProcessor_ProcessEconomicsEndOfEpochPassesElectionLimitsAndPrevRandSeed(t *testing.T) {
+	t.Parallel()
+
+	headerEpoch := uint32(7)
+	header := &block.Block{
+		Header: &block.BlockHeader{
+			Epoch:        headerEpoch,
+			RandSeed:     []byte("rand-seed"),
+			PrevRandSeed: []byte("prev-rand-seed"),
+		},
+	}
+
+	limitsEpochs := make([]uint32, 0)
+	arguments := createMockMetaArguments()
+	arguments.NodesCoordinator = &mock.NodesCoordinatorMock{
+		ElectionLimitsCalled: func(epoch uint32) (uint32, uint32) {
+			limitsEpochs = append(limitsEpochs, epoch)
+			return 21, 6
+		},
+	}
+	arguments.EpochStartTrigger = &mock.EpochStartTriggerStub{
+		EpochCalled: func() uint32 { return headerEpoch - 1 },
+	}
+
+	errEconomics := errors.New("economics error")
+	validatorInfos := []*state.ValidatorInfo{{PublicKey: []byte("pk")}}
+	var economicsCalls int
+	var economicsEpoch uint32
+	var economicsInfos []*state.ValidatorInfo
+	var election kapp.ElectionParams
+	validatorsKApp := &mock.ValidatorsKAppStub{
+		ProcessEconomicsEndOfEpochCalled: func(currentEpoch uint32, infos []*state.ValidatorInfo, params kapp.ElectionParams) error {
+			economicsCalls++
+			economicsEpoch = currentEpoch
+			economicsInfos = infos
+			election = params
+			return errEconomics
+		},
+	}
+	arguments.KAppController = &stub.KAppControllerStub{
+		GetValidatorsKAppCalled: func() kapp.ValidatorsKapp {
+			return validatorsKApp
+		},
+	}
+
+	mpp, err := blproc.NewMetaProcessor(arguments)
+	require.NoError(t, err)
+	mp := blproc.NewMetaProcessorForTests(mpp)
+
+	err = mp.ProcessEconomicsEndOfEpoch(validatorInfos, header)
+	require.ErrorIs(t, err, errEconomics)
+
+	assert.Equal(t, []uint32{header.GetEpoch()}, limitsEpochs)
+	require.Equal(t, 1, economicsCalls)
+	assert.Equal(t, header.GetEpoch(), economicsEpoch)
+	assert.Equal(t, validatorInfos, economicsInfos)
+	assert.Equal(t, header.GetPrevRandSeed(), election.Randomness)
+	assert.NotEqual(t, header.GetRandSeed(), election.Randomness)
+	assert.Equal(t, uint32(21), election.MinNodes)
+	assert.Equal(t, uint32(6), election.NodesToShuffle)
 }
 
 // UpdateProposalsAndParameters used to fire from inside processProposalsEndOfEpoch,
@@ -1089,6 +1203,7 @@ func TestMetaProcessor_RejectedEpochStartWithSettledProposalsShouldNotNotifyInde
 		arguments.EventsProcessor = &mock.EventsProcessorStub{
 			UpdateProposalsAndParametersCalled: func(_ []string) { indexerCalls++ },
 		}
+		withCurrentHeaderInEpoch(&arguments, 1)
 
 		mpp, err := blproc.NewMetaProcessor(arguments)
 		require.NoError(t, err)
@@ -1118,6 +1233,306 @@ func TestMetaProcessor_RejectedEpochStartWithSettledProposalsShouldNotNotifyInde
 	assert.Zero(t, indexerCalls, "a rejected epoch start block must not notify the indexer")
 }
 
+type epochStartCommitNode struct {
+	arguments    blproc.ArgMetaProcessor
+	mp           *blproc.MetaProcessorForTests
+	isEpochStart *atomic.Bool
+	committed    *atomic.Bool
+	blockIndexed *atomic.Bool
+	notified     [][]string
+	notifiedLate []bool
+}
+
+func newEpochStartCommitNode(t *testing.T, seedProposal bool) *epochStartCommitNode {
+	t.Helper()
+
+	hash := []byte("hash1")
+	genesis := &block.Block{Header: &block.BlockHeader{Nonce: 0, Slot: 0}}
+
+	node := &epochStartCommitNode{
+		isEpochStart: &atomic.Bool{},
+		committed:    &atomic.Bool{},
+		blockIndexed: &atomic.Bool{},
+	}
+	node.isEpochStart.Store(true)
+
+	newAccounts := func() *mock.AccountsStub {
+		return &mock.AccountsStub{
+			JournalLenCalled:       func() int { return 0 },
+			RootHashCalled:         func() ([]byte, error) { return []byte("roothash"), nil },
+			RevertToSnapshotCalled: func(_ int) error { return nil },
+			RecreateTrieCalled:     func(_ []byte) error { return nil },
+			CommitCalled: func() ([]byte, error) {
+				node.committed.Store(true)
+				return []byte("roothash"), nil
+			},
+		}
+	}
+
+	hdrUnit := &mock.StorerStub{
+		PutCalled: func(_, _ []byte) error { return nil },
+		GetCalled: func(_ []byte) ([]byte, error) { return nil, errors.New("not stored") },
+	}
+	store := initStore()
+	store.AddStorer(retriever.BlockUnit, hdrUnit)
+
+	dataPool := initDataPool([]byte("tx_hash"))
+	dataPool.HeadersCalled = func() retriever.HeadersPool {
+		return &mock.HeadersCacherStub{
+			RegisterHandlerCalled: func(_ func(header data.HeaderHandler, key []byte)) {},
+			GetHeaderByHashCalled: func(_ []byte) (data.HeaderHandler, error) { return &block.Block{}, nil },
+			LenCalled:             func() int { return 0 },
+			MaxSizeCalled:         func() int { return 1000 },
+			NoncesCalled:          func() []uint64 { return nil },
+		}
+	}
+
+	arguments := createMockMetaArguments()
+	arguments.AccountsDB[state.UserAccountsState] = newAccounts()
+	arguments.AccountsDB[state.PeerAccountsState] = newAccounts()
+	arguments.DataPool = dataPool
+	arguments.Store = store
+	arguments.Hasher = &mock.HasherStub{ComputeCalled: func(_ string) []byte { return hash }}
+	arguments.ForkDetector = &mock.ForkDetectorMock{
+		AddHeaderCalled: func(_ data.HeaderHandler, _ []byte, _ process.BlockHeaderState, _ []data.HeaderHandler, _ [][]byte) error {
+			return nil
+		},
+		GetHighestFinalBlockNonceCalled: func() uint64 { return 0 },
+	}
+	arguments.BlockChain = &mock.BlockChainMock{
+		GetCurrentBlockHeaderCalled:     func() data.HeaderHandler { return genesis },
+		GetCurrentBlockHeaderHashCalled: func() []byte { return hash },
+		GetGenesisHeaderCalled:          func() data.HeaderHandler { return genesis },
+	}
+	arguments.EpochStartTrigger = &mock.EpochStartTriggerStub{
+		IsEpochStartCalled: func() bool { return node.isEpochStart.Load() },
+		EpochCalled:        func() uint32 { return 1 },
+	}
+	arguments.NodesCoordinator = &mock.NodesCoordinatorMock{
+		SetEpochValidatorsInfoCalled: func(_ uint32, _ []*state.ValidatorInfo) error { return nil },
+		ComputeValidatorsGroupCalled: func(_ []byte, _ uint64, _ uint32) ([]sharding.Validator, error) { return nil, nil },
+	}
+	arguments.EventsProcessor = &mock.EventsProcessorStub{
+		SaveBlockCalled: func(_ *indexer.ArgsSaveBlockData) { node.blockIndexed.Store(true) },
+		UpdateProposalsAndParametersCalled: func(proposalIDs []string) {
+			node.notified = append(node.notified, proposalIDs)
+			node.notifiedLate = append(node.notifiedLate, node.committed.Load() && node.blockIndexed.Load())
+		},
+	}
+
+	mpp, err := blproc.NewMetaProcessor(arguments)
+	require.NoError(t, err)
+
+	mp := blproc.NewMetaProcessorForTests(mpp)
+	controller, _ := kapps.NewProposalController(arguments.ForkController)
+	_ = mp.SetProposalController(controller)
+	_ = arguments.KAppController.SetProposalController(controller)
+	_ = arguments.KAppController.GetValidatorsKApp().SetKAppController(arguments.KAppController)
+
+	if seedProposal {
+		SetProposal(t, mp, func(_ *kapps.ProposalController, kApp state.KAppAccountHandler, mp *blproc.MetaProcessorForTests) ([]byte, error) {
+			err := mp.SetProposalKApp(kApp, 1, &kapps.ProposalData{Parameters: map[int32][]byte{1: []byte("1234")}})
+			if err != nil {
+				return nil, err
+			}
+
+			return mp.GetMarshalizer().Marshal(&kapps.ProposalController{
+				ActiveProposals: map[uint32]*kapps.ActiveProposals{
+					1: {ProposalIDs: []uint64{1}},
+				},
+			})
+		})
+	}
+	_, err = mp.GetKAppAdapter().Commit()
+	require.NoError(t, err)
+
+	node.arguments = arguments
+	node.mp = mp
+
+	return node
+}
+
+func createBlockOnANewNode(t *testing.T, seedProposal bool, epochStart bool) *block.Block {
+	t.Helper()
+
+	proposer := newEpochStartCommitNode(t, seedProposal)
+	proposer.isEpochStart.Store(epochStart)
+
+	return createBlockOnNode(t, proposer)
+}
+
+func createBlockOnNode(t *testing.T, node *epochStartCommitNode) *block.Block {
+	t.Helper()
+
+	created, err := node.mp.CreateBlock(&block.Block{Header: &block.BlockHeader{}}, func() bool { return true })
+	require.NoError(t, err)
+
+	hdr, ok := created.(*block.Block)
+	require.True(t, ok)
+	hdr.Header.Nonce = 1
+	hdr.Header.Slot = 1
+	hdr.Header.ParentHash = []byte("hash1")
+	hdr.PubKeysBitmap = make([]byte, 21)
+
+	return hdr
+}
+
+func TestMetaProcessor_SettledProposalsReachTheIndexerOnlyOnCommit(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a validator processing the epoch start block", func(t *testing.T) {
+		t.Parallel()
+
+		hdr := createBlockOnANewNode(t, true, true)
+		require.True(t, hdr.GetIsEpochStart())
+
+		validator := newEpochStartCommitNode(t, true)
+		require.NoError(t, validator.mp.ProcessBlock(hdr, haveTime))
+		require.Empty(t, validator.notified, "processing must not reach the indexer")
+
+		require.NoError(t, validator.mp.CommitBlock(hdr))
+		require.Equal(t, [][]string{{"1"}}, validator.notified)
+		require.Equal(t, []bool{true}, validator.notifiedLate, "the notification follows the state commit and the indexed block")
+
+		require.NoError(t, validator.mp.CommitBlock(hdr))
+		require.Len(t, validator.notified, 1, "the ids are dispatched once")
+	})
+
+	t.Run("a proposer creating the epoch start block", func(t *testing.T) {
+		t.Parallel()
+
+		proposer := newEpochStartCommitNode(t, true)
+		hdr := createBlockOnNode(t, proposer)
+		require.True(t, hdr.GetIsEpochStart())
+		require.Empty(t, proposer.notified, "creating must not reach the indexer")
+
+		require.NoError(t, proposer.mp.CommitBlock(hdr))
+		require.Equal(t, [][]string{{"1"}}, proposer.notified)
+		require.Equal(t, []bool{true}, proposer.notifiedLate, "the notification follows the state commit and the indexed block")
+	})
+
+	t.Run("a failed commit keeps the indexer out", func(t *testing.T) {
+		t.Parallel()
+
+		hdr := createBlockOnANewNode(t, true, true)
+
+		validator := newEpochStartCommitNode(t, true)
+		require.NoError(t, validator.mp.ProcessBlock(hdr, haveTime))
+
+		commitErr := errors.New("set current block failure")
+		blockChain, ok := validator.arguments.BlockChain.(*mock.BlockChainMock)
+		require.True(t, ok)
+		blockChain.SetCurrentBlockHeaderAndHashCalled = func(_ data.HeaderHandler, _ []byte) error { return commitErr }
+
+		require.ErrorIs(t, validator.mp.CommitBlock(hdr), commitErr)
+		require.Empty(t, validator.notified)
+	})
+
+	t.Run("an attempt rejected before it touches the state keeps the processed block's ids", func(t *testing.T) {
+		t.Parallel()
+
+		hdr := createBlockOnANewNode(t, true, true)
+
+		validator := newEpochStartCommitNode(t, true)
+		require.NoError(t, validator.mp.ProcessBlock(hdr, haveTime))
+
+		require.ErrorIs(t, validator.mp.ProcessBlock(hdr, nil), process.ErrNilHaveTimeHandler)
+
+		invalid := &block.Block{Header: &block.BlockHeader{Nonce: 7, Slot: 7, ParentHash: []byte("hash1")}, PubKeysBitmap: make([]byte, 21)}
+		require.ErrorIs(t, validator.mp.ProcessBlock(invalid, haveTime), process.ErrWrongNonceInBlock)
+
+		require.NoError(t, validator.mp.CommitBlock(hdr))
+		require.Equal(t, [][]string{{"1"}}, validator.notified)
+	})
+}
+
+func TestMetaProcessor_ProcessedBlockThatNeverCommitsLeavesNoSettledProposals(t *testing.T) {
+	t.Parallel()
+
+	newAbandonedEpochStartNode := func(t *testing.T) *epochStartCommitNode {
+		hdr := createBlockOnANewNode(t, true, true)
+		require.True(t, hdr.GetIsEpochStart())
+
+		validator := newEpochStartCommitNode(t, true)
+		require.NoError(t, validator.mp.ProcessBlock(hdr, haveTime))
+		validator.mp.RevertStateToSnapshot(hdr)
+		validator.isEpochStart.Store(false)
+
+		return validator
+	}
+
+	t.Run("the next block is processed", func(t *testing.T) {
+		t.Parallel()
+
+		next := createBlockOnANewNode(t, true, false)
+		require.False(t, next.GetIsEpochStart())
+
+		validator := newAbandonedEpochStartNode(t)
+		require.NoError(t, validator.mp.ProcessBlock(next, haveTime))
+		require.NoError(t, validator.mp.CommitBlock(next))
+		require.Empty(t, validator.notified)
+	})
+
+	t.Run("the next block is created", func(t *testing.T) {
+		t.Parallel()
+
+		validator := newAbandonedEpochStartNode(t)
+		next := createBlockOnNode(t, validator)
+		require.False(t, next.GetIsEpochStart())
+
+		require.NoError(t, validator.mp.CommitBlock(next))
+		require.Empty(t, validator.notified)
+	})
+
+	t.Run("the state reverts to an earlier block", func(t *testing.T) {
+		t.Parallel()
+
+		hdr := createBlockOnANewNode(t, true, true)
+
+		validator := newEpochStartCommitNode(t, true)
+		committedRoot, err := validator.mp.GetKAppAdapter().RootHash()
+		require.NoError(t, err)
+		require.NoError(t, validator.mp.ProcessBlock(hdr, haveTime))
+
+		earlier := &block.Block{Header: &block.BlockHeader{TrieRoot: []byte("roothash"), KAppsTrieRoot: committedRoot}}
+		require.NoError(t, validator.mp.RevertStateToBlock(earlier))
+
+		require.NoError(t, validator.mp.CommitBlock(hdr))
+		require.Empty(t, validator.notified)
+	})
+}
+
+func TestMetaProcessor_CommitWithNothingSettledDoesNotNotifyTheIndexer(t *testing.T) {
+	t.Parallel()
+
+	t.Run("an epoch start block settling no proposal", func(t *testing.T) {
+		t.Parallel()
+
+		hdr := createBlockOnANewNode(t, false, true)
+		require.True(t, hdr.GetIsEpochStart())
+
+		validator := newEpochStartCommitNode(t, false)
+		require.NoError(t, validator.mp.ProcessBlock(hdr, haveTime))
+		require.NoError(t, validator.mp.CommitBlock(hdr))
+		require.True(t, validator.blockIndexed.Load())
+		require.Empty(t, validator.notified)
+	})
+
+	t.Run("a block that is not an epoch start", func(t *testing.T) {
+		t.Parallel()
+
+		hdr := createBlockOnANewNode(t, false, false)
+		require.False(t, hdr.GetIsEpochStart())
+
+		validator := newEpochStartCommitNode(t, false)
+		validator.isEpochStart.Store(false)
+		require.NoError(t, validator.mp.ProcessBlock(hdr, haveTime))
+		require.NoError(t, validator.mp.CommitBlock(hdr))
+		require.True(t, validator.blockIndexed.Load())
+		require.Empty(t, validator.notified)
+	})
+}
+
 // finalizeProposalUpdates writes the settled parameters straight into the
 // in-memory proposalController, which RevertStateToSnapshot does not cover: it
 // restores every accounts DB, including the KApp trie copy of the controller,
@@ -1125,8 +1540,8 @@ func TestMetaProcessor_RejectedEpochStartWithSettledProposalsShouldNotNotifyInde
 // computing rewards and fees from parameters of a block that never committed.
 //
 // The write stays mid-processing (epochStartNativeStakingKapps reads
-// MaxEpochsUnclaimed back out of it in the same run), so ProcessBlock snapshots
-// the set up front and restores it on failure.
+// MaxEpochsUnclaimed back out of it in the same run), so the revert reloads the
+// set from the reverted KApp trie.
 func TestMetaProcessor_RejectedEpochStartMustRollBackProposalParameters(t *testing.T) {
 	t.Parallel()
 
@@ -1159,12 +1574,20 @@ func TestMetaProcessor_RejectedEpochStartMustRollBackProposalParameters(t *testi
 		})
 	}
 
-	newProcessor := func(t *testing.T) *blproc.MetaProcessorForTests {
+	// onRevert, when set, runs inside the accounts revert, which the rejection
+	// path calls right before it restores the proposal parameters
+	newProcessor := func(t *testing.T, onRevert func()) (*blproc.MetaProcessorForTests, kapps.ActiveProposalController) {
 		arguments := createMockMetaArguments()
+		withCurrentHeaderInEpoch(&arguments, 1)
 		arguments.AccountsDB[state.UserAccountsState] = &mock.AccountsStub{
-			JournalLenCalled:       func() int { return 0 },
-			RootHashCalled:         func() ([]byte, error) { return []byte("roothash"), nil },
-			RevertToSnapshotCalled: func(_ int) error { return nil },
+			JournalLenCalled: func() int { return 0 },
+			RootHashCalled:   func() ([]byte, error) { return []byte("roothash"), nil },
+			RevertToSnapshotCalled: func(_ int) error {
+				if onRevert != nil {
+					onRevert()
+				}
+				return nil
+			},
 		}
 
 		mpp, err := blproc.NewMetaProcessor(arguments)
@@ -1179,12 +1602,12 @@ func TestMetaProcessor_RejectedEpochStartMustRollBackProposalParameters(t *testi
 
 		SetProposal(t, mp, seedActiveProposal)
 
-		return mp
+		return mp, controller
 	}
 
 	// settling applies the parameter immediately: readers later in the same
 	// epoch start run depend on seeing it
-	mp := newProcessor(t)
+	mp, _ := newProcessor(t, nil)
 	initialValue := mp.GetActiveParameters()[paramKey].Value
 	require.NotEqual(t, settledValue, initialValue, "the test parameter must actually change")
 
@@ -1194,12 +1617,93 @@ func TestMetaProcessor_RejectedEpochStartMustRollBackProposalParameters(t *testi
 		"settling must apply the parameter in place for the rest of the run")
 
 	// but a block rejected afterwards must leave nothing behind
-	mp = newProcessor(t)
+	mp, _ = newProcessor(t, nil)
 	err = mp.ProcessBlock(newHeader(), haveTime)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), process.ErrRootStateDoesNotMatch.Error())
 	assert.Equal(t, initialValue, mp.GetActiveParameters()[paramKey].Value,
 		"a rejected epoch start block must not leave settled parameters behind")
+
+	// KLR-18 residual: the rollback is a write to the same set the API and the
+	// fee path read from other goroutines. Readers must never see a partially
+	// restored set, nor a value that was never live. Meaningful under -race.
+	t.Run("concurrent API and fee reads during the rollback", func(t *testing.T) {
+		// The accounts revert runs right before the restore, with the settled
+		// set still live. Holding it until the readers are looping guarantees
+		// they overlap the restore instead of relying on the scheduler.
+		const minReadsBeforeRestore = 100
+		var reads, readsAtRevert atomic.Int64
+		waitForReaders := func() {
+			deadline := time.Now().Add(5 * time.Second)
+			for reads.Load() < minReadsBeforeRestore && time.Now().Before(deadline) {
+				runtime.Gosched()
+			}
+			readsAtRevert.CompareAndSwap(0, reads.Load())
+		}
+
+		mp, controller := newProcessor(t, waitForReaders)
+		fullLen := len(mp.GetActiveParameters())
+		initialInt := controller.GetParameterInt(kapps.EnumParameter(paramKey))
+		settledInt := int64(1234)
+
+		// keep only the first failure: the readers loop until ProcessBlock
+		// returns, so reporting each one would repeat it thousands of times
+		var firstFailure atomic.Pointer[string]
+		fail := func(format string, args ...any) {
+			msg := fmt.Sprintf(format, args...)
+			firstFailure.CompareAndSwap(nil, &msg)
+		}
+
+		done := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-done:
+						return
+					default:
+					}
+
+					// API path (Node.GetProposalParameters)
+					params := mp.GetActiveParameters()
+					if len(params) != fullLen {
+						fail("API read returned %d parameters, want %d", len(params), fullLen)
+						return
+					}
+					param := params[paramKey]
+					if param == nil || (!bytes.Equal(param.Value, initialValue) && !bytes.Equal(param.Value, settledValue)) {
+						fail("API read returned parameter %d = %v, want %q or %q", paramKey, param, initialValue, settledValue)
+						return
+					}
+
+					// fee path (EconomicsData.GetParameterInt)
+					value := controller.GetParameterInt(kapps.EnumParameter(paramKey))
+					if value != initialInt && value != settledInt {
+						fail("fee read returned %d, want %d or %d", value, initialInt, settledInt)
+						return
+					}
+
+					reads.Add(1)
+				}
+			}()
+		}
+
+		err := mp.ProcessBlock(newHeader(), haveTime)
+		close(done)
+		wg.Wait()
+
+		if msg := firstFailure.Load(); msg != nil {
+			t.Fatal(*msg)
+		}
+		require.GreaterOrEqual(t, readsAtRevert.Load(), int64(minReadsBeforeRestore),
+			"the readers must already be running when the rollback restores the parameters")
+		require.Error(t, err)
+		require.Contains(t, err.Error(), process.ErrRootStateDoesNotMatch.Error())
+		assert.Equal(t, initialValue, mp.GetActiveParameters()[paramKey].Value)
+	})
 }
 
 // Round trip over an epoch start block: the proposer applies the side effects
@@ -1477,7 +1981,7 @@ func TestMetaProcessor_ProcessBlockWithMismatchedTxResultsCount(t *testing.T) {
 				Slot:    11,
 				TxCount: 1,
 			},
-			TxHashes:  [][]byte{[]byte("txHash")},
+			TxHashes:  [][]byte{(&sha256.Sha256{}).Compute("txHash")},
 			TxResults: txResults,
 		}
 	}
@@ -1508,13 +2012,13 @@ func TestMetaProcessor_ProcessBlockWithMismatchedTxResultsCount(t *testing.T) {
 	t.Run("missing tx results", func(t *testing.T) {
 		t.Parallel()
 
-		assert.Equal(t, process.ErrInvalidTXResultsCount, processBlock(t, nil, nil))
+		assert.ErrorIs(t, processBlock(t, nil, nil), process.ErrInvalidTXResultsCount)
 	})
 
 	t.Run("more tx results than tx hashes", func(t *testing.T) {
 		t.Parallel()
 
-		assert.Equal(t, process.ErrInvalidTXResultsCount, processBlock(t, []uint32{0, 0}, nil))
+		assert.ErrorIs(t, processBlock(t, []uint32{0, 0}, nil), process.ErrInvalidTXResultsCount)
 	})
 
 	t.Run("fork disabled: mismatch is not rejected here", func(t *testing.T) {
@@ -1527,7 +2031,7 @@ func TestMetaProcessor_ProcessBlockWithMismatchedTxResultsCount(t *testing.T) {
 
 		// The gate being inert must be observable, so pin the check the header
 		// falls through to instead of merely asserting the gate's error is absent.
-		assert.Equal(t, process.ErrTxRootHashDoesNotMatch, err)
+		assert.ErrorIs(t, err, process.ErrTxRootHashDoesNotMatch)
 	})
 }
 
@@ -1589,13 +2093,13 @@ func TestMetaProcessor_ProcessBlockRejectsMismatchedTxResultsOnFirstBlockOfActiv
 			Epoch:   activationEpoch,
 			TxCount: 1,
 		},
-		TxHashes:  [][]byte{[]byte("txHash")},
+		TxHashes:  [][]byte{(&sha256.Sha256{}).Compute("txHash")},
 		TxResults: nil,
 	}
 
 	err = mp.ProcessBlock(header, haveTime)
 
-	assert.Equal(t, process.ErrInvalidTXResultsCount, err)
+	assert.ErrorIs(t, err, process.ErrInvalidTXResultsCount)
 	assert.False(t, epochAdvanced,
 		"the header must be rejected before the epoch notifier is advanced, otherwise the "+
 			"gate is being read from the notifier instead of from the header's own epoch")
@@ -1785,6 +2289,26 @@ func TestMetaProcessor_CommitBlockStorageFailsForHeaderShouldErr(t *testing.T) {
 func TestMetaProcessor_CommitBlockOkValsShouldWork(t *testing.T) {
 	t.Parallel()
 
+	commitBlockOkVals(t, &mock.TransactionCoordinatorMock{})
+}
+
+// SC logs reach storage only through CommitBlock, and a flush failure must not fail it.
+func TestMetaProcessor_CommitBlockFlushesLogsOnce(t *testing.T) {
+	t.Parallel()
+
+	for _, flushErr := range []error{nil, errors.New("log flush failure")} {
+		flushCalls := 0
+		commitBlockOkVals(t, &mock.TransactionCoordinatorMock{
+			SaveLogsToStorageCalled: func() error {
+				flushCalls++
+				return flushErr
+			},
+		})
+		assert.Equal(t, 1, flushCalls)
+	}
+}
+
+func commitBlockOkVals(t *testing.T, txCoordinator process.TransactionCoordinator) {
 	mdp := initDataPool([]byte("tx_hash"))
 	rootHash := []byte("rootHash")
 	hdr := createMetaBlockHeader()
@@ -1827,6 +2351,7 @@ func TestMetaProcessor_CommitBlockOkValsShouldWork(t *testing.T) {
 	arguments.DataPool = mdp
 	arguments.AccountsDB[state.UserAccountsState] = accounts
 	arguments.AccountsDB[state.PeerAccountsState] = accounts
+	arguments.TxCoordinator = txCoordinator
 	arguments.ForkDetector = fd
 	arguments.Store = store
 	arguments.Hasher = &mock.HasherStub{
@@ -2154,6 +2679,7 @@ func TestMetaProcessor_ProcessProposalEndOfEpoch(t *testing.T) {
 		// only fired once the block is verified
 		proposalsToIndex []string
 		err              interface{}
+		forks            core.ForkController
 	}{
 		{
 			name: "Error ProposalController",
@@ -2293,12 +2819,17 @@ func TestMetaProcessor_ProcessProposalEndOfEpoch(t *testing.T) {
 			},
 			check: map[int32][]byte{1: []byte("50000000000")},
 			err:   "strconv.ParseInt: parsing \"invalid\": invalid syntax",
+			// before FixAuditChangesV6 an invalid approved value fails the block
+			forks: mock.NewForkControllerStub().SetFork("FixAuditChangesV6", false),
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			arguments := createMockMetaArguments()
+			if tt.forks != nil {
+				arguments.ForkController = tt.forks
+			}
 			mpp, err := blproc.NewMetaProcessor(arguments)
 			require.NoError(t, err)
 			mp := blproc.NewMetaProcessorForTests(mpp)
@@ -2324,6 +2855,549 @@ func TestMetaProcessor_ProcessProposalEndOfEpoch(t *testing.T) {
 			}
 		})
 	}
+}
+
+// settleApprovedProposal stores proposal 1 as approved with params and settles it at the
+// start of epoch 1.
+func settleApprovedProposal(t *testing.T, mp *blproc.MetaProcessorForTests, params map[int32][]byte) {
+	settleApprovedProposals(t, mp, 1, 1, params)
+}
+
+// settleApprovedProposals stores each params set as an approved proposal, numbered from
+// firstID, and settles them in that order at the start of epoch. The stored parameter set
+// is kept, so a later settlement builds on an earlier one.
+func settleApprovedProposals(t *testing.T, mp *blproc.MetaProcessorForTests, epoch uint32, firstID uint64, params ...map[int32][]byte) {
+	ids := make([]uint64, 0, len(params))
+	SetProposal(t, mp, func(pc *kapps.ProposalController, kApp state.KAppAccountHandler, mp *blproc.MetaProcessorForTests) ([]byte, error) {
+		for i, p := range params {
+			id := firstID + uint64(i)
+			err := mp.SetProposalKApp(kApp, id, &kapps.ProposalData{
+				Parameters: p,
+				Votes:      map[int32]int64{int32(kapps.ProposalData_VoteDetail_Yes): 10},
+			})
+			if err != nil {
+				return nil, err
+			}
+			ids = append(ids, id)
+		}
+
+		pc.ActiveProposals = map[uint32]*kapps.ActiveProposals{epoch: {ProposalIDs: ids}}
+		return mp.GetMarshalizer().Marshal(pc)
+	})
+
+	proposalsToIndex, err := mp.ProcessProposalsEndOfEpoch(&block.Block{Header: &block.BlockHeader{Nonce: 1, Slot: 1, Epoch: epoch}})
+	require.NoError(t, err)
+	require.Len(t, proposalsToIndex, len(params))
+}
+
+func storedProposal(t *testing.T, mp *blproc.MetaProcessorForTests, id uint64) *kapps.ProposalData {
+	acnt, err := mp.GetKAppAdapter().LoadAccount(kapps.ProposalKAppAddress)
+	require.NoError(t, err)
+	kApp, ok := acnt.(state.KAppAccountHandler)
+	require.True(t, ok)
+
+	proposal, err := mp.GetProposalKApp(kApp, id)
+	require.NoError(t, err)
+
+	return proposal
+}
+
+func TestMetaProcessor_EpochStartBackfillsMinKFIVoteAmountAfterTheFork(t *testing.T) {
+	t.Parallel()
+
+	key := int32(kapps.EnumParameter_MinKFIVoteAmount)
+	transfer := int32(kapps.EnumParameter_KAppFeeTransfer)
+	emptyEpochStart := &block.Block{Header: &block.BlockHeader{Nonce: 1, Slot: 1, Epoch: 1}}
+
+	newProcessorFrom := func(t *testing.T, arguments blproc.ArgMetaProcessor, edit func(map[int32]*kapps.Parameter)) *blproc.MetaProcessorForTests {
+		mpp, err := blproc.NewMetaProcessor(arguments)
+		require.NoError(t, err)
+		mp := blproc.NewMetaProcessorForTests(mpp)
+
+		beforeFork := mock.NewForkControllerStub()
+		beforeFork.FixAuditChangesV7Value = false
+		stored := kapps.InitialProposalParameters(beforeFork)
+		edit(stored)
+		SetProposal(t, mp, func(pc *kapps.ProposalController, _ state.KAppAccountHandler, mp *blproc.MetaProcessorForTests) ([]byte, error) {
+			pc.ActiveParameters = stored
+			return mp.GetMarshalizer().Marshal(pc)
+		})
+
+		live, err := kapps.NewProposalController(beforeFork)
+		require.NoError(t, err)
+		require.NoError(t, mpp.SetProposalController(live))
+
+		return mp
+	}
+
+	newProcessor := func(t *testing.T, forks *mock.ForkControllerStub, edit func(map[int32]*kapps.Parameter)) *blproc.MetaProcessorForTests {
+		arguments := createMockMetaArguments()
+		arguments.ForkController = forks
+
+		return newProcessorFrom(t, arguments, edit)
+	}
+
+	storedParameters := func(t *testing.T, mp *blproc.MetaProcessorForTests) map[int32]*kapps.Parameter {
+		acnt, err := mp.GetKAppAdapter().LoadAccount(kapps.ProposalKAppAddress)
+		require.NoError(t, err)
+		kApp, ok := acnt.(state.KAppAccountHandler)
+		require.True(t, ok)
+		controllerBytes, err := kApp.DataTrieTracker().RetrieveValue(kdautils.ProposalControllerKey)
+		require.NoError(t, err)
+		stored := &kapps.ProposalController{}
+		require.NoError(t, mp.GetMarshalizer().Unmarshal(stored, controllerBytes))
+
+		return stored.ActiveParameters
+	}
+
+	t.Run("an epoch start with nothing to settle gives the live set the default", func(t *testing.T) {
+		t.Parallel()
+
+		mp := newProcessor(t, mock.NewForkControllerStub(), func(map[int32]*kapps.Parameter) {})
+		require.NotContains(t, mp.GetActiveParameters(), key)
+
+		_, err := mp.ProcessProposalsEndOfEpoch(emptyEpochStart)
+		require.NoError(t, err)
+
+		require.Contains(t, mp.GetActiveParameters(), key)
+		assert.Equal(t, []byte("10000000"), mp.GetActiveParameters()[key].Value)
+		assert.Equal(t, kapps.EnumType_Int64, mp.GetActiveParameters()[key].Type)
+	})
+
+	t.Run("a settling epoch start stores the default", func(t *testing.T) {
+		t.Parallel()
+
+		mp := newProcessor(t, mock.NewForkControllerStub(), func(map[int32]*kapps.Parameter) {})
+		require.NotContains(t, storedParameters(t, mp), key)
+
+		settleApprovedProposal(t, mp, map[int32][]byte{transfer: []byte("1234")})
+
+		stored := storedParameters(t, mp)
+		require.Contains(t, stored, key)
+		assert.Equal(t, []byte("10000000"), stored[key].Value)
+		assert.Equal(t, []byte("1234"), stored[transfer].Value)
+		assert.Equal(t, []byte("10000000"), mp.GetActiveParameters()[key].Value)
+	})
+
+	t.Run("a stored value is kept when another parameter is backfilled", func(t *testing.T) {
+		t.Parallel()
+
+		mp := newProcessor(t, mock.NewForkControllerStub(), func(stored map[int32]*kapps.Parameter) {
+			stored[key] = &kapps.Parameter{Type: kapps.EnumType_Int64, Value: []byte("25000000")}
+			delete(stored, transfer)
+		})
+
+		settleApprovedProposal(t, mp, map[int32][]byte{int32(kapps.EnumParameter_KAppFeeFreeze): []byte("1234")})
+
+		stored := storedParameters(t, mp)
+		assert.Equal(t, []byte("25000000"), stored[key].Value)
+		assert.Contains(t, stored, transfer)
+		assert.Equal(t, []byte("25000000"), mp.GetActiveParameters()[key].Value)
+	})
+
+	t.Run("a stored value is kept when nothing needs backfilling", func(t *testing.T) {
+		t.Parallel()
+
+		mp := newProcessor(t, mock.NewForkControllerStub(), func(stored map[int32]*kapps.Parameter) {
+			stored[key] = &kapps.Parameter{Type: kapps.EnumType_Int64, Value: []byte("25000000")}
+		})
+
+		settleApprovedProposal(t, mp, map[int32][]byte{transfer: []byte("1234")})
+
+		assert.Equal(t, []byte("25000000"), storedParameters(t, mp)[key].Value)
+	})
+
+	t.Run("nothing is added before the fork", func(t *testing.T) {
+		t.Parallel()
+
+		forks := mock.NewForkControllerStub()
+		forks.FixAuditChangesV7Value = false
+		mp := newProcessor(t, forks, func(map[int32]*kapps.Parameter) {})
+
+		settleApprovedProposal(t, mp, map[int32][]byte{transfer: []byte("1234")})
+
+		assert.NotContains(t, storedParameters(t, mp), key)
+		assert.NotContains(t, mp.GetActiveParameters(), key)
+	})
+
+	t.Run("an epoch start with nothing to settle stores the default", func(t *testing.T) {
+		t.Parallel()
+
+		forks := mock.NewForkControllerStub()
+		mp := newProcessor(t, forks, func(stored map[int32]*kapps.Parameter) {
+			stored[transfer] = &kapps.Parameter{Type: kapps.EnumType_Int64, Value: []byte("1234")}
+		})
+		adapter := mp.GetKAppAdapter()
+		journalBefore := adapter.JournalLen()
+		rootBefore, err := adapter.RootHash()
+		require.NoError(t, err)
+		require.NotContains(t, storedParameters(t, mp), key)
+
+		proposalsToIndex, err := mp.ProcessProposalsEndOfEpoch(emptyEpochStart)
+		require.NoError(t, err)
+		assert.Nil(t, proposalsToIndex)
+		assert.Greater(t, adapter.JournalLen(), journalBefore)
+
+		rootAfter, err := adapter.RootHash()
+		require.NoError(t, err)
+		assert.NotEqual(t, rootBefore, rootAfter)
+
+		stored := storedParameters(t, mp)
+		require.Contains(t, stored, key)
+		assert.Equal(t, []byte("10000000"), stored[key].Value)
+		assert.Equal(t, kapps.EnumType_Int64, stored[key].Type)
+		assert.Equal(t, []byte("1234"), stored[transfer].Value)
+
+		acnt, err := adapter.LoadAccount(kapps.ProposalKAppAddress)
+		require.NoError(t, err)
+		kApp, ok := acnt.(state.KAppAccountHandler)
+		require.True(t, ok)
+		restarted, err := kApp.StartProposalsKApp(forks)
+		require.NoError(t, err)
+		assert.Equal(t, []byte("10000000"), restarted.GetActiveParameters()[key].Value)
+		assert.Empty(t, kApp.DataTrieTracker().DirtyData())
+	})
+
+	t.Run("a reverted epoch start takes the stored default back", func(t *testing.T) {
+		t.Parallel()
+
+		mp := newProcessor(t, mock.NewForkControllerStub(), func(map[int32]*kapps.Parameter) {})
+		adapter := mp.GetKAppAdapter()
+		snapshot := adapter.JournalLen()
+
+		_, err := mp.ProcessProposalsEndOfEpoch(emptyEpochStart)
+		require.NoError(t, err)
+		require.Contains(t, storedParameters(t, mp), key)
+
+		require.NoError(t, adapter.RevertToSnapshot(snapshot))
+		assert.NotContains(t, storedParameters(t, mp), key)
+	})
+
+	t.Run("a failed save fails the epoch start", func(t *testing.T) {
+		t.Parallel()
+
+		arguments := createMockMetaArguments()
+		arguments.ForkController = mock.NewForkControllerStub()
+		kApps := arguments.AccountsDB[state.KAppAccountsState]
+		expectedErr := errors.New("save failed")
+		saveErr := error(nil)
+		arguments.AccountsDB[state.KAppAccountsState] = &mock.AccountsStub{
+			LoadAccountCalled: kApps.LoadAccount,
+			SaveAccountCalled: func(account state.AccountHandler) error {
+				if saveErr != nil {
+					return saveErr
+				}
+				return kApps.SaveAccount(account)
+			},
+		}
+		mp := newProcessorFrom(t, arguments, func(map[int32]*kapps.Parameter) {})
+		saveErr = expectedErr
+
+		proposalsToIndex, err := mp.ProcessProposalsEndOfEpoch(emptyEpochStart)
+		assert.Equal(t, expectedErr, err)
+		assert.Nil(t, proposalsToIndex)
+	})
+
+	t.Run("nothing is stored before the fork with nothing to merge", func(t *testing.T) {
+		t.Parallel()
+
+		forks := mock.NewForkControllerStub()
+		forks.FixAuditChangesV7Value = false
+		mp := newProcessor(t, forks, func(map[int32]*kapps.Parameter) {})
+		adapter := mp.GetKAppAdapter()
+		journalBefore := adapter.JournalLen()
+		storedBefore := storedParameters(t, mp)
+
+		proposalsToIndex, err := mp.ProcessProposalsEndOfEpoch(emptyEpochStart)
+		require.NoError(t, err)
+		assert.Nil(t, proposalsToIndex)
+
+		assert.Equal(t, journalBefore, adapter.JournalLen())
+		assert.Equal(t, storedBefore, storedParameters(t, mp))
+	})
+
+	t.Run("nothing is stored before the fork when an older parameter is merged", func(t *testing.T) {
+		t.Parallel()
+
+		deposit := int32(kapps.EnumParameter_KAppFeeDeposit)
+		forks := mock.NewForkControllerStub()
+		forks.FixAuditChangesV7Value = false
+		mp := newProcessor(t, forks, func(stored map[int32]*kapps.Parameter) {
+			delete(stored, deposit)
+		})
+		adapter := mp.GetKAppAdapter()
+		journalBefore := adapter.JournalLen()
+		rootBefore, err := adapter.RootHash()
+		require.NoError(t, err)
+		storedBefore := storedParameters(t, mp)
+		require.NotContains(t, storedBefore, deposit)
+
+		proposalsToIndex, err := mp.ProcessProposalsEndOfEpoch(emptyEpochStart)
+		require.NoError(t, err)
+		assert.Nil(t, proposalsToIndex)
+
+		assert.Equal(t, journalBefore, adapter.JournalLen())
+		rootAfter, err := adapter.RootHash()
+		require.NoError(t, err)
+		assert.Equal(t, rootBefore, rootAfter)
+		assert.Equal(t, storedBefore, storedParameters(t, mp))
+		assert.Contains(t, mp.GetActiveParameters(), deposit)
+		assert.NotContains(t, mp.GetActiveParameters(), key)
+	})
+
+	t.Run("nothing is stored after the fork when the stored set holds the default", func(t *testing.T) {
+		t.Parallel()
+
+		mp := newProcessor(t, mock.NewForkControllerStub(), func(stored map[int32]*kapps.Parameter) {
+			stored[key] = &kapps.Parameter{Type: kapps.EnumType_Int64, Value: []byte("25000000")}
+		})
+		adapter := mp.GetKAppAdapter()
+		journalBefore := adapter.JournalLen()
+		rootBefore, err := adapter.RootHash()
+		require.NoError(t, err)
+
+		proposalsToIndex, err := mp.ProcessProposalsEndOfEpoch(emptyEpochStart)
+		require.NoError(t, err)
+		assert.Nil(t, proposalsToIndex)
+
+		assert.Equal(t, journalBefore, adapter.JournalLen())
+		rootAfter, err := adapter.RootHash()
+		require.NoError(t, err)
+		assert.Equal(t, rootBefore, rootAfter)
+		assert.Equal(t, []byte("25000000"), storedParameters(t, mp)[key].Value)
+	})
+
+	t.Run("an epoch start settling a proposal saves the account once", func(t *testing.T) {
+		t.Parallel()
+
+		arguments := createMockMetaArguments()
+		arguments.ForkController = mock.NewForkControllerStub()
+		kApps := arguments.AccountsDB[state.KAppAccountsState]
+		saves := 0
+		arguments.AccountsDB[state.KAppAccountsState] = &mock.AccountsStub{
+			LoadAccountCalled: kApps.LoadAccount,
+			SaveAccountCalled: func(account state.AccountHandler) error {
+				saves++
+				return kApps.SaveAccount(account)
+			},
+		}
+		mp := newProcessorFrom(t, arguments, func(map[int32]*kapps.Parameter) {})
+		SetProposal(t, mp, func(pc *kapps.ProposalController, kApp state.KAppAccountHandler, mp *blproc.MetaProcessorForTests) ([]byte, error) {
+			err := mp.SetProposalKApp(kApp, 1, &kapps.ProposalData{
+				Parameters: map[int32][]byte{transfer: []byte("1234")},
+				Votes:      map[int32]int64{int32(kapps.ProposalData_VoteDetail_Yes): 10},
+			})
+			if err != nil {
+				return nil, err
+			}
+
+			pc.ActiveProposals = map[uint32]*kapps.ActiveProposals{1: {ProposalIDs: []uint64{1}}}
+			return mp.GetMarshalizer().Marshal(pc)
+		})
+		saves = 0
+
+		proposalsToIndex, err := mp.ProcessProposalsEndOfEpoch(emptyEpochStart)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"1"}, proposalsToIndex)
+		assert.Equal(t, 1, saves)
+
+		stored := storedParameters(t, mp)
+		assert.Equal(t, []byte("10000000"), stored[key].Value)
+		assert.Equal(t, []byte("1234"), stored[transfer].Value)
+		assert.Equal(t, kapps.ProposalData_ApprovedProposal, storedProposal(t, mp, 1).ProposalStatus)
+	})
+}
+
+// From FixAuditChangesV6 an approved proposal holding an invalid parameter is denied whole
+// rather than applied in part, and the epoch start block still settles: failing it would
+// fail identically on every node and every retry. Proposals settle one by one, so another
+// proposal in the same epoch still lands.
+func TestMetaProcessor_ProcessProposalEndOfEpochDeniesAProposalWithAnInvalidParameter(t *testing.T) {
+	t.Parallel()
+
+	arguments := createMockMetaArguments()
+	arguments.ForkController = mock.NewForkControllerStub()
+	mpp, err := blproc.NewMetaProcessor(arguments)
+	require.NoError(t, err)
+	mp := blproc.NewMetaProcessorForTests(mpp)
+
+	before := mp.GetActiveParameters()
+	createValidator := int32(kapps.EnumParameter_KAppFeeCreateValidator)
+	transfer := int32(kapps.EnumParameter_KAppFeeTransfer)
+	threshold := int32(kapps.EnumParameter_MinKFIStakedToEnableProposals)
+
+	settleApprovedProposals(t, mp, 1, 1,
+		// a valid fee next to a negative one: neither lands
+		map[int32][]byte{createValidator: []byte("1234"), transfer: []byte("-1")},
+		// above the KFI staked, which no check compares against: an in-range threshold settles
+		map[int32][]byte{threshold: []byte("2000000000000")},
+	)
+
+	assert.Equal(t, kapps.ProposalData_DeniedProposal, storedProposal(t, mp, 1).ProposalStatus)
+	assert.Equal(t, kapps.ProposalData_ApprovedProposal, storedProposal(t, mp, 2).ProposalStatus)
+
+	params := mp.GetActiveParameters()
+	assert.Equal(t, before[createValidator].Value, params[createValidator].Value)
+	assert.Equal(t, before[transfer].Value, params[transfer].Value)
+	assert.Equal(t, []byte("2000000000000"), params[threshold].Value)
+}
+
+// The live parameter set sits outside the accounts snapshot, so both revert paths reload
+// it from the KApp trie: otherwise a slot timeout, a failed commit or a sync rollback past
+// an epoch start leaves the parameters it settled in effect.
+func TestMetaProcessor_RevertReloadsProposalParameters(t *testing.T) {
+	t.Parallel()
+
+	key := int32(kapps.EnumParameter_KAppFeeCreateValidator)
+
+	t.Run("RevertStateToSnapshot", func(t *testing.T) {
+		t.Parallel()
+
+		arguments := createMockMetaArguments()
+		mpp, err := blproc.NewMetaProcessor(arguments)
+		require.NoError(t, err)
+		mp := blproc.NewMetaProcessorForTests(mpp)
+
+		// a committed value other than the default, so only a reload from the trie restores it
+		settleApprovedProposal(t, mp, map[int32][]byte{key: []byte("1234")})
+		_, err = arguments.AccountsDB[state.KAppAccountsState].Commit()
+		require.NoError(t, err)
+
+		settleApprovedProposals(t, mp, 2, 2, map[int32][]byte{key: []byte("5678")})
+		require.Equal(t, []byte("5678"), mp.GetActiveParameters()[key].Value)
+
+		// through the interface Worker.Extend calls it on
+		var blockProcessor process.BlockProcessor = mpp
+		blockProcessor.RevertStateToSnapshot(nil)
+
+		assert.Equal(t, []byte("1234"), mp.GetActiveParameters()[key].Value)
+	})
+
+	t.Run("RevertStateToBlock", func(t *testing.T) {
+		t.Parallel()
+
+		arguments := createMockMetaArguments()
+		arguments.AccountsDB[state.UserAccountsState] = &mock.AccountsStub{
+			RecreateTrieCalled: func([]byte) error { return nil },
+		}
+		mpp, err := blproc.NewMetaProcessor(arguments)
+		require.NoError(t, err)
+		mp := blproc.NewMetaProcessorForTests(mpp)
+
+		// a committed value other than the default, so only a reload from the trie restores it
+		settleApprovedProposal(t, mp, map[int32][]byte{key: []byte("1234")})
+		kappsRoot, err := arguments.AccountsDB[state.KAppAccountsState].Commit()
+		require.NoError(t, err)
+
+		settleApprovedProposals(t, mp, 2, 2, map[int32][]byte{key: []byte("5678")})
+		_, err = arguments.AccountsDB[state.KAppAccountsState].Commit()
+		require.NoError(t, err)
+		require.Equal(t, []byte("5678"), mp.GetActiveParameters()[key].Value)
+
+		err = mpp.RevertStateToBlock(&block.Block{Header: &block.BlockHeader{KAppsTrieRoot: kappsRoot}})
+		require.NoError(t, err)
+
+		assert.Equal(t, []byte("1234"), mp.GetActiveParameters()[key].Value)
+	})
+
+	// Genesis holds no proposal KApp (startup writes it, block 1 commits it), so rolling
+	// block 1 back must fall back to the defaults instead of failing the rollback.
+	t.Run("RevertStateToBlock to genesis", func(t *testing.T) {
+		t.Parallel()
+
+		arguments := createMockMetaArguments()
+		arguments.AccountsDB[state.UserAccountsState] = &mock.AccountsStub{
+			RecreateTrieCalled: func([]byte) error { return nil },
+		}
+		mpp, err := blproc.NewMetaProcessor(arguments)
+		require.NoError(t, err)
+		mp := blproc.NewMetaProcessorForTests(mpp)
+
+		settleApprovedProposal(t, mp, map[int32][]byte{key: []byte("1234")})
+		_, err = arguments.AccountsDB[state.KAppAccountsState].Commit()
+		require.NoError(t, err)
+
+		err = mpp.RevertStateToBlock(&block.Block{Header: &block.BlockHeader{KAppsTrieRoot: trie.EmptyTrieHash}})
+		require.NoError(t, err)
+
+		defaults := kapps.InitialProposalParameters(arguments.ForkController)
+		assert.Equal(t, defaults[key].Value, mp.GetActiveParameters()[key].Value)
+	})
+}
+
+// A node restarted on a committed chain has its epoch notifier at 0 until the first block
+// advances it. If that first block is rejected, the revert must restore the fork flags of the
+// committed head, not of epoch 0: the reload backfills the defaults of the forks active at the
+// restored epoch, and the smart contract ones (GasMultiplier among them) are not in the trie. At
+// epoch 0 they were dropped, every contract call then got 0 gas, and the block failed on its
+// fees on every retry.
+func TestMetaProcessor_RevertOfTheFirstBlockAfterRestartKeepsTheCommittedEpochDefaults(t *testing.T) {
+	t.Parallel()
+
+	const committedEpoch = uint32(5)
+	gasMultiplier := int32(kapps.EnumParameter_GasMultiplier)
+	maxGasPerTX := int32(kapps.EnumParameter_MaxGasPerTX)
+
+	epochNotifier := notifier.NewGenericEpochNotifier()
+	forkController, err := fork.NewForkController(config.EnableEpochs{SmartContracts: 1, FixAuditChanges: 1}, epochNotifier)
+	require.NoError(t, err)
+
+	arguments := createMockMetaArguments()
+	arguments.EpochNotifier = epochNotifier
+	arguments.ForkController = forkController
+	arguments.BlockChain = &mock.BlockChainMock{
+		GetGenesisHeaderCalled: createTestBlockchain().GetGenesisHeaderCalled,
+		GetCurrentBlockHeaderCalled: func() data.HeaderHandler {
+			return &block.Block{Header: &block.BlockHeader{Nonce: 0, Slot: 1, Epoch: committedEpoch}}
+		},
+	}
+	// fails once the epoch has been advanced, so it reaches the rollback of ProcessBlock
+	expectedErr := errors.New("block transactions failure")
+	arguments.TxCoordinator = &mock.TransactionCoordinatorMock{
+		ProcessBlockTransactionsCalled: func(*block.Block, func() time.Duration, bool) (data.ProcessResults, error) {
+			return nil, expectedErr
+		},
+	}
+	arguments.AccountsDB[state.UserAccountsState] = &mock.AccountsStub{
+		JournalLenCalled:       func() int { return 0 },
+		RevertToSnapshotCalled: func(_ int) error { return nil },
+	}
+
+	mpp, err := blproc.NewMetaProcessor(arguments)
+	require.NoError(t, err)
+	mp := blproc.NewMetaProcessorForTests(mpp)
+
+	// the committed trie holds the controller as it was stored before the smart contract fork
+	// defaults were ever merged into it
+	SetProposal(t, mp, func(pc *kapps.ProposalController, _ state.KAppAccountHandler, mp *blproc.MetaProcessorForTests) ([]byte, error) {
+		pc.ActiveParameters = kapps.InitialProposalParameters(forkController)
+		return mp.GetMarshalizer().Marshal(pc)
+	})
+	_, err = arguments.AccountsDB[state.KAppAccountsState].Commit()
+	require.NoError(t, err)
+	require.NotContains(t, kapps.InitialProposalParameters(forkController), gasMultiplier,
+		"precondition: at epoch 0 the smart contract defaults are not part of the initial set")
+
+	// the live set a node at the committed epoch holds, then the state right after a restart
+	epochNotifier.CheckEpoch(committedEpoch)
+	controller, err := kapps.NewProposalController(forkController)
+	require.NoError(t, err)
+	require.NoError(t, mpp.SetProposalController(controller))
+	require.Contains(t, mp.GetActiveParameters(), gasMultiplier)
+	epochNotifier.CheckEpoch(0)
+
+	hdr := createEpochStartHeaderForProcess()
+	hdr.Header.IsEpochStart = false
+	hdr.Header.Epoch = committedEpoch
+	hdr.Header.Slot = 2
+
+	err = mpp.ProcessBlock(hdr, haveTime)
+	require.ErrorIs(t, err, expectedErr)
+
+	params := mp.GetActiveParameters()
+	assert.Contains(t, params, gasMultiplier, "a contract call would be given 0 gas")
+	assert.Contains(t, params, maxGasPerTX)
+	assert.True(t, forkController.EnableSmartContracts(), "fork flags must be those of the committed epoch")
 }
 
 func SetProposal(
@@ -2512,13 +3586,14 @@ func TestMetaProcessor_CreateEpochStartBodyWithInvalidTxCountShouldErr(t *testin
 	t.Parallel()
 
 	hdr := createMetaBlockHeader()
+	hdr.Header.TxCount = 1
 
 	arguments := createMockMetaArguments()
 
 	mp, err := blproc.NewMetaProcessor(arguments)
 	require.NoError(t, err)
 	err = mp.CreateEpochStartHeader(hdr)
-	require.Error(t, err, "invalid block tx count")
+	require.ErrorIs(t, err, process.ErrInvalidTXCount)
 }
 
 func TestMetaProcessor_CreateAndProcessWithInvalidProcess(t *testing.T) {
@@ -2741,12 +3816,13 @@ func TestMetaProcessor_CommitBlockCallsEventsProcessor(t *testing.T) {
 	mdp := initDataPool([]byte("tx_hash"))
 	rootHash := []byte("rootHash")
 	hdr := createMetaBlockHeader()
-	hdr.Header.PrevRandSeed = []byte("prevRandSeed")
 	hdr.PubKeysBitmap = []byte{0x01}
 
 	marshalerMock := &mock.MarshalizerMock{}
+	committed := false
 	accounts := &mock.AccountsStub{
 		CommitCalled: func() ([]byte, error) {
+			committed = true
 			return rootHash, nil
 		},
 		RootHashCalled: func() ([]byte, error) {
@@ -2773,11 +3849,14 @@ func TestMetaProcessor_CommitBlockCallsEventsProcessor(t *testing.T) {
 	store := initStore()
 	store.AddStorer(retriever.BlockUnit, hdrUnit)
 
-	var saveBlockCalled bool
+	// the indexer resolves account documents from live state inside SaveBlock, so it
+	// must run after commitAll and before CommitBlock returns (KLR-68)
+	var saveBlockCalled, committedAtSave bool
 	eventsProc := &mock.EventsProcessorStub{
 		EnabledCalled: func() bool { return true },
 		SaveBlockCalled: func(args *indexer.ArgsSaveBlockData) {
 			saveBlockCalled = true
+			committedAtSave = committed
 		},
 	}
 
@@ -2815,6 +3894,7 @@ func TestMetaProcessor_CommitBlockCallsEventsProcessor(t *testing.T) {
 	err = mp.CommitBlock(hdr)
 	assert.Nil(t, err)
 	assert.True(t, saveBlockCalled)
+	assert.True(t, committedAtSave, "SaveBlock must see the committed state")
 }
 
 type epochAwareRequestHandler struct {
@@ -2830,6 +3910,8 @@ func (rh *epochAwareRequestHandler) SetEpoch(epoch uint32) {
 type processBlockTestDeps struct {
 	currentHeader  data.HeaderHandler
 	currentHash    []byte
+	genesisHeader  data.HeaderHandler
+	genesisHash    []byte
 	trigger        process.EpochStartTriggerHandler
 	requestHandler *epochAwareRequestHandler
 	hook           *contextmock.BlockchainHookStub
@@ -2841,6 +3923,7 @@ type processBlockTestDeps struct {
 func newEpochStartTriggerForProcessBlock(
 	t *testing.T,
 	forkController core.ForkController,
+	hasher hashing.Hasher,
 	epoch uint32,
 	epochStartSlot uint64,
 	slotsPerEpoch uint64,
@@ -2848,7 +3931,12 @@ func newEpochStartTriggerForProcessBlock(
 	t.Helper()
 	store := retriever.NewChainStorer()
 	store.AddStorer(retriever.BootstrapUnit, createMemUnit())
-	store.AddStorer(retriever.BlockUnit, createMemUnit())
+	blocks := createMemUnit()
+	store.AddStorer(retriever.BlockUnit, blocks)
+	// genesis is stored as the epoch 0 start, which a revert from epoch 1 reads back
+	genesis, err := marshalizer.Marshal(&block.Block{Header: &block.BlockHeader{IsEpochStart: true}})
+	require.NoError(t, err)
+	require.NoError(t, blocks.Put([]byte(core.EpochStartIdentifier(0)), genesis))
 	trigger, err :=
 		epochStart.NewEpochStartTrigger(&epochStart.ArgsNewEpochStartTrigger{
 			GenesisTime:        time.Unix(0, 0),
@@ -2857,7 +3945,7 @@ func newEpochStartTriggerForProcessBlock(
 			SlotsPerEpoch:      slotsPerEpoch,
 			EpochStartNotifier: notifier.NewEpochStartSubscriptionHandler(),
 			Marshalizer:        marshalizer,
-			Hasher:             &sha256.Sha256{},
+			Hasher:             hasher,
 			Storage:            store,
 			ForkController:     forkController,
 		})
@@ -2870,7 +3958,13 @@ func newMetaProcessorForProcessBlock(t *testing.T, deps processBlockTestDeps) pr
 	args := createMockMetaArguments()
 	args.BlockChain = &mock.BlockChainMock{
 		GetGenesisHeaderCalled: func() data.HeaderHandler {
+			if deps.genesisHeader != nil {
+				return deps.genesisHeader
+			}
 			return &block.Block{Header: &block.BlockHeader{Nonce: 0}}
+		},
+		GetGenesisHeaderHashCalled: func() []byte {
+			return deps.genesisHash
 		},
 		GetCurrentBlockHeaderCalled: func() data.HeaderHandler {
 			return deps.currentHeader
@@ -2935,7 +4029,7 @@ func TestMetaProcessor_ProcessBlockRejectsEpochTwoAheadWithoutMutatingState(t *t
 		},
 	}
 	args := createMockMetaArguments()
-	trigger := newEpochStartTriggerForProcessBlock(t, args.ForkController, currentEpoch,
+	trigger := newEpochStartTriggerForProcessBlock(t, args.ForkController, args.Hasher, currentEpoch,
 		epochStartSlot, slotsPerEpoch)
 	reverts := 0
 	mp := newMetaProcessorForProcessBlock(t, processBlockTestDeps{
@@ -3009,7 +4103,7 @@ func TestMetaProcessor_ProcessBlockRestoresEpochStateOnLateFailure(t *testing.T)
 	requestHandler.SetEpoch(currentEpoch)
 	hook := &contextmock.BlockchainHookStub{}
 	args := createMockMetaArguments()
-	trigger := newEpochStartTriggerForProcessBlock(t, args.ForkController, currentEpoch,
+	trigger := newEpochStartTriggerForProcessBlock(t, args.ForkController, args.Hasher, currentEpoch,
 		epochStartSlot, slotsPerEpoch)
 	reverts := 0
 	reachedPostEpochCheck := false
@@ -3079,7 +4173,7 @@ func TestMetaProcessor_ProcessBlockRestoresEpochStateWhenTimeIsOut(t *testing.T)
 	requestHandler.SetEpoch(currentEpoch)
 	hook := &contextmock.BlockchainHookStub{}
 	args := createMockMetaArguments()
-	trigger := newEpochStartTriggerForProcessBlock(t, args.ForkController, currentEpoch,
+	trigger := newEpochStartTriggerForProcessBlock(t, args.ForkController, args.Hasher, currentEpoch,
 		epochStartSlot, slotsPerEpoch)
 	reverts := 0
 	reachedPostEpochCheck := false
@@ -3117,4 +4211,1182 @@ func TestMetaProcessor_ProcessBlockRestoresEpochStateWhenTimeIsOut(t *testing.T)
 	assert.False(t, trigger.IsEpochStart(), "epoch start trigger must leave epoch start state when processing times out")
 	assert.Equal(t, currentEpoch, epochNotifier.CurrentEpoch(), "epoch notifier must be restored when processing times out")
 	assert.Equal(t, currentEpoch, requestHandler.epoch, "request handler epoch must be restored when processing times out")
+}
+
+// Before block 1 the head is nil. A processed block sets the hook, and the revert must put
+// genesis back, which is what the hook was serving.
+func TestMetaProcessor_ProcessBlockRestoresGenesisHookWhenHeadIsNil(t *testing.T) {
+	genesis := &block.Block{Header: &block.BlockHeader{Nonce: 0}}
+	var hookHeader data.HeaderHandler
+	hook := &contextmock.BlockchainHookStub{
+		SetCurrentHeaderCalled: func(hdr data.HeaderHandler) { hookHeader = hdr },
+	}
+	epochNotifier := notifier.NewGenericEpochNotifier()
+	requestHandler := &epochAwareRequestHandler{}
+	args := createMockMetaArguments()
+	trigger := newEpochStartTriggerForProcessBlock(t, args.ForkController, args.Hasher, 0, 0, 100)
+	reverts := 0
+	mp := newMetaProcessorForProcessBlock(t, processBlockTestDeps{
+		genesisHeader:  genesis,
+		trigger:        trigger,
+		requestHandler: requestHandler,
+		hook:           hook,
+		epochNotifier:  epochNotifier,
+		reverts:        &reverts,
+	})
+
+	err := mp.ProcessBlock(&block.Block{Header: &block.BlockHeader{
+		Nonce: 1,
+		Slot:  1,
+	}}, func() time.Duration { return -1 })
+	require.ErrorIs(t, err, process.ErrTimeIsOut)
+	assert.Same(t, genesis, hookHeader)
+}
+
+// epochStartRevertNode is a metaProcessor with a real epoch start trigger, plus probes for the
+// in-memory epoch state that ProcessBlock and CreateBlock advance before the block commits.
+type epochStartRevertNode struct {
+	mp             process.BlockProcessor
+	head           *block.Block
+	accountsDB     map[state.AccountsDbIdentifier]state.AccountsAdapter
+	trigger        process.EpochStartTriggerHandler
+	epochNotifier  process.EpochNotifier
+	forks          core.ForkController
+	params         kapps.ActiveProposalController
+	requestHandler *epochAwareRequestHandler
+	hookHeader     data.HeaderHandler
+	peerHeader     data.HeaderHandler
+}
+
+// the smart contract fork activates at epoch 1, so the epoch start block merges its defaults
+// (MaxGasPerBlock among them) into the live parameters
+func newEpochStartRevertNode(t *testing.T, head *block.Block, headHash []byte, slotsPerEpoch uint64) *epochStartRevertNode {
+	t.Helper()
+
+	node := &epochStartRevertNode{head: head, requestHandler: &epochAwareRequestHandler{}}
+	node.requestHandler.SetEpoch(head.GetEpoch())
+
+	epochNotifier := notifier.NewGenericEpochNotifier()
+	epochNotifier.CheckEpoch(head.GetEpoch())
+	node.epochNotifier = epochNotifier
+	forks, err := fork.NewForkController(config.EnableEpochs{SmartContracts: 1}, epochNotifier)
+	require.NoError(t, err)
+	node.forks = forks
+
+	arguments := createMockMetaArguments()
+	arguments.ForkController = forks
+	arguments.Hasher = &mock.HasherStub{ComputeCalled: func(_ string) []byte { return headHash }}
+	arguments.BlockChain = &mock.BlockChainMock{
+		GetCurrentBlockHeaderCalled:     func() data.HeaderHandler { return head },
+		GetCurrentBlockHeaderHashCalled: func() []byte { return headHash },
+		GetGenesisHeaderCalled: func() data.HeaderHandler {
+			return &block.Block{Header: &block.BlockHeader{}}
+		},
+	}
+	arguments.ForkDetector = &mock.ForkDetectorMock{
+		AddHeaderCalled: func(data.HeaderHandler, []byte, process.BlockHeaderState, []data.HeaderHandler, [][]byte) error {
+			return nil
+		},
+		GetHighestFinalBlockNonceCalled: func() uint64 { return 0 },
+	}
+	arguments.EpochNotifier = epochNotifier
+	arguments.RequestHandler = node.requestHandler
+	arguments.BlockChainHook = &contextmock.BlockchainHookStub{
+		SetCurrentHeaderCalled: func(hdr data.HeaderHandler) { node.hookHeader = hdr },
+	}
+	arguments.ValidatorStatisticsProcessor = &mock.ValidatorStatisticsProcessorStub{
+		RevertPeerStateCalled: func(hdr data.HeaderHandler) error { node.peerHeader = hdr; return nil },
+	}
+	node.trigger = newEpochStartTriggerForProcessBlock(t, arguments.ForkController, arguments.Hasher, head.GetEpoch(), 0, slotsPerEpoch)
+	arguments.EpochStartTrigger = node.trigger
+
+	// the committed proposal controller as stored at the head epoch: createKappsAccountsDB seeds
+	// it with every fork on, so it would already hold the defaults this fork adds at epoch 1
+	kApps := arguments.AccountsDB[state.KAppAccountsState]
+	proposalKApp := loadKAppAccount(kApps, kapps.ProposalKAppAddress)
+	controllerBytes, err := arguments.Marshalizer.Marshal(kapps.NewInitialProposalController(forks))
+	require.NoError(t, err)
+	require.NoError(t, proposalKApp.DataTrieTracker().SaveKeyValue(kdautils.ProposalControllerKey, controllerBytes))
+	require.NoError(t, kApps.SaveAccount(proposalKApp))
+	_, err = kApps.Commit()
+	require.NoError(t, err)
+
+	mp, err := blproc.NewMetaProcessor(arguments)
+	require.NoError(t, err)
+
+	pc, _ := kapps.NewProposalController(arguments.ForkController)
+	_ = mp.SetProposalController(pc)
+	_ = arguments.KAppController.SetProposalController(pc)
+	_ = arguments.KAppController.GetValidatorsKApp().SetKAppController(arguments.KAppController)
+	node.mp = mp
+	node.params = pc
+	node.accountsDB = arguments.AccountsDB
+
+	return node
+}
+
+// KLC-2814: an epoch start block that is processed or created but never committed - the slot
+// timed out and Worker.Extend reverted it - must hand back the epoch state it advanced. A
+// trigger left in epoch start at slot S makes every node that fetches blocks over the blocks
+// topic reject the epoch start block retried at S+1.
+func TestMetaProcessor_RevertStateToSnapshotUndoesAnUncommittedEpochStart(t *testing.T) {
+	t.Parallel()
+
+	const (
+		slotsPerEpoch  = uint64(6)
+		epochStartSlot = slotsPerEpoch
+		headNonce      = uint64(6)
+	)
+	headHash := []byte("head-hash")
+	head := &block.Block{Header: &block.BlockHeader{Nonce: headNonce, Slot: epochStartSlot - 1}}
+
+	propose := func(t *testing.T, slots uint64) (*epochStartRevertNode, *block.Block) {
+		t.Helper()
+		leader := newEpochStartRevertNode(t, head, headHash, slots)
+		created, err := leader.mp.CreateBlock(&block.Block{Header: &block.BlockHeader{
+			Nonce:      headNonce + 1,
+			Slot:       epochStartSlot,
+			ParentHash: headHash,
+		}}, func() bool { return true })
+		require.NoError(t, err)
+
+		hdr, ok := created.(*block.Block)
+		require.True(t, ok)
+		return leader, hdr
+	}
+
+	// the epoch start block a leader proposes at the first slot of epoch 1
+	proposeEpochStart := func(t *testing.T) (*epochStartRevertNode, *block.Block) {
+		t.Helper()
+		leader, hdr := propose(t, slotsPerEpoch)
+		require.True(t, hdr.GetIsEpochStart())
+		require.Equal(t, uint32(1), hdr.GetEpoch())
+		return leader, hdr
+	}
+
+	maxGasPerBlock := int32(kapps.EnumParameter_MaxGasPerBlock)
+
+	requireAdvanced := func(t *testing.T, node *epochStartRevertNode) {
+		require.True(t, node.trigger.IsEpochStart(), "precondition: the block put the trigger in epoch start")
+		require.Equal(t, uint32(1), node.trigger.Epoch())
+		require.Equal(t, uint32(1), node.epochNotifier.CurrentEpoch())
+		require.True(t, node.forks.EnableSmartContracts())
+		require.Contains(t, node.params.GetActiveParameters(), maxGasPerBlock,
+			"precondition: the block merged the defaults of the fork it activates")
+	}
+
+	// the committed epoch's trigger and flags, then a reload with only its defaults: a reload run
+	// before the flags are restored backfills the reverted epoch's ones
+	assertCommittedEpochState := func(t *testing.T, node *epochStartRevertNode) {
+		assert.False(t, node.trigger.IsEpochStart(), "a retried epoch start block would be rejected by the interceptor")
+		assert.Equal(t, uint32(0), node.trigger.Epoch())
+		assert.Equal(t, uint64(0), node.trigger.EpochStartSlot())
+		assert.Equal(t, uint64(0), node.trigger.PrevEpochStartSlot())
+		assert.Equal(t, uint32(0), node.epochNotifier.CurrentEpoch())
+		assert.False(t, node.forks.EnableSmartContracts(), "fork flags must be back in the committed epoch")
+		assert.NotContains(t, node.params.GetActiveParameters(), maxGasPerBlock,
+			"the live parameters must be back to the committed epoch's")
+		assert.Equal(t, uint32(0), node.requestHandler.epoch)
+		assert.Same(t, node.head, node.hookHeader)
+	}
+
+	assertSettledEpochStart := func(t *testing.T, node *epochStartRevertNode) {
+		assert.False(t, node.trigger.IsEpochStart(), "the commit settled the epoch start")
+		assert.Equal(t, uint32(1), node.trigger.Epoch())
+		assert.Equal(t, epochStartSlot, node.trigger.EpochStartSlot())
+	}
+
+	// a node whose rollback target carries the roots of its own tries
+	newRollbackNode := func(t *testing.T, slotsPerEpoch uint64) *epochStartRevertNode {
+		rollbackHead := &block.Block{Header: &block.BlockHeader{Nonce: headNonce, Slot: epochStartSlot - 1}}
+		node := newEpochStartRevertNode(t, rollbackHead, headHash, slotsPerEpoch)
+		userAccounts, ok := node.accountsDB[state.UserAccountsState].(*mock.AccountsStub)
+		require.True(t, ok)
+		userAccounts.RecreateTrieCalled = func([]byte) error { return nil }
+		var err error
+		rollbackHead.Header.KAppsTrieRoot, err = node.accountsDB[state.KAppAccountsState].Commit()
+		require.NoError(t, err)
+
+		return node
+	}
+
+	// commitAll walks a map: the KApp trie saves, then the User trie fails. Returns the User commit's restore.
+	failCommitAfterKAppSaved := func(t *testing.T, node *epochStartRevertNode, hdr *block.Block) func() {
+		t.Helper()
+		kApps := node.accountsDB[state.KAppAccountsState]
+		require.NoError(t, node.mp.ProcessBlock(hdr, haveTime))
+		requireAdvanced(t, node)
+
+		_, err := kApps.Commit()
+		require.NoError(t, err)
+		userAccounts, ok := node.accountsDB[state.UserAccountsState].(*mock.AccountsStub)
+		require.True(t, ok)
+		commit := userAccounts.CommitCalled
+		userAccounts.CommitCalled = func() ([]byte, error) { return nil, assert.AnError }
+
+		require.Error(t, node.mp.CommitBlock(hdr))
+		assertCommittedEpochState(t, node)
+		kAppsRoot, err := kApps.RootHash()
+		require.NoError(t, err)
+		assert.Equal(t, node.head.GetKAppsTrieRoot(), kAppsRoot, "the KApp trie must be back at the head")
+
+		return func() { userAccounts.CommitCalled = commit }
+	}
+
+	t.Run("validator: processed, then reverted on slot timeout", func(t *testing.T) {
+		t.Parallel()
+
+		_, hdr := proposeEpochStart(t)
+		validator := newEpochStartRevertNode(t, head, headHash, slotsPerEpoch)
+
+		require.NoError(t, validator.mp.ProcessBlock(hdr, haveTime))
+		requireAdvanced(t, validator)
+
+		// what Worker.Extend calls when the slot times out
+		validator.mp.RevertStateToSnapshot(hdr)
+
+		assertCommittedEpochState(t, validator)
+	})
+
+	t.Run("leader: created, then reverted on slot timeout", func(t *testing.T) {
+		t.Parallel()
+
+		leader, hdr := proposeEpochStart(t)
+		requireAdvanced(t, leader)
+
+		leader.mp.RevertStateToSnapshot(hdr)
+
+		assertCommittedEpochState(t, leader)
+	})
+
+	t.Run("committed: a later revert keeps the new epoch", func(t *testing.T) {
+		t.Parallel()
+
+		_, hdr := proposeEpochStart(t)
+		validator := newEpochStartRevertNode(t, head, headHash, slotsPerEpoch)
+
+		require.NoError(t, validator.mp.ProcessBlock(hdr, haveTime))
+		require.NoError(t, validator.mp.CommitBlock(hdr))
+
+		validator.mp.RevertStateToSnapshot(hdr)
+
+		assertSettledEpochStart(t, validator)
+		assert.Equal(t, uint32(1), validator.epochNotifier.CurrentEpoch())
+		assert.True(t, validator.forks.EnableSmartContracts())
+		assert.Contains(t, validator.params.GetActiveParameters(), maxGasPerBlock)
+	})
+
+	// commitAll fails after SetProcessed and after the KApp trie committed: the revert must also
+	// take the trie back to the head, or the retry fails its KApp root check
+	t.Run("a failed commit restores the committed epoch", func(t *testing.T) {
+		t.Parallel()
+
+		_, hdr := proposeEpochStart(t)
+		validator := newRollbackNode(t, slotsPerEpoch)
+		restoreCommit := failCommitAfterKAppSaved(t, validator, hdr)
+
+		// a later block captures whatever the failed commit left behind
+		err := validator.mp.ProcessBlock(hdr, func() time.Duration { return -1 })
+		require.ErrorIs(t, err, process.ErrTimeIsOut)
+		assertCommittedEpochState(t, validator)
+
+		// the retried epoch start block is taken and commits
+		restoreCommit()
+		require.NoError(t, validator.mp.ProcessBlock(hdr, haveTime))
+		requireAdvanced(t, validator)
+		require.NoError(t, validator.mp.CommitBlock(hdr))
+		assertSettledEpochStart(t, validator)
+	})
+
+	// RevertStateToBlock returns before its own KApp recreate, Peer revert and reload: the
+	// failed-commit path must still put the KApp and Peer tries and the live parameters back on the head
+	t.Run("a failed commit still restores parameters when RecreateTrie fails", func(t *testing.T) {
+		t.Parallel()
+
+		_, hdr := proposeEpochStart(t)
+		validator := newRollbackNode(t, slotsPerEpoch)
+		userAccounts, ok := validator.accountsDB[state.UserAccountsState].(*mock.AccountsStub)
+		require.True(t, ok)
+		recreate := userAccounts.RecreateTrieCalled
+		userAccounts.RecreateTrieCalled = func([]byte) error { return assert.AnError }
+
+		restoreCommit := failCommitAfterKAppSaved(t, validator, hdr)
+		assert.Same(t, validator.head, validator.peerHeader, "the Peer trie must be back at the head")
+
+		restoreCommit()
+		userAccounts.RecreateTrieCalled = recreate
+		require.NoError(t, validator.mp.ProcessBlock(hdr, haveTime))
+		requireAdvanced(t, validator)
+		require.NoError(t, validator.mp.CommitBlock(hdr))
+		assertSettledEpochStart(t, validator)
+	})
+
+	// any block's commitAll can save a trie before another fails
+	t.Run("a failed commit of a block inside the epoch restores the tries", func(t *testing.T) {
+		t.Parallel()
+
+		const longEpoch = uint64(100)
+		_, hdr := propose(t, longEpoch)
+		require.False(t, hdr.GetIsEpochStart())
+
+		validator := newRollbackNode(t, longEpoch)
+		kApps := validator.accountsDB[state.KAppAccountsState]
+		require.NoError(t, validator.mp.ProcessBlock(hdr, haveTime))
+
+		// the KApp trie saved ahead of the head, then the User trie fails
+		saved := loadKAppAccount(kApps, kapps.ProposalKAppAddress)
+		require.NoError(t, saved.DataTrieTracker().SaveKeyValue([]byte("saved"), []byte("by the failed commit")))
+		require.NoError(t, kApps.SaveAccount(saved))
+		_, err := kApps.Commit()
+		require.NoError(t, err)
+		userAccounts, ok := validator.accountsDB[state.UserAccountsState].(*mock.AccountsStub)
+		require.True(t, ok)
+		commit := userAccounts.CommitCalled
+		userAccounts.CommitCalled = func() ([]byte, error) { return nil, assert.AnError }
+
+		require.Error(t, validator.mp.CommitBlock(hdr))
+		kAppsRoot, err := kApps.RootHash()
+		require.NoError(t, err)
+		assert.Equal(t, validator.head.GetKAppsTrieRoot(), kAppsRoot, "the KApp trie must be back at the head")
+
+		// the retried block passes its root check and commits
+		userAccounts.CommitCalled = commit
+		require.NoError(t, validator.mp.ProcessBlock(hdr, haveTime))
+		require.NoError(t, validator.mp.CommitBlock(hdr))
+	})
+
+	t.Run("sync rollback before the revert", func(t *testing.T) {
+		t.Parallel()
+
+		_, hdr := proposeEpochStart(t)
+		validator := newRollbackNode(t, slotsPerEpoch)
+
+		require.NoError(t, validator.mp.ProcessBlock(hdr, haveTime))
+		requireAdvanced(t, validator)
+
+		require.NoError(t, validator.mp.RevertStateToBlock(validator.head))
+
+		assertCommittedEpochState(t, validator)
+	})
+
+	// nothing is pending once the block commits: the rollback itself must put the fork flags
+	// back on the target, or the reload backfills the rolled-back epoch's defaults
+	t.Run("committed, then a sync rollback past it", func(t *testing.T) {
+		t.Parallel()
+
+		_, hdr := proposeEpochStart(t)
+		validator := newRollbackNode(t, slotsPerEpoch)
+
+		require.NoError(t, validator.mp.ProcessBlock(hdr, haveTime))
+		require.NoError(t, validator.mp.CommitBlock(hdr))
+		require.True(t, validator.forks.EnableSmartContracts())
+
+		require.NoError(t, validator.mp.RevertStateToBlock(validator.head))
+
+		assertCommittedEpochState(t, validator)
+	})
+
+	// a step after the rollback fails and sync restores the epoch start head it rolled back: the
+	// fork flags must go back up with it, or the reload backfills the lower epoch's defaults
+	t.Run("a failed sync rollback restores the head's epoch", func(t *testing.T) {
+		t.Parallel()
+
+		_, hdr := proposeEpochStart(t)
+		validator := newRollbackNode(t, slotsPerEpoch)
+
+		require.NoError(t, validator.mp.ProcessBlock(hdr, haveTime))
+		require.NoError(t, validator.mp.CommitBlock(hdr))
+		require.NoError(t, validator.mp.RevertStateToBlock(validator.head))
+		assertCommittedEpochState(t, validator)
+
+		// what restoreState calls
+		require.NoError(t, validator.mp.RevertStateToBlock(hdr))
+
+		assert.Equal(t, uint32(1), validator.epochNotifier.CurrentEpoch())
+		assert.Equal(t, uint32(1), validator.requestHandler.epoch)
+		assert.True(t, validator.forks.EnableSmartContracts())
+		assert.Contains(t, validator.params.GetActiveParameters(), maxGasPerBlock)
+		assert.Same(t, hdr, validator.hookHeader)
+	})
+
+	// the pending revert puts the hook back on the head it captured; a rollback to an earlier
+	// block in the same epoch must move it on to that block
+	t.Run("a same-epoch sync rollback moves the hook to the target", func(t *testing.T) {
+		t.Parallel()
+
+		_, hdr := proposeEpochStart(t)
+		validator := newRollbackNode(t, slotsPerEpoch)
+
+		require.NoError(t, validator.mp.ProcessBlock(hdr, haveTime))
+
+		target := &block.Block{Header: &block.BlockHeader{
+			Nonce:         headNonce - 1,
+			Slot:          epochStartSlot - 2,
+			KAppsTrieRoot: validator.head.Header.KAppsTrieRoot,
+		}}
+		require.NoError(t, validator.mp.RevertStateToBlock(target))
+
+		assert.Same(t, target, validator.hookHeader)
+	})
+
+	// a block left pending on top of a committed epoch start, then sync rolls the epoch start back:
+	// the pending restore must run before the trigger revert, or it puts the trigger back in epoch 1
+	t.Run("a pending block, then a sync rollback past the committed epoch start", func(t *testing.T) {
+		t.Parallel()
+
+		_, hdr := proposeEpochStart(t)
+		validator := newRollbackNode(t, slotsPerEpoch)
+		require.NoError(t, validator.mp.ProcessBlock(hdr, haveTime))
+		require.NoError(t, validator.mp.CommitBlock(hdr))
+
+		_, err := validator.mp.CreateBlock(&block.Block{Header: &block.BlockHeader{
+			Nonce: headNonce + 2, Slot: epochStartSlot + 1, ParentHash: headHash,
+		}}, func() bool { return true })
+		require.NoError(t, err)
+
+		require.NoError(t, validator.mp.RevertStateToBlock(validator.head))
+
+		assert.Equal(t, uint32(0), validator.trigger.Epoch())
+		assert.False(t, validator.trigger.IsEpochStart())
+		assert.Equal(t, uint64(0), validator.trigger.EpochStartSlot())
+	})
+
+	// storage bootstrap reverts to the stored head before the controller is published
+	t.Run("storage bootstrap leaves the notifier at 0", func(t *testing.T) {
+		t.Parallel()
+
+		node := newRollbackNode(t, slotsPerEpoch)
+		blproc.ClearProposalController(node.mp)
+		stored := &block.Block{Header: &block.BlockHeader{
+			Epoch:         1,
+			Nonce:         headNonce,
+			Slot:          epochStartSlot + 1,
+			KAppsTrieRoot: node.head.Header.KAppsTrieRoot,
+		}}
+
+		require.NoError(t, node.mp.RevertStateToBlock(stored))
+
+		assert.Equal(t, uint32(0), node.epochNotifier.CurrentEpoch())
+		assert.False(t, node.forks.EnableSmartContracts())
+		assert.NotContains(t, node.params.GetActiveParameters(), maxGasPerBlock)
+	})
+
+	// after a restart the controller is published while the notifier is still 0
+	t.Run("a rollback before the first block realigns a published controller", func(t *testing.T) {
+		t.Parallel()
+
+		node := newRollbackNode(t, slotsPerEpoch)
+		stored := &block.Block{Header: &block.BlockHeader{
+			Epoch:         1,
+			Nonce:         headNonce,
+			Slot:          epochStartSlot + 1,
+			KAppsTrieRoot: node.head.Header.KAppsTrieRoot,
+		}}
+
+		require.NoError(t, node.mp.RevertStateToBlock(stored))
+
+		assert.Equal(t, uint32(1), node.epochNotifier.CurrentEpoch())
+		assert.Equal(t, uint32(1), node.requestHandler.epoch)
+		assert.True(t, node.forks.EnableSmartContracts())
+		assert.Contains(t, node.params.GetActiveParameters(), maxGasPerBlock)
+		assert.Same(t, stored, node.hookHeader)
+	})
+
+	// the second block snapshots again before its own failure reverts it; the revert must land
+	// on the committed state, not on the state the first block left
+	t.Run("a second block before any revert reverts to the committed state", func(t *testing.T) {
+		t.Parallel()
+
+		_, hdr := proposeEpochStart(t)
+		validator := newEpochStartRevertNode(t, head, headHash, slotsPerEpoch)
+
+		require.NoError(t, validator.mp.ProcessBlock(hdr, haveTime))
+		requireAdvanced(t, validator)
+
+		// the first block's writes are still in the KApp trie, so its root no longer matches
+		err := validator.mp.ProcessBlock(hdr, haveTime)
+		require.ErrorIs(t, err, process.ErrRootStateDoesNotMatch)
+
+		assertCommittedEpochState(t, validator)
+	})
+
+	t.Run("a second revert does not restore again", func(t *testing.T) {
+		t.Parallel()
+
+		_, hdr := proposeEpochStart(t)
+		validator := newEpochStartRevertNode(t, head, headHash, slotsPerEpoch)
+
+		require.NoError(t, validator.mp.ProcessBlock(hdr, haveTime))
+		validator.mp.RevertStateToSnapshot(hdr)
+
+		// the retried epoch start block advances the trigger again; a revert with nothing
+		// pending (an Extend after a commit) must leave it alone
+		hdr.Header.Slot = epochStartSlot + 1
+		validator.trigger.Update(hdr.GetSlot(), hdr.GetNonce())
+		require.True(t, validator.trigger.IsEpochStart())
+		require.Equal(t, epochStartSlot+1, validator.trigger.EpochStartSlot())
+
+		validator.mp.RevertStateToSnapshot(hdr)
+
+		assert.True(t, validator.trigger.IsEpochStart())
+		assert.Equal(t, epochStartSlot+1, validator.trigger.EpochStartSlot())
+	})
+}
+
+const (
+	nativeFPRInitialKLVSupply = int64(100_000_000_000_000)
+	// rewards accumulated in the epoch that the first roll closes, so the entry it
+	// appends is told apart from the empty ones the later rolls append
+	nativeFPRPendingKLV = int64(77)
+	nativeFPRPendingKFI = int64(33)
+)
+
+// seededKLVFPR and seededKFIFPR are four epochs of native rewards, each partly claimed by a
+// different amount so that every trimmed entry leaves its own unclaimed remainder:
+// KLV 900, 450, 1000, 750 and KFI 630, 500, 1099, 400.
+func seededKLVFPR() []*kapps.FPRData {
+	return []*kapps.FPRData{
+		{TotalAmount: 1000, TotalStaked: 50000, Epoch: 1, TotalClaimed: 100},
+		{TotalAmount: 500, TotalStaked: 52000, Epoch: 2, TotalClaimed: 50},
+		{TotalAmount: 1300, TotalStaked: 43000, Epoch: 3, TotalClaimed: 300},
+		{TotalAmount: 1000, TotalStaked: 30000, Epoch: 4, TotalClaimed: 250},
+	}
+}
+
+func seededKFIFPR() []*kapps.FPRData {
+	return []*kapps.FPRData{
+		{TotalAmount: 700, TotalStaked: 9000, Epoch: 1, TotalClaimed: 70},
+		{TotalAmount: 900, TotalStaked: 9100, Epoch: 2, TotalClaimed: 400},
+		{TotalAmount: 1100, TotalStaked: 9200, Epoch: 3, TotalClaimed: 1},
+		{TotalAmount: 600, TotalStaked: 9300, Epoch: 4, TotalClaimed: 200},
+	}
+}
+
+// nativeFPRHarness drives the production epochStartNativeStakingKapps over a trie backed KApp
+// accounts DB and the real proposal controller.
+type nativeFPRHarness struct {
+	t              *testing.T
+	mp             *blproc.MetaProcessorForTests
+	controller     kapps.ActiveProposalController
+	forkController core.ForkController
+	epochNotifier  process.EpochNotifier
+}
+
+func newNativeFPRHarness(
+	t *testing.T,
+	fixAuditChangesV6 bool,
+	maxEpochsUnclaimed int64,
+	klvFPR, kfiFPR []*kapps.FPRData,
+) *nativeFPRHarness {
+	t.Helper()
+
+	forkController := mock.NewForkControllerStub().SetFork("FixAuditChangesV6", fixAuditChangesV6)
+
+	return newNativeFPRHarnessWithFork(t, forkController, nil, maxEpochsUnclaimed, klvFPR, kfiFPR)
+}
+
+// newNativeFPRHarnessActivatingAt answers the gate from the production fork controller, fed by
+// the epoch notifier the way ProcessBlock and CreateBlock feed it, with FixAuditChangesV6
+// enabled at the given epoch.
+func newNativeFPRHarnessActivatingAt(
+	t *testing.T,
+	fixAuditChangesV6Epoch uint32,
+	maxEpochsUnclaimed int64,
+	klvFPR, kfiFPR []*kapps.FPRData,
+) *nativeFPRHarness {
+	t.Helper()
+
+	epochNotifier := notifier.NewGenericEpochNotifier()
+	forkController, err := fork.NewForkController(
+		config.EnableEpochs{FixAuditChangesV6: fixAuditChangesV6Epoch},
+		epochNotifier,
+	)
+	require.NoError(t, err)
+
+	return newNativeFPRHarnessWithFork(t, forkController, epochNotifier, maxEpochsUnclaimed, klvFPR, kfiFPR)
+}
+
+func newNativeFPRHarnessWithFork(
+	t *testing.T,
+	forkController core.ForkController,
+	epochNotifier process.EpochNotifier,
+	maxEpochsUnclaimed int64,
+	klvFPR, kfiFPR []*kapps.FPRData,
+) *nativeFPRHarness {
+	t.Helper()
+
+	hasher := &sha256.Sha256{}
+	marshalizer := marshal.NewProtoMarshalizer()
+
+	cache, err := storageUnit.NewCache(storageUnit.CacheConfig{Type: storageUnit.LRUCache, Capacity: 10, Shards: 1})
+	require.NoError(t, err)
+	persister, err := memorydb.NewlruDB(100000)
+	require.NoError(t, err)
+	unit, err := storageUnit.NewStorageUnit(cache, persister)
+	require.NoError(t, err)
+
+	trieStorage, err := trie.NewTrieStorageManagerWithoutPruning(unit)
+	require.NoError(t, err)
+	tr, err := trie.NewTrie(trieStorage, marshalizer, hasher, 5)
+	require.NoError(t, err)
+	adb, err := state.NewAccountsDB(tr, hasher, marshalizer, factory.NewKAppAccountCreator(), core.Normal)
+	require.NoError(t, err)
+
+	kdaAcc, err := adb.LoadAccount(kapps.KDAKAppAddress)
+	require.NoError(t, err)
+	kdaKapp := kdaAcc.(state.KAppAccountHandler)
+
+	stakingAcc, err := adb.LoadAccount(kapps.StakingKAppAddress)
+	require.NoError(t, err)
+	stakingKapp := stakingAcc.(state.KAppAccountHandler)
+
+	save := func(kappAcc state.KAppAccountHandler, key []byte, value interface{}) {
+		raw, errMarshal := marshalizer.Marshal(value)
+		require.NoError(t, errMarshal)
+		require.NoError(t, kappAcc.DataTrieTracker().SaveKeyValue(key, raw))
+	}
+
+	save(stakingKapp, kdautils.KLVKey, &kapps.StakingData{
+		InterestType:     kapps.StakingData_FPRI,
+		TotalStaked:      61000,
+		CurrentFPRAmount: nativeFPRPendingKLV,
+		FPR:              klvFPR,
+	})
+	save(stakingKapp, kdautils.KFIKey, &kapps.StakingData{
+		InterestType:     kapps.StakingData_FPRI,
+		TotalStaked:      9400,
+		CurrentFPRAmount: nativeFPRPendingKFI,
+		FPR:              kfiFPR,
+	})
+	save(kdaKapp, kdautils.KLVKey, &kapps.KDAData{
+		ID:                kdautils.KLVIdentifier,
+		AssetType:         kapps.KDAData_Fungible,
+		Name:              kdautils.KLVIdentifier,
+		Ticker:            kdautils.KLVIdentifier,
+		Precision:         6,
+		CirculatingSupply: nativeFPRInitialKLVSupply,
+		MaxSupply:         90_000_000_000_000_000,
+	})
+	require.NoError(t, adb.SaveAccounts(kdaKapp, stakingKapp))
+
+	mp, controller, err := blproc.NewMetaProcessorForEpochStartTests(adb, hasher, marshalizer, forkController, epochNotifier)
+	require.NoError(t, err)
+
+	h := &nativeFPRHarness{
+		t:              t,
+		mp:             mp,
+		controller:     controller,
+		forkController: forkController,
+		epochNotifier:  epochNotifier,
+	}
+	h.setMaxEpochsUnclaimed(maxEpochsUnclaimed)
+
+	return h
+}
+
+// setMaxEpochsUnclaimed writes the parameter the way a settled proposal does. It goes around
+// ParseParamAndValidate on purpose: what the trim does with a value is under test here, not
+// which values governance may still vote in.
+func (h *nativeFPRHarness) setMaxEpochsUnclaimed(value int64) {
+	h.t.Helper()
+
+	h.controller.UpdateParameters(map[int32]*kapps.Parameter{
+		int32(kapps.EnumParameter_MaxEpochsUnclaimed): {
+			Type:  kapps.EnumType_Int64,
+			Value: []byte(strconv.FormatInt(value, 10)),
+		},
+	})
+	require.Equal(h.t, value, h.controller.GetParameterInt(kapps.EnumParameter_MaxEpochsUnclaimed))
+}
+
+// roll runs one epoch start and returns what the header reports as burned. The epoch is
+// confirmed first, as block processing does before it reaches the epoch start.
+func (h *nativeFPRHarness) roll(epoch uint32) int64 {
+	h.t.Helper()
+
+	if h.epochNotifier != nil {
+		h.epochNotifier.CheckEpoch(epoch)
+	}
+
+	header := &block.Block{Header: &block.BlockHeader{Nonce: uint64(epoch), Epoch: epoch, IsEpochStart: true}}
+	require.NoError(h.t, h.mp.EpochStartNativeStakingKapps(header))
+
+	return header.GetBurnedUnclaimed()
+}
+
+func (h *nativeFPRHarness) staking() (*kapps.StakingData, *kapps.StakingData) {
+	h.t.Helper()
+
+	klv, kfi, err := h.mp.GetNativeStakingKApps()
+	require.NoError(h.t, err)
+
+	return klv, kfi
+}
+
+// epochs returns the epochs the KLV and the KFI lists currently hold, oldest first.
+func (h *nativeFPRHarness) epochs() ([]uint32, []uint32) {
+	h.t.Helper()
+
+	klv, kfi := h.staking()
+
+	return fprEpochs(klv.FPR), fprEpochs(kfi.FPR)
+}
+
+func fprEpochs(fprs []*kapps.FPRData) []uint32 {
+	epochs := make([]uint32, 0, len(fprs))
+	for _, fpr := range fprs {
+		epochs = append(epochs, fpr.GetEpoch())
+	}
+
+	return epochs
+}
+
+// klvBurned returns what left the KLV circulating supply since the harness was built.
+func (h *nativeFPRHarness) klvBurned() int64 {
+	h.t.Helper()
+
+	acnt, err := h.mp.GetKAppAdapter().LoadAccount(kapps.KDAKAppAddress)
+	require.NoError(h.t, err)
+
+	raw, err := acnt.(state.KAppAccountHandler).DataTrieTracker().RetrieveValue(kdautils.KLVKey)
+	require.NoError(h.t, err)
+
+	klv := &kapps.KDAData{}
+	require.NoError(h.t, h.mp.GetMarshalizer().Unmarshal(klv, raw))
+	require.Equal(h.t, nativeFPRInitialKLVSupply-klv.CirculatingSupply, klv.BurnedValue,
+		"the supply and the burned counter must move together")
+
+	return klv.BurnedValue
+}
+
+// A proposal that lowers MaxEpochsUnclaimed below the current length used to leave the equality
+// trim unreachable: the lists then grew by one entry per epoch and nothing was burned again.
+func TestMetaProcessor_NativeFPRTrim_LoweredParameterTrimsTheExcess(t *testing.T) {
+	t.Parallel()
+
+	h := newNativeFPRHarness(t, true, 4, seededKLVFPR(), seededKFIFPR())
+	h.setMaxEpochsUnclaimed(2)
+
+	// epochs 1, 2 and 3 no longer fit: KLV 900+450+1000 and KFI 630+500+1099
+	burned := h.roll(5)
+	assert.Equal(t, int64(2350+2229), burned)
+	assert.Equal(t, int64(2350+2229), h.klvBurned())
+
+	klvEpochs, kfiEpochs := h.epochs()
+	assert.Equal(t, []uint32{4, 5}, klvEpochs)
+	assert.Equal(t, []uint32{4, 5}, kfiEpochs)
+
+	// the entry appended for the closing epoch carries what that epoch accumulated
+	klv, kfi := h.staking()
+	require.Len(t, klv.FPR, 2)
+	require.Len(t, kfi.FPR, 2)
+	assert.Equal(t, nativeFPRPendingKLV, klv.FPR[1].GetTotalAmount())
+	assert.Equal(t, int64(61000), klv.FPR[1].GetTotalStaked())
+	assert.Zero(t, klv.FPR[1].GetTotalClaimed())
+	assert.Equal(t, nativeFPRPendingKFI, kfi.FPR[1].GetTotalAmount())
+	assert.Equal(t, int64(9400), kfi.FPR[1].GetTotalStaked())
+	assert.Zero(t, kfi.FPR[1].GetTotalClaimed())
+	// the survivor of the trim is untouched
+	assert.Equal(t, int64(1000), klv.FPR[0].GetTotalAmount())
+	assert.Equal(t, int64(250), klv.FPR[0].GetTotalClaimed())
+	assert.Equal(t, int64(600), kfi.FPR[0].GetTotalAmount())
+	assert.Equal(t, int64(200), kfi.FPR[0].GetTotalClaimed())
+	assert.Zero(t, klv.CurrentFPRAmount)
+	assert.Zero(t, kfi.CurrentFPRAmount)
+
+	// from here on it is one entry out, one entry in: epoch 4 (750+400), then epoch 5 (77+33),
+	// then the empty epoch 6
+	assert.Equal(t, int64(750+400), h.roll(6))
+	assert.Equal(t, nativeFPRPendingKLV+nativeFPRPendingKFI, h.roll(7))
+	assert.Zero(t, h.roll(8))
+
+	klvEpochs, kfiEpochs = h.epochs()
+	assert.Equal(t, []uint32{7, 8}, klvEpochs)
+	assert.Equal(t, []uint32{7, 8}, kfiEpochs)
+	assert.Equal(t, int64(2350+2229+750+400+77+33), h.klvBurned())
+}
+
+// The lists are trimmed independently, so one that is already within the new limit keeps its
+// entries while the other sheds its excess.
+func TestMetaProcessor_NativeFPRTrim_KLVAndKFIAreTrimmedIndependently(t *testing.T) {
+	t.Parallel()
+
+	h := newNativeFPRHarness(t, true, 2, seededKLVFPR(), seededKFIFPR()[3:])
+
+	// KLV sheds epochs 1, 2 and 3; KFI only holds epoch 4 and keeps it
+	assert.Equal(t, int64(2350), h.roll(5))
+
+	klvEpochs, kfiEpochs := h.epochs()
+	assert.Equal(t, []uint32{4, 5}, klvEpochs)
+	assert.Equal(t, []uint32{4, 5}, kfiEpochs)
+}
+
+// Where the parameter was never lowered the loop runs at most once per epoch, so the fork
+// changes neither the lists nor the burn.
+func TestMetaProcessor_NativeFPRTrim_UnchangedOrRaisedParameterMatchesBothSidesOfTheFork(t *testing.T) {
+	t.Parallel()
+
+	type roll struct {
+		burned int64
+		epochs []uint32
+	}
+
+	tests := []struct {
+		name               string
+		maxEpochsUnclaimed int64
+		rolls              []roll
+	}{
+		{
+			name:               "unchanged parameter trims one entry per epoch",
+			maxEpochsUnclaimed: 4,
+			rolls: []roll{
+				{burned: 900 + 630, epochs: []uint32{2, 3, 4, 5}},
+				{burned: 450 + 500, epochs: []uint32{3, 4, 5, 6}},
+				{burned: 1000 + 1099, epochs: []uint32{4, 5, 6, 7}},
+				{burned: 750 + 400, epochs: []uint32{5, 6, 7, 8}},
+				{burned: 77 + 33, epochs: []uint32{6, 7, 8, 9}},
+			},
+		},
+		{
+			name:               "raised parameter grows to the new limit and holds there",
+			maxEpochsUnclaimed: 6,
+			rolls: []roll{
+				{burned: 0, epochs: []uint32{1, 2, 3, 4, 5}},
+				{burned: 0, epochs: []uint32{1, 2, 3, 4, 5, 6}},
+				{burned: 900 + 630, epochs: []uint32{2, 3, 4, 5, 6, 7}},
+				{burned: 450 + 500, epochs: []uint32{3, 4, 5, 6, 7, 8}},
+			},
+		},
+		{
+			name:               "a parameter beyond any list length never trims",
+			maxEpochsUnclaimed: math.MaxInt64,
+			rolls: []roll{
+				{burned: 0, epochs: []uint32{1, 2, 3, 4, 5}},
+				{burned: 0, epochs: []uint32{1, 2, 3, 4, 5, 6}},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		for _, fixAuditChangesV6 := range []bool{false, true} {
+			t.Run(tt.name+"/FixAuditChangesV6="+strconv.FormatBool(fixAuditChangesV6), func(t *testing.T) {
+				t.Parallel()
+
+				h := newNativeFPRHarness(t, fixAuditChangesV6, tt.maxEpochsUnclaimed, seededKLVFPR(), seededKFIFPR())
+
+				total := int64(0)
+				for i, want := range tt.rolls {
+					burned := h.roll(uint32(5 + i))
+					total += want.burned
+
+					klvEpochs, kfiEpochs := h.epochs()
+					assert.Equal(t, want.burned, burned, "roll %d", i)
+					assert.Equal(t, want.epochs, klvEpochs, "roll %d", i)
+					assert.Equal(t, want.epochs, kfiEpochs, "roll %d", i)
+				}
+				assert.Equal(t, total, h.klvBurned())
+			})
+		}
+	}
+}
+
+// A window of no epochs at all cannot hold any closed entry: every one of them is burned and each
+// list is left with just the entry of the epoch being closed, the same as a window of one.
+func TestMetaProcessor_NativeFPRTrim_ParameterOfOneOrLessKeepsOnlyTheNewEntry(t *testing.T) {
+	t.Parallel()
+
+	for _, maxEpochsUnclaimed := range []int64{1, 0, -1, math.MinInt64} {
+		t.Run(strconv.FormatInt(maxEpochsUnclaimed, 10), func(t *testing.T) {
+			t.Parallel()
+
+			h := newNativeFPRHarness(t, true, maxEpochsUnclaimed, seededKLVFPR(), seededKFIFPR())
+
+			// all four seeded epochs: KLV 900+450+1000+750 and KFI 630+500+1099+400
+			require.NotPanics(t, func() {
+				assert.Equal(t, int64(3100+2629), h.roll(5))
+			})
+
+			klvEpochs, kfiEpochs := h.epochs()
+			assert.Equal(t, []uint32{5}, klvEpochs)
+			assert.Equal(t, []uint32{5}, kfiEpochs)
+
+			require.NotPanics(t, func() {
+				assert.Equal(t, nativeFPRPendingKLV+nativeFPRPendingKFI, h.roll(6))
+			})
+
+			klvEpochs, kfiEpochs = h.epochs()
+			assert.Equal(t, []uint32{6}, klvEpochs)
+			assert.Equal(t, []uint32{6}, kfiEpochs)
+			assert.Equal(t, int64(3100+2629+77+33), h.klvBurned())
+		})
+	}
+}
+
+// With nothing to trim the loop must not reach for the first entry: the equality check did so
+// when both the list length and the parameter were zero.
+func TestMetaProcessor_NativeFPRTrim_ZeroParameterOnEmptyListsDoesNotPanic(t *testing.T) {
+	t.Parallel()
+
+	h := newNativeFPRHarness(t, true, 0, nil, nil)
+
+	require.NotPanics(t, func() {
+		assert.Zero(t, h.roll(5))
+	})
+
+	klvEpochs, kfiEpochs := h.epochs()
+	assert.Equal(t, []uint32{5}, klvEpochs)
+	assert.Equal(t, []uint32{5}, kfiEpochs)
+	assert.Zero(t, h.klvBurned())
+}
+
+// Before FixAuditChangesV6 the equality trim is kept as it was, so a lowered parameter still
+// leaves the lists growing with nothing burned.
+func TestMetaProcessor_NativeFPRTrim_LoweredParameterBeforeTheForkKeepsGrowing(t *testing.T) {
+	t.Parallel()
+
+	h := newNativeFPRHarness(t, false, 4, seededKLVFPR(), seededKFIFPR())
+	h.setMaxEpochsUnclaimed(2)
+
+	for epoch := uint32(5); epoch < 10; epoch++ {
+		assert.Zero(t, h.roll(epoch), "epoch %d", epoch)
+	}
+
+	klvEpochs, kfiEpochs := h.epochs()
+	assert.Equal(t, []uint32{1, 2, 3, 4, 5, 6, 7, 8, 9}, klvEpochs)
+	assert.Equal(t, []uint32{1, 2, 3, 4, 5, 6, 7, 8, 9}, kfiEpochs)
+	assert.Zero(t, h.klvBurned())
+}
+
+// One chain across the activation epoch, with the gate answered by the production fork controller.
+// The parameter is lowered while the fork is still ahead: up to the last epoch before it the lists
+// keep growing with nothing burned, and the epoch start of the activation epoch itself trims all
+// that piled up and burns it.
+func TestMetaProcessor_NativeFPRTrim_AcrossTheForkActivationEpoch(t *testing.T) {
+	t.Parallel()
+
+	const activationEpoch = uint32(7)
+
+	h := newNativeFPRHarnessActivatingAt(t, activationEpoch, 4, seededKLVFPR(), seededKFIFPR())
+	h.setMaxEpochsUnclaimed(2)
+
+	// pre fork: the equality never matches again
+	for epoch := uint32(5); epoch < activationEpoch; epoch++ {
+		assert.Zero(t, h.roll(epoch), "epoch %d", epoch)
+		require.False(t, h.forkController.FixAuditChangesV6(), "epoch %d", epoch)
+	}
+
+	klvEpochs, kfiEpochs := h.epochs()
+	assert.Equal(t, []uint32{1, 2, 3, 4, 5, 6}, klvEpochs)
+	assert.Equal(t, []uint32{1, 2, 3, 4, 5, 6}, kfiEpochs)
+	assert.Zero(t, h.klvBurned())
+
+	// activation: epochs 1 to 5 no longer fit, KLV 900+450+1000+750+77 and KFI 630+500+1099+400+33
+	burned := h.roll(activationEpoch)
+	require.True(t, h.forkController.FixAuditChangesV6())
+	assert.Equal(t, int64(3177+2662), burned)
+	assert.Equal(t, int64(3177+2662), h.klvBurned())
+
+	klvEpochs, kfiEpochs = h.epochs()
+	assert.Equal(t, []uint32{6, 7}, klvEpochs)
+	assert.Equal(t, []uint32{6, 7}, kfiEpochs)
+
+	// post fork: one entry out, one entry in; epochs 6 and 7 accumulated nothing
+	assert.Zero(t, h.roll(activationEpoch+1))
+	assert.Zero(t, h.roll(activationEpoch+2))
+
+	klvEpochs, kfiEpochs = h.epochs()
+	assert.Equal(t, []uint32{8, 9}, klvEpochs)
+	assert.Equal(t, []uint32{8, 9}, kfiEpochs)
+	assert.Equal(t, int64(3177+2662), h.klvBurned())
+}
+
+func TestMetaProcessor_DecodeBlockHeaderLeavesTheHeaderBytesUnchanged(t *testing.T) {
+	t.Parallel()
+
+	arguments := createMockMetaArguments()
+	blockChain := createTestBlockchain()
+	blockChain.CreateNewHeaderCalled = func() data.HeaderHandler {
+		return &block.Block{}
+	}
+	arguments.BlockChain = blockChain
+	mp, err := blproc.NewMetaProcessor(arguments)
+	require.NoError(t, err)
+
+	headerBuff, err := marshalizer.Marshal(&block.BlockHeader{Nonce: 3, Slot: 4, ParentHash: []byte("parent")})
+	require.NoError(t, err)
+	headerWithUnknown := mock.AppendUnknownField(headerBuff, 99, 4096)
+
+	header := &block.BlockHeader{}
+	require.NoError(t, marshalizer.Unmarshal(header, headerWithUnknown))
+	blockBuff, err := marshalizer.Marshal(&block.Block{Header: header, Signature: []byte("signature")})
+	require.NoError(t, err)
+
+	decoded := mp.DecodeBlockHeader(mock.AppendUnknownField(blockBuff, 98, 64))
+	require.NotNil(t, decoded)
+	decodedBlock, ok := decoded.(*block.Block)
+	require.True(t, ok)
+
+	reencodedHeader, err := marshalizer.Marshal(decodedBlock.Header)
+	require.NoError(t, err)
+	assert.True(t, bytes.Equal(headerWithUnknown, reencodedHeader), "re-encoded header must match the received header bytes")
+	reencodedBlock, err := marshalizer.Marshal(decodedBlock)
+	require.NoError(t, err)
+	assert.True(t, bytes.Equal(blockBuff, reencodedBlock), "re-encoded block must drop only the unknown fields outside the header")
+}
+
+func createPruningPeerAccountsDB(t *testing.T) *state.PeerAccountsDB {
+	t.Helper()
+
+	hasher := &sha256.Sha256{}
+	ewl, err := evictionWaitingList.NewEvictionWaitingList(100, memorydb.New(), marshalizer)
+	require.NoError(t, err)
+	trieStorage, err := trie.NewTrieStorageManager(
+		createMemUnit(),
+		marshalizer,
+		hasher,
+		config.DBConfig{
+			FilePath:          t.TempDir(),
+			Type:              string(storageUnit.LvlDBSerial),
+			BatchDelaySeconds: 1,
+			MaxBatchSize:      1,
+			MaxOpenFiles:      10,
+		},
+		ewl,
+		config.TrieStorageManagerConfig{PruningBufferLen: 1000, SnapshotsBufferLen: 10, MaxSnapshots: 2},
+	)
+	require.NoError(t, err)
+	peerTrie, err := trie.NewTrie(trieStorage, marshalizer, hasher, 5)
+	require.NoError(t, err)
+	peerAccounts, err := state.NewPeerAccountsDB(peerTrie, hasher, marshalizer, factory.NewPeerAccountCreator(), core.Normal)
+	require.NoError(t, err)
+
+	return peerAccounts
+}
+
+func commitPeerStateChange(t *testing.T, peerAccounts state.AccountsAdapter, blsKey []byte) []byte {
+	t.Helper()
+
+	account, err := peerAccounts.LoadAccount(blsKey)
+	require.NoError(t, err)
+	peerAccount, ok := account.(state.PeerAccountHandler)
+	require.True(t, ok)
+	peerAccount.IncreaseLeaderSuccessRate(1)
+	require.NoError(t, peerAccounts.SaveAccount(peerAccount))
+	rootHash, err := peerAccounts.Commit()
+	require.NoError(t, err)
+
+	return rootHash
+}
+
+func TestMetaProcessor_CheckStateAvailableShouldErrWhenValidatorsStateWasPruned(t *testing.T) {
+	t.Parallel()
+
+	peerAccounts := createPruningPeerAccountsDB(t)
+	require.True(t, peerAccounts.IsPruningEnabled())
+
+	validators := make([][]byte, 8)
+	for i := range validators {
+		validators[i] = bytes.Repeat([]byte{byte(i + 1)}, 96)
+	}
+
+	headers := make(map[string]*block.Block)
+	headersPool := &mock.HeadersCacherStub{
+		GetHeaderByHashCalled: func(hash []byte) (data.HeaderHandler, error) {
+			header, ok := headers[string(hash)]
+			if !ok {
+				return nil, errors.New("not found")
+			}
+			return header, nil
+		},
+	}
+
+	arguments := createMockMetaArguments()
+	arguments.ProcessingMode = core.Normal
+	arguments.Store = initStore()
+	arguments.DataPool.(*mock.PoolsHolderStub).HeadersCalled = func() retriever.HeadersPool {
+		return headersPool
+	}
+	arguments.AccountsDB[state.UserAccountsState] = &mock.AccountsStub{
+		RecreateTrieCalled:        func(_ []byte) error { return nil },
+		IsRootHashAvailableCalled: func(_ []byte) bool { return true },
+	}
+	arguments.AccountsDB[state.KAppAccountsState] = &mock.AccountsStub{
+		RecreateTrieCalled:        func(_ []byte) error { return nil },
+		IsRootHashAvailableCalled: func(_ []byte) bool { return true },
+		LoadAccountCalled: func(_ []byte) (state.AccountHandler, error) {
+			return &mock.KAppAccountHandlerStub{
+				DataTrieTrackerCalled: func() state.DataTrieTracker {
+					return &mock.DataTrieTrackerStub{
+						RetrieveValueCalled: func(_ []byte) ([]byte, error) {
+							return []byte{}, nil
+						},
+					}
+				},
+			}, nil
+		},
+	}
+	arguments.AccountsDB[state.PeerAccountsState] = peerAccounts
+	arguments.ValidatorStatisticsProcessor = &mock.ValidatorStatisticsProcessorStub{
+		RevertPeerStateCalled: func(header data.HeaderHandler) error {
+			return peerAccounts.RecreateTrie(header.GetValidatorsTrieRoot())
+		},
+	}
+
+	mp, err := blproc.NewMetaProcessor(arguments)
+	require.NoError(t, err)
+	mpTest := blproc.NewMetaProcessorForTests(mp)
+
+	for _, blsKey := range validators {
+		_ = commitPeerStateChange(t, peerAccounts, blsKey)
+	}
+
+	chain := make([]*block.Block, 0, 5)
+	commitBlock := func(nonce uint64) {
+		parentHash := []byte(nil)
+		var current data.HeaderHandler
+		if len(chain) > 0 {
+			parentHash = []byte(fmt.Sprintf("hash%d", nonce-1))
+			current = chain[len(chain)-1]
+		}
+		validatorsRoot := commitPeerStateChange(t, peerAccounts, validators[nonce%uint64(len(validators))])
+		header := &block.Block{Header: &block.BlockHeader{
+			Nonce:              nonce,
+			Slot:               nonce,
+			ParentHash:         parentHash,
+			ValidatorsTrieRoot: validatorsRoot,
+		}}
+		headers[fmt.Sprintf("hash%d", nonce)] = header
+		if current != nil {
+			mpTest.UpdateState(current)
+		}
+		chain = append(chain, header)
+	}
+
+	for nonce := uint64(1); nonce <= 4; nonce++ {
+		commitBlock(nonce)
+	}
+	block2, block3, block4 := chain[1], chain[2], chain[3]
+
+	require.NoError(t, mp.CheckStateAvailable(block4))
+	require.NoError(t, mp.CheckStateAvailable(block3))
+
+	err = mp.RevertStateToBlock(block3)
+	require.NoError(t, err, "rolling back the head once must work")
+	mp.PruneStateOnRollback(block4, block3)
+
+	err = mp.CheckStateAvailable(block2)
+	require.ErrorIs(t, err, process.ErrStateNotAvailable)
+	assert.Contains(t, err.Error(), "validators trie")
+	assert.Contains(t, err.Error(), hex.EncodeToString(block2.GetValidatorsTrieRoot()))
+
+	rootHash, err := peerAccounts.RootHash()
+	require.NoError(t, err)
+	assert.Equal(t, block3.GetValidatorsTrieRoot(), rootHash, "the check must leave the validators state where it was")
+
+	require.NoError(t, mp.CheckStateAvailable(block3))
+	require.ErrorIs(t, mp.RevertStateToBlock(block2), trie.ErrHashNotFound)
+
+	rootHash, err = peerAccounts.RootHash()
+	require.NoError(t, err)
+	assert.Equal(t, block3.GetValidatorsTrieRoot(), rootHash)
 }

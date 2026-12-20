@@ -50,8 +50,8 @@ var ErrEmptyAssetId = errors.New("assetId is empty")
 // ErrTooManyAssets signals that more assets were requested than the endpoint allows
 var ErrTooManyAssets = errors.New("too many assets requested")
 
-// ErrClaimLookupFailed signals that an asset reward lookup terminated unexpectedly
-var ErrClaimLookupFailed = errors.New("asset reward lookup failed")
+// ErrRequestTimedOut signals that a request ran past its deadline before it could be answered
+var ErrRequestTimedOut = errors.New("request timed out")
 
 // ErrValidation signals an error in validation
 var ErrValidation = errors.New("validation error")
@@ -74,6 +74,9 @@ var ErrGetAccountTotals = errors.New("error getting account totals data")
 // ErrInvalidBlockNonce signals an invalid block nonce was provided
 var ErrInvalidBlockNonce = errors.New("invalid block nonce")
 
+// ErrInvalidEpoch signals an invalid epoch was provided
+var ErrInvalidEpoch = errors.New("invalid epoch")
+
 // ErrInvalidQueryParameter signals and invalid query parameter was provided
 var ErrInvalidQueryParameter = errors.New("invalid query parameter")
 
@@ -88,6 +91,12 @@ var ErrValidationEmptyTxHash = errors.New("TxHash is empty")
 
 // ErrGetTransaction signals an error happening when trying to fetch a transaction
 var ErrGetTransaction = errors.New("getting transaction failed")
+
+// ErrGetProof signals that a Merkle proof could not be built
+var ErrGetProof = errors.New("could not get merkle proof")
+
+// ErrVerifyProof signals that a Merkle proof could not be checked
+var ErrVerifyProof = errors.New("could not verify merkle proof")
 
 func errMsgToString(msg interface{}) string {
 	switch msgTyped := msg.(type) {

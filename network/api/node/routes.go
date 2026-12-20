@@ -262,27 +262,13 @@ func QueryDebug(c *gin.Context) {
 	var gtx = QueryDebugRequest{}
 	err := c.ShouldBindJSON(&gtx)
 	if err != nil {
-		c.JSON(
-			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data:  nil,
-				Error: fmt.Sprintf("%s: %s", errors.ErrValidation.Error(), err.Error()),
-				Code:  shared.ReturnCodeRequestError,
-			},
-		)
+		shared.RespondWithRequestError(c, err)
 		return
 	}
 
 	qh, err := facade.GetQueryHandler(gtx.Name)
 	if err != nil {
-		c.JSON(
-			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data:  nil,
-				Error: fmt.Sprintf("%s: %s", errors.ErrQueryError.Error(), err.Error()),
-				Code:  shared.ReturnCodeRequestError,
-			},
-		)
+		shared.RespondWithValidationError(c, fmt.Sprintf("%s: %s", errors.ErrQueryError.Error(), err.Error()))
 		return
 	}
 
@@ -416,14 +402,7 @@ func setRedundancy(c *gin.Context) {
 
 	err := c.ShouldBindJSON(&glevel)
 	if err != nil {
-		c.JSON(
-			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data:  nil,
-				Error: fmt.Sprintf("%s: %s", errors.ErrValidation.Error(), err.Error()),
-				Code:  shared.ReturnCodeRequestError,
-			},
-		)
+		shared.RespondWithRequestError(c, err)
 		return
 	}
 

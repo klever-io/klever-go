@@ -1,6 +1,8 @@
 package dataValidators
 
 import (
+	"encoding/hex"
+	"errors"
 	"fmt"
 
 	logger "github.com/klever-io/klever-go-logger"
@@ -86,16 +88,37 @@ func NewTxValidator(
 
 // CheckTxValidity will filter transactions that needs to be added in pools
 func (txv *txValidator) CheckTxValidity(interceptedTx process.TxValidatorHandler) error {
+	var txHash []byte
 	interceptedData, ok := interceptedTx.(process.InterceptedData)
 	if ok {
-		if txv.whiteListHandler.IsWhiteListed(interceptedData) {
-			return nil
-		}
+		txHash = interceptedData.Hash()
 	}
+	isWhiteListed := ok && txv.whiteListHandler.IsWhiteListed(interceptedData)
 
 	senderAddress := interceptedTx.SenderAddress()
+
+	// Consensus account freeze: keep a frozen sender's tx out of this node's pool, so
+	// this node never proposes it. Gossip has already relayed the message by the time
+	// this runs, so it does not stop propagation. Local ingestion policy, applied from
+	// binary rollout like the API check in node.SendTransaction; skipped for a
+	// whitelisted tx, so a tx requested to process a block is still fetched. Returns a
+	// generic rejection (not a freeze-specific error) because this validator also backs
+	// the create / estimate endpoints, which must not reveal the frozen set. The
+	// epoch-start bootstrap wires a disabled kApp controller with no fork controller;
+	// skip it there.
+	forkController := txv.kAppController.GetForkController()
+	if !isWhiteListed && !check.IfNil(forkController) && common.IsAccountFrozenAtAPI(senderAddress, forkController) {
+		log.Debug("rejected tx from frozen account", "sender", hex.EncodeToString(senderAddress))
+		return process.ErrWrongTransaction
+	}
+
 	accountHandler, err := txv.accounts.GetExistingAccount(senderAddress)
 	if err != nil {
+		// during sync a requested tx may come from an account created in a block the
+		// node hasn't processed yet; a new account starts with the default owner permission
+		if isWhiteListed && errors.Is(err, common.ErrAccNotFound) {
+			return txv.checkSignatures(interceptedTx, txHash, state.NewUserAccountNoCheck(senderAddress))
+		}
 		return fmt.Errorf("%w for address %s, err: %s",
 			process.ErrAccountNotFound,
 			txv.pubkeyConverter.Encode(senderAddress),
@@ -108,7 +131,32 @@ func (txv *txValidator) CheckTxValidity(interceptedTx process.TxValidatorHandler
 		return nil
 	}
 
-	accountNonce := accountHandler.GetNonce()
+	account, ok := accountHandler.(state.UserAccountHandler)
+	if !ok {
+		return fmt.Errorf("%w, account is not of type *state.Account, address: %s",
+			process.ErrWrongTypeAssertion,
+			txv.pubkeyConverter.Encode(senderAddress),
+		)
+	}
+
+	// a requested tx skips the nonce and balance checks, which earlier txs
+	// of its block may change, but never the signature check (KLR-74)
+	if !isWhiteListed {
+		err = txv.checkNonceAndBalance(interceptedTx, account)
+		if err != nil {
+			return err
+		}
+	}
+
+	return txv.checkSignatures(interceptedTx, txHash, account)
+}
+
+func (txv *txValidator) checkNonceAndBalance(
+	interceptedTx process.TxValidatorHandler,
+	account state.UserAccountHandler,
+) error {
+	senderAddress := interceptedTx.SenderAddress()
+	accountNonce := account.GetNonce()
 	txNonce := interceptedTx.Nonce()
 	lowerNonceInTx := txNonce < accountNonce
 	veryHighNonceInTx := txNonce > accountNonce+uint64(txv.maxNonceDeltaAllowed) // #nosec G115
@@ -121,21 +169,13 @@ func (txv *txValidator) CheckTxValidity(interceptedTx process.TxValidatorHandler
 		)
 	}
 
-	account, ok := accountHandler.(state.UserAccountHandler)
-	if !ok {
-		return fmt.Errorf("%w, account is not of type *state.Account, address: %s",
-			process.ErrWrongTypeAssertion,
-			txv.pubkeyConverter.Encode(senderAddress),
-		)
-	}
-
 	// if TX paying fees with KDA, check KDA balance
 	txFee := interceptedTx.Fee()
 	assetFee := []byte(nil)
 	kdaFee := interceptedTx.KDAFee()
 	if !check.IfNil(kdaFee) {
 		// validate if asset +fee is valid
-		err = txv.kAppController.GetKDAFeesPoolKApp().Validate(senderAddress, txFee, kdaFee)
+		err := txv.kAppController.GetKDAFeesPoolKApp().Validate(senderAddress, txFee, kdaFee)
 		if err != nil {
 			return fmt.Errorf("%w, fail to validate KDA fee", err)
 		}
@@ -162,6 +202,14 @@ func (txv *txValidator) CheckTxValidity(interceptedTx process.TxValidatorHandler
 		)
 	}
 
+	return nil
+}
+
+func (txv *txValidator) checkSignatures(
+	interceptedTx process.TxValidatorHandler,
+	txHash []byte,
+	account state.UserAccountHandler,
+) error {
 	switch txv.singleSigner.(type) {
 	case *disabledSig.DisabledSingleSig:
 		return nil
@@ -174,49 +222,23 @@ func (txv *txValidator) CheckTxValidity(interceptedTx process.TxValidatorHandler
 		return err
 	}
 
-	// check if permission is allowed by TX
-	if permission.Type != state.Permission_Owner {
-		// check on TX
-		err = interceptedTx.ValidatePermissionOperation(permission.Operations)
-		if err != nil {
-			return err
-		}
+	// the same checks as block processing, through the same helpers (KLR-74)
+	err = process.CheckPermissionOperation(interceptedTx, permission)
+	if err != nil {
+		return err
 	}
 
-	signersPub := make(map[string]crypto.PublicKey, len(permission.Signers))
-	for _, signer := range permission.Signers {
-		senderPubKey, err := txv.keyGen.PublicKeyFromByteArray(signer.Address)
-		if err != nil {
-			return err
-		}
-		signersPub[string(signer.Address)] = senderPubKey
+	signerKeys, err := process.LoadPermissionSignerKeys(txv.keyGen, permission.Signers)
+	if err != nil {
+		return err
 	}
 
-	signWeight := int64(0)
-	for _, s1 := range interceptedTx.Signature() {
-		// check keys
-		match := false
-		for _, signer := range permission.Signers {
-			pub := signersPub[string(signer.Address)]
-			if txv.singleSigner.Verify(pub, interceptedData.Hash(), s1) == nil {
-				signWeight += signer.Weight // Use signer weight
-				match = true
-				break
-			}
-		}
-		if !match {
-			// no signer found in account permission for this signature
-			return common.ErrInvalidSignature
-		}
+	_, signWeight, err := process.VerifyPermissionSignatures(txv.singleSigner, permission, signerKeys, interceptedTx.Signature(), txHash)
+	if err != nil {
+		return err
 	}
 
-	// check threshold
-	if signWeight < permission.Threshold {
-		return fmt.Errorf("%w: (%d/%d)", common.ErrSignatureThreshold, signWeight, permission.Threshold)
-	}
-
-	// TODO: add to whitelist?
-	return nil
+	return process.CheckPermissionThreshold(permission, signWeight)
 }
 
 // CheckTxWhiteList will check if the transactions are whitelisted and could be added in pools

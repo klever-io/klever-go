@@ -14,6 +14,7 @@ import (
 	"github.com/klever-io/klever-go/storage/memorydb"
 	"github.com/klever-io/klever-go/storage/storageUnit"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const pruningDelay = time.Second / 2
@@ -248,6 +249,48 @@ func TestRecreateTrieFromSnapshotDb(t *testing.T) {
 	newTrie, err := tr.Recreate(rootHash)
 	assert.Nil(t, err)
 	assert.NotNil(t, newTrie)
+}
+
+func TestRecreateFromMainDbIgnoresSnapshotDb(t *testing.T) {
+	//t.Parallel()
+
+	tr := initTrie()
+	require.NoError(t, tr.Commit())
+	storageManager := tr.GetStorageManager()
+	tsm, ok := storageManager.(*trieStorageManager)
+	require.True(t, ok)
+	rootHash, err := tr.RootHash()
+	require.NoError(t, err)
+
+	storageManager.TakeSnapshot(rootHash)
+	require.Eventually(t, func() bool {
+		db := storageManager.GetSnapshotThatContainsHash(rootHash)
+		if db == nil {
+			return false
+		}
+		db.DecreaseNumReferences()
+
+		tsm.storageOperationMutex.Lock()
+		defer tsm.storageOperationMutex.Unlock()
+		return tsm.pruningBlockingOps == 0
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, tr.Update([]byte("doge"), []byte("doge")))
+	require.NoError(t, tr.Commit())
+
+	// Pruning is not blocked, so Prune removes the old root synchronously.
+	storageManager.CancelPrune(rootHash, data.NewRoot)
+	storageManager.Prune(rootHash, data.OldRoot)
+
+	_, err = storageManager.Database().Get(rootHash)
+	require.NotNil(t, err)
+
+	_, err = tr.RecreateFromMainDb(rootHash)
+	assert.ErrorIs(t, err, ErrHashNotFound)
+
+	// The snapshot is never copied back into the main DB.
+	_, err = storageManager.Database().Get(rootHash)
+	assert.NotNil(t, err)
 }
 
 func TestEachSnapshotCreatesOwnDatabase(t *testing.T) {
@@ -690,4 +733,68 @@ func TestShouldNotRemoveSnapshotDbIfItIsStillInUse(t *testing.T) {
 	val, err = db.Get(rootHash1)
 	assert.Nil(t, val)
 	assert.NotNil(t, err)
+}
+
+func TestTrieCancelPruneOnFullPruningBufferKeepsQueuedPruneFromDeleting(t *testing.T) {
+	t.Parallel()
+
+	run := func(cancel bool) (*trieStorageManager, []byte) {
+		tr, trieStorage, _ := newEmptyTrie()
+		require.Nil(t, tr.Update([]byte("doe"), []byte("reindeer")))
+		require.Nil(t, tr.Update([]byte("dog"), []byte("puppy")))
+		require.Nil(t, tr.Commit())
+		oldRootHash, _ := tr.RootHash()
+		require.Nil(t, tr.Update([]byte("dog"), []byte("doee")))
+		require.Nil(t, tr.Commit())
+		trieStorage.CancelPrune(oldRootHash, data.NewRoot)
+
+		trieStorage.pruningBuffer = newPruningBuffer(1)
+		trieStorage.EnterPruningBufferingMode()
+		trieStorage.Prune(oldRootHash, data.OldRoot)
+		if cancel {
+			trieStorage.CancelPrune(oldRootHash, data.OldRoot)
+		}
+		trieStorage.ExitPruningBufferingMode()
+		trieStorage.Prune([]byte("flush"), data.OldRoot)
+
+		return trieStorage, oldRootHash
+	}
+
+	trieStorage, oldRootHash := run(false)
+	_, err := trieStorage.Database().Get(oldRootHash)
+	require.NotNil(t, err, "control: the queued prune deletes the old root")
+
+	trieStorage, oldRootHash = run(true)
+	_, err = trieStorage.Database().Get(oldRootHash)
+	assert.Nil(t, err)
+	assert.Equal(t, 0, trieStorage.pruningBuffer.len())
+}
+
+func TestTrieCancelPruneIsAdmittedByPruningBufferFilledByAnotherRoot(t *testing.T) {
+	t.Parallel()
+
+	tr, trieStorage, _ := newEmptyTrie()
+	require.Nil(t, tr.Update([]byte("doe"), []byte("reindeer")))
+	require.Nil(t, tr.Update([]byte("dog"), []byte("puppy")))
+	require.Nil(t, tr.Commit())
+	oldRootHash, err := tr.RootHash()
+	require.Nil(t, err)
+	require.Nil(t, tr.Update([]byte("dog"), []byte("doee")))
+	require.Nil(t, tr.Commit())
+	trieStorage.CancelPrune(oldRootHash, data.NewRoot)
+
+	trieStorage.pruningBuffer = newPruningBuffer(1)
+	trieStorage.EnterPruningBufferingMode()
+	trieStorage.Prune([]byte("other"), data.OldRoot)
+	trieStorage.CancelPrune(oldRootHash, data.OldRoot)
+	assert.Equal(t, 2, trieStorage.pruningBuffer.len())
+	trieStorage.ExitPruningBufferingMode()
+
+	// the first prune drains the buffer, so the cancel is applied before the old root is pruned
+	trieStorage.Prune([]byte("flush"), data.OldRoot)
+	trieStorage.Prune(oldRootHash, data.OldRoot)
+
+	_, err = trieStorage.Database().Get(oldRootHash)
+	assert.Nil(t, err)
+	assert.Equal(t, 0, trieStorage.pruningBuffer.len())
 }

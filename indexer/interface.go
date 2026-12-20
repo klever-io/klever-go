@@ -32,6 +32,7 @@ type ElasticProcessor interface {
 	RemoveAccountsHistory(blockTimestamp int64) error
 	RevertAccountBalances(blockTimestamp int64) error
 	SaveTransactions(header nodeData.HeaderHandler, pool *indexer.Pool, prepared any) error
+	PrepareBlockData(header nodeData.HeaderHandler, pool *indexer.Pool, prepared any) (*data.PreparedBlockData, error)
 	SaveEpochInfo(epoch uint32, validators []kapp.ValidatorAccountInfoHandler) error
 	UpdateProposalsAndParameters(proposalIDs []string) error
 	SaveAssets(assets []*data.Asset) error
@@ -54,6 +55,9 @@ type DatabaseClientHandler interface {
 	CheckAndCreateAlias(alias string, index string) error
 	CheckAndCreateTemplate(templateName string, template *bytes.Buffer) error
 	CheckAndCreatePolicy(policyName string, policy *bytes.Buffer) error
+	CheckFieldMapping(index string, properties templates.Object) ([]string, error)
+	CheckAndUpdateMapping(index string, properties templates.Object) error
+	PutTemplate(templateName string, template []byte) error
 	DocExists(index string, id string) bool
 	ConvertObjectToOrder(obj object) (*data.Order, error)
 	ConvertObjectToData(obj object, data any) error
@@ -73,6 +77,6 @@ type LogsAndEventsHandler interface {
 		pool *indexer.Pool,
 		txs []*data.Transaction,
 		timestamp int64,
-		full bool,
 	) *data.PreparedLogsResults
+	ExtractTransactionDataFromLogs(pool *indexer.Pool, txs []*data.Transaction)
 }

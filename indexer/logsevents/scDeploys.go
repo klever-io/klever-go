@@ -26,14 +26,20 @@ func (sdp *scDeploysProcessor) processEvent(args *argsProcessEvent) argOutputPro
 		return argOutputProcessEvent{}
 	}
 
-	// Only the node's own deploy/upgrade log counts: an event identifier is just the name of
-	// the endpoint that wrote it, and a contract can export an endpoint called SCDeploy. The
-	// topics are also contract-controlled in that case, so require an exact address length
-	// before Encode, which logs a stack-trace WARN on a wrong-sized input.
+	// Only the node emits these events, as system logs. A contract can export a
+	// SCDeploy/SCUpgrade function and forge an identical event with IsSystemLog
+	// false, so reject non-system logs to prevent forged scdeploys entries.
+	if !args.event.GetIsSystemLog() {
+		return argOutputProcessEvent{
+			processed: true,
+		}
+	}
+
+	// Skip malformed topics: Encode warns with a stack trace on a wrong-size
+	// address and returns "", which would be stored as a scDeploys[""] entry.
 	topics := args.event.GetTopics()
 	addressLen := sdp.pubKeyConverter.Len()
-	if !args.event.GetIsSystemLog() || len(topics) < 2 ||
-		len(topics[0]) != addressLen || len(topics[1]) != addressLen {
+	if len(topics) < 2 || len(topics[0]) != addressLen || len(topics[1]) != addressLen {
 		return argOutputProcessEvent{
 			processed: true,
 		}
