@@ -480,7 +480,7 @@ func (tsm *trieStorageManager) removeSnapshot() {
 func removeSnapshot(db data.DBWriteCacher, path string) bool {
 	err := db.Close()
 	if err != nil {
-		log.Error("trie storage manager: removeSnapshot", "error", err.Error())
+		log.Error("trie storage manager: removeSnapshot", "snapshot path", path, "error", err.Error())
 		return false
 	}
 

@@ -170,7 +170,6 @@ type SnapshotDbHandler interface {
 	DecreaseNumReferences()
 	IncreaseNumReferences()
 	MarkForRemoval()
-	SetPath(string)
 }
 
 // StorageManager manages all trie storage operations
