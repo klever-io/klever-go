@@ -50,7 +50,7 @@ func TestTxValidator_KDAFeeRequiresFullSignedBalance(t *testing.T) {
 					GetKDAFeesPoolKAppCalled: func() kapp.KDAFeesPoolKapp { return pool },
 					GetForkControllerCalled:  func() core.ForkController { return mock.NewForkControllerStub().SetFork("FixAuditChangesV5", v5) },
 				}
-				validator, err := dataValidators.NewTxValidator(accounts, storageTest, getTxPoolsHolder(), &mock.WhiteListHandlerStub{}, mock.NewPubkeyConverterMock(32), &disabledSig.DisabledSingleSig{}, &cryptoMock.KeyGenMock{}, controller, core.MaxTxNonceDeltaAllowed)
+				validator, err := dataValidators.NewTxValidator(accounts, storageTest, getTxPoolsHolder(), &mock.WhiteListHandlerStub{}, mock.NewPubkeyConverterMock(32), &disabledSig.DisabledSingleSig{}, &cryptoMock.KeyGenMock{}, controller, &mock.FeeHandlerStub{}, core.MaxTxNonceDeltaAllowed)
 				require.NoError(t, err)
 				handler := getTxValidatorHandler(address, 1000, 0).(*mock.TxValidatorHandlerStub)
 				handler.KDAFeeCalled = func() data.KDAFeeHandler { return fee }

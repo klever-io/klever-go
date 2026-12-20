@@ -126,6 +126,7 @@ func generateTxValidator() process.TxValidator {
 			},
 		},
 		getKAppController(),
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 
@@ -178,6 +179,7 @@ func TestNewTxValidator_NilAccountsShouldErr(t *testing.T) {
 		&cryptoMock.SingleSignerStub{},
 		&cryptoMock.KeyGenMock{},
 		getKAppController(),
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 
@@ -198,6 +200,7 @@ func TestTxValidator_NewValidatorNilWhiteListHandlerShouldErr(t *testing.T) {
 		&cryptoMock.SingleSignerStub{},
 		&cryptoMock.KeyGenMock{},
 		getKAppController(),
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 
@@ -217,6 +220,7 @@ func TestNewTxValidator_NilTxStorerShouldErr(t *testing.T) {
 		&cryptoMock.SingleSignerStub{},
 		&cryptoMock.KeyGenMock{},
 		getKAppController(),
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 
@@ -236,6 +240,7 @@ func TestNewTxValidator_NilDataPoolShouldErr(t *testing.T) {
 		&cryptoMock.SingleSignerStub{},
 		&cryptoMock.KeyGenMock{},
 		getKAppController(),
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 
@@ -256,6 +261,7 @@ func TestNewTxValidator_NilPubkeyConverterShouldErr(t *testing.T) {
 		&cryptoMock.SingleSignerStub{},
 		&cryptoMock.KeyGenMock{},
 		getKAppController(),
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 
@@ -275,6 +281,7 @@ func TestNewTxValidator_NilSingleSignerShouldErr(t *testing.T) {
 		nil,
 		&cryptoMock.KeyGenMock{},
 		getKAppController(),
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 
@@ -294,6 +301,7 @@ func TestNewTxValidator_NilKeyGenShouldErr(t *testing.T) {
 		&cryptoMock.SingleSignerStub{},
 		nil,
 		getKAppController(),
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 
@@ -313,6 +321,7 @@ func TestNewTxValidator_NilKAppControllerShouldErr(t *testing.T) {
 		&cryptoMock.SingleSignerStub{},
 		&cryptoMock.KeyGenMock{},
 		nil,
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 
@@ -333,6 +342,7 @@ func TestNewTxValidator_ShouldWork(t *testing.T) {
 		&cryptoMock.SingleSignerStub{},
 		&cryptoMock.KeyGenMock{},
 		getKAppController(),
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 
@@ -360,6 +370,7 @@ func TestTxValidator_CheckTxValidityAccountBalanceIsLessThanTxTotalValueShouldRe
 		&cryptoMock.SingleSignerStub{},
 		&cryptoMock.KeyGenMock{},
 		getKAppController(),
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 	assert.Nil(t, err)
@@ -388,6 +399,7 @@ func TestTxValidator_CheckTxValidityAccountNotExitsShouldReturnFalse(t *testing.
 		&cryptoMock.SingleSignerStub{},
 		&cryptoMock.KeyGenMock{},
 		getKAppController(),
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 
@@ -466,6 +478,7 @@ func TestTxValidator_CheckTxValidityWrongAccountTypeShouldReturnFalse(t *testing
 		&cryptoMock.SingleSignerStub{},
 		&cryptoMock.KeyGenMock{},
 		getKAppController(),
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 
@@ -513,6 +526,7 @@ func TestTxValidator_CheckTxWhiteList_ShouldReturnNilForWhitelistedTx(t *testing
 		&cryptoMock.SingleSignerStub{},
 		&cryptoMock.KeyGenMock{},
 		getKAppController(),
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 
@@ -539,6 +553,7 @@ func TestTxValidator_CheckTxValidity_DisabledAccountShouldReturnNil(t *testing.T
 		&cryptoMock.SingleSignerStub{},
 		&cryptoMock.KeyGenMock{},
 		getKAppController(),
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 
@@ -618,6 +633,7 @@ func TestTxValidator_CheckTxValidity_InvalidPubKeyShouldReturnError(t *testing.T
 			},
 		},
 		getKAppController(),
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 
@@ -669,6 +685,7 @@ func TestTxValidator_CheckTxValidity_ThresholdNotReachedShouldReturnError(t *tes
 			},
 		},
 		getKAppController(),
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 
@@ -722,6 +739,7 @@ func TestTxValidator_CheckTxValidity_NoUserPermissionShouldReturnError(t *testin
 			},
 		},
 		getKAppController(),
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 
@@ -787,6 +805,7 @@ func TestTxValidator_CheckTxValidity_UserPermissionShouldWork(t *testing.T) {
 			},
 		},
 		getKAppController(),
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 
@@ -830,6 +849,7 @@ func TestTxValidator_IsInterfaceNil(t *testing.T) {
 		&cryptoMock.SingleSignerStub{},
 		&cryptoMock.KeyGenMock{},
 		getKAppController(),
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 	_ = txValidator
@@ -905,6 +925,7 @@ func TestTxValidator_CheckDup(t *testing.T) {
 				&cryptoMock.SingleSignerStub{},
 				&cryptoMock.KeyGenMock{},
 				getKAppController(),
+				&mock.FeeHandlerStub{},
 				core.MaxTxNonceDeltaAllowed,
 			)
 
@@ -943,6 +964,7 @@ func generateWhiteListedTxValidator(t *testing.T, adb state.AccountsAdapter, poo
 			},
 		},
 		getKAppController(),
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 

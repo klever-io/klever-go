@@ -1102,6 +1102,11 @@ func TestInterceptedTransaction_Fee(t *testing.T) {
 	require.Nil(t, err)
 
 	assert.Equal(t, kappFee+bwFee, txin.Fee())
+
+	feeTx := txin.FeeTransaction()
+	require.NotNil(t, feeTx)
+	assert.Equal(t, kappFee, feeTx.GetKAppFee())
+	assert.Equal(t, bwFee, feeTx.GetBandwidthFee())
 }
 
 func TestInterceptedTransaction_String(t *testing.T) {

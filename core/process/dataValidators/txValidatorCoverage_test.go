@@ -54,6 +54,7 @@ func newTxValidatorWith(
 			},
 		},
 		kAppController,
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 	require.NoError(t, err)
@@ -246,6 +247,7 @@ func TestTxValidator_CheckTxWhiteList(t *testing.T) {
 			&cryptoMock.SingleSignerStub{},
 			&cryptoMock.KeyGenMock{},
 			getKAppController(),
+			&mock.FeeHandlerStub{},
 			core.MaxTxNonceDeltaAllowed,
 		)
 		require.NoError(t, err)

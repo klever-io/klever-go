@@ -133,6 +133,7 @@ func TestTxValidator_SignatureEnvelope(t *testing.T) {
 				signer,
 				keyGen,
 				getKAppControllerWithForks(t, &mock.ForkControllerStub{PQSignaturesV1Value: scenario.pq}),
+				&mock.FeeHandlerStub{},
 				core.MaxTxNonceDeltaAllowed,
 			)
 			require.NoError(t, err)

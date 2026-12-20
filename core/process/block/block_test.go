@@ -5390,3 +5390,59 @@ func TestMetaProcessor_CheckStateAvailableShouldErrWhenValidatorsStateWasPruned(
 	require.NoError(t, err)
 	assert.Equal(t, block3.GetValidatorsTrieRoot(), rootHash)
 }
+
+// KLC-2924: FeePerPQSignature reaches a live chain at the epoch start where PQSignaturesV1
+// activates. Without it the price reads as 0 and post-quantum signatures would be free.
+func TestMetaProcessor_EpochStartBackfillsFeePerPQSignatureAfterTheFork(t *testing.T) {
+	t.Parallel()
+
+	key := int32(kapps.EnumParameter_FeePerPQSignature)
+	emptyEpochStart := &block.Block{Header: &block.BlockHeader{Nonce: 1, Slot: 1, Epoch: 1}}
+
+	newProcessor := func(t *testing.T, forks *mock.ForkControllerStub) *blproc.MetaProcessorForTests {
+		arguments := createMockMetaArguments()
+		arguments.ForkController = forks
+		mpp, err := blproc.NewMetaProcessor(arguments)
+		require.NoError(t, err)
+		mp := blproc.NewMetaProcessorForTests(mpp)
+
+		beforeFork := mock.NewForkControllerStub()
+		beforeFork.PQSignaturesV1Value = false
+		stored := kapps.InitialProposalParameters(beforeFork)
+		SetProposal(t, mp, func(pc *kapps.ProposalController, _ state.KAppAccountHandler, mp *blproc.MetaProcessorForTests) ([]byte, error) {
+			pc.ActiveParameters = stored
+			return mp.GetMarshalizer().Marshal(pc)
+		})
+		live, err := kapps.NewProposalController(beforeFork)
+		require.NoError(t, err)
+		require.NoError(t, mpp.SetProposalController(live))
+
+		return mp
+	}
+
+	t.Run("after the fork the live set gets the default", func(t *testing.T) {
+		t.Parallel()
+
+		mp := newProcessor(t, mock.NewForkControllerStub())
+		require.NotContains(t, mp.GetActiveParameters(), key)
+
+		_, err := mp.ProcessProposalsEndOfEpoch(emptyEpochStart)
+		require.NoError(t, err)
+
+		require.Contains(t, mp.GetActiveParameters(), key)
+		assert.Equal(t, []byte("1000000"), mp.GetActiveParameters()[key].Value)
+	})
+
+	t.Run("before the fork nothing is added", func(t *testing.T) {
+		t.Parallel()
+
+		forks := mock.NewForkControllerStub()
+		forks.PQSignaturesV1Value = false
+		mp := newProcessor(t, forks)
+
+		_, err := mp.ProcessProposalsEndOfEpoch(emptyEpochStart)
+		require.NoError(t, err)
+
+		assert.NotContains(t, mp.GetActiveParameters(), key)
+	})
+}

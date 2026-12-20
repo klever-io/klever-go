@@ -40,6 +40,7 @@ func newFrozenTestValidator(t *testing.T, whiteListed bool) process.TxValidator 
 			},
 		},
 		getKAppController(),
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 	require.NoError(t, err)
@@ -104,6 +105,7 @@ func TestTxValidator_CheckTxValidity_FrozenSender(t *testing.T) {
 				},
 			},
 			disabled.NewKAppsController(),
+			&mock.FeeHandlerStub{},
 			core.MaxTxNonceDeltaAllowed,
 		)
 		require.NoError(t, err)

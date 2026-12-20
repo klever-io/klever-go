@@ -858,6 +858,7 @@ func (n *Node) commonTransactionValidation(
 		txSingleSigner,
 		n.keyGenForAccounts,
 		n.kappController,
+		n.feeHandler,
 		core.MaxTxNonceDeltaAllowed,
 	)
 

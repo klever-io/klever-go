@@ -355,6 +355,7 @@ type TxValidatorHandler interface {
 	ValidatePermissionOperation([]byte) error
 	Signature() [][]byte
 	SignatureEnvelope() []*transaction.TxSignature
+	FeeTransaction() *transaction.Transaction
 }
 
 // PermissionOperationValidator tells whether a transaction's contracts are allowed by a permission's operations
@@ -501,6 +502,7 @@ type EconomicsDataHandler interface {
 	ComputeTransactionCost(tx TransactionWithFeeHandler, simulateSC bool) (*transaction.CostResponse, error)
 	CheckValidityTxValues(tx TransactionWithFeeHandler) (*transaction.CostResponse, error)
 	ComputeGas(tx *transaction.Transaction, computedCost *transaction.CostResponse) (uint64, uint64, error)
+	ComputeSignatureFee(permission *state.Permission) (int64, error)
 	LeaderPercentage() float64
 	MaxGasLimitPerBlock() uint64
 	MaxGasLimitPerTX() uint64

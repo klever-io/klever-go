@@ -136,6 +136,7 @@ func (bicf *baseInterceptorsContainerFactory) createOneTxInterceptor(topic strin
 		bicf.argInterceptorFactory.Signer,
 		bicf.argInterceptorFactory.AccountKeyGen,
 		bicf.kAppController,
+		bicf.argInterceptorFactory.FeeHandler,
 		core.MaxTxNonceDeltaAllowed,
 	)
 	if err != nil {

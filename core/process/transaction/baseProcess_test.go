@@ -263,6 +263,21 @@ func TestCheckTxValues(t *testing.T) {
 			},
 			ExpectedError: nil,
 		},
+		{
+			name:       "the post-quantum signature fee can't be priced",
+			tx:         &dt.Transaction_Raw{Sender: defaultSender, Nonce: 2, BandwidthFee: 150},
+			acntSender: NewUserAccountHandler(defaultSender, 2),
+			txHash:     []byte{1},
+			preSetup: func(txProc *transaction.TxProcessorExportTest, tx *dt.Transaction) {
+				signTX(tx, []byte{1}, txProc.SingleSigner())
+			},
+			economicsHandler: &mock.EconomicsHandlerStub{
+				ComputeSignatureFeeCalled: func(*state.Permission) (int64, error) {
+					return 0, process.ErrProposalNotInitialized
+				},
+			},
+			ExpectedError: process.ErrProposalNotInitialized,
+		},
 	}
 
 	for _, scenario := range scenarios {

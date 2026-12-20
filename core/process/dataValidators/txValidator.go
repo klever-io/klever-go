@@ -16,6 +16,7 @@ import (
 	"github.com/klever-io/klever-go/data/retriever"
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/storage"
+	"github.com/klever-io/klever-go/tools"
 	"github.com/klever-io/klever-go/tools/check"
 )
 
@@ -33,6 +34,7 @@ type txValidator struct {
 	singleSigner         crypto.SingleSigner
 	keyGen               crypto.KeyGenerator
 	kAppController       kapp.KAppController
+	feeHandler           process.EconomicsDataHandler
 	maxNonceDeltaAllowed int
 }
 
@@ -46,6 +48,7 @@ func NewTxValidator(
 	singleSigner crypto.SingleSigner,
 	keyGen crypto.KeyGenerator,
 	kAppController kapp.KAppController,
+	feeHandler process.EconomicsDataHandler,
 	maxNonceDeltaAllowed int,
 ) (*txValidator, error) {
 	if check.IfNil(accounts) {
@@ -72,6 +75,9 @@ func NewTxValidator(
 	if check.IfNil(kAppController) {
 		return nil, common.ErrNilKAppController
 	}
+	if check.IfNil(feeHandler) {
+		return nil, process.ErrNilEconomicsFeeHandler
+	}
 
 	return &txValidator{
 		accounts:             accounts,
@@ -82,6 +88,7 @@ func NewTxValidator(
 		maxNonceDeltaAllowed: maxNonceDeltaAllowed,
 		singleSigner:         singleSigner,
 		kAppController:       kAppController,
+		feeHandler:           feeHandler,
 		keyGen:               keyGen,
 	}, nil
 }
@@ -117,7 +124,7 @@ func (txv *txValidator) CheckTxValidity(interceptedTx process.TxValidatorHandler
 		// during sync a requested tx may come from an account created in a block the
 		// node hasn't processed yet; a new account starts with the default owner permission
 		if isWhiteListed && errors.Is(err, common.ErrAccNotFound) {
-			return txv.checkSignatures(interceptedTx, txHash, state.NewUserAccountNoCheck(senderAddress))
+			return txv.checkSignatures(interceptedTx, txHash, state.NewUserAccountNoCheck(senderAddress), false)
 		}
 		return fmt.Errorf("%w for address %s, err: %s",
 			process.ErrAccountNotFound,
@@ -148,7 +155,7 @@ func (txv *txValidator) CheckTxValidity(interceptedTx process.TxValidatorHandler
 		}
 	}
 
-	return txv.checkSignatures(interceptedTx, txHash, account)
+	return txv.checkSignatures(interceptedTx, txHash, account, !isWhiteListed)
 }
 
 func (txv *txValidator) checkNonceAndBalance(
@@ -209,6 +216,7 @@ func (txv *txValidator) checkSignatures(
 	interceptedTx process.TxValidatorHandler,
 	txHash []byte,
 	account state.UserAccountHandler,
+	checkSignatureFee bool,
 ) error {
 	switch txv.singleSigner.(type) {
 	case *disabledSig.DisabledSingleSig:
@@ -233,7 +241,42 @@ func (txv *txValidator) checkSignatures(
 		return err
 	}
 
-	return process.CheckPermissionThreshold(permission, signWeight)
+	err = process.CheckPermissionThreshold(permission, signWeight)
+	if err != nil || !checkSignatureFee {
+		return err
+	}
+
+	return txv.checkSignatureFee(interceptedTx, permission)
+}
+
+// checkSignatureFee refuses a tx whose bandwidth fee doesn't cover the post-quantum signatures its
+// permission can need, as block processing does (KLC-2924). Block processing refuses such a tx
+// before it charges any fee, so without this check it would cost its sender nothing. A requested
+// tx skips it, like the balance check: earlier txs of its block may change the permission.
+func (txv *txValidator) checkSignatureFee(interceptedTx process.TxValidatorHandler, permission *state.Permission) error {
+	signatureFee, err := txv.feeHandler.ComputeSignatureFee(permission)
+	if err != nil || signatureFee == 0 {
+		return err
+	}
+
+	tx := interceptedTx.FeeTransaction()
+	if tx == nil {
+		return process.ErrNilTransaction
+	}
+	cost, err := txv.feeHandler.ComputeTransactionCost(tx, false)
+	if err != nil {
+		return err
+	}
+	required, err := tools.SafeAddI64(cost.BandwidthFee, signatureFee)
+	if err != nil {
+		return err
+	}
+	if tx.GetBandwidthFee() < required {
+		return fmt.Errorf("%w: bandwidth fee %d is below %d, of which %d pays for post-quantum signatures",
+			process.ErrInvalidTransactionFees, tx.GetBandwidthFee(), required, signatureFee)
+	}
+
+	return nil
 }
 
 // verifySignatures verifies the legacy signatures or the field-9 envelope, whichever the

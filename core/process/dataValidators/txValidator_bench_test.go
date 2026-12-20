@@ -81,6 +81,7 @@ func buildBenchValidator(tb testing.TB, numSigners int, keygenCost int) (process
 		},
 		benchKeyGen(keygenCost),
 		getKAppController(),
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 	if err != nil {
@@ -281,7 +282,7 @@ func BenchmarkCheckTxValidity_RealEd25519(b *testing.B) {
 				&cryptoMock.SingleSignerStub{
 					VerifyCalled: func(_ crypto.PublicKey, _, _ []byte) error { return nil },
 				},
-				kg, getKAppController(), core.MaxTxNonceDeltaAllowed,
+				kg, getKAppController(), &mock.FeeHandlerStub{}, core.MaxTxNonceDeltaAllowed,
 			)
 			if err != nil {
 				b.Fatalf("NewTxValidator: %v", err)
@@ -337,6 +338,7 @@ func TestBenchScaffolding_MultiSignerPathExecutes(t *testing.T) {
 			},
 		},
 		getKAppController(),
+		&mock.FeeHandlerStub{},
 		core.MaxTxNonceDeltaAllowed,
 	)
 	if err != nil {

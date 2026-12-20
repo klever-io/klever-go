@@ -3,6 +3,7 @@ package processorNode
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 
@@ -15,6 +16,7 @@ import (
 	disabledSig "github.com/klever-io/klever-go/crypto/signing/disabled/singlesig"
 	"github.com/klever-io/klever-go/data/api"
 	"github.com/klever-io/klever-go/data/retriever"
+	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/kapps"
 	"github.com/klever-io/klever-go/tools"
@@ -100,12 +102,42 @@ func (n *ProcessorNode) addContractsToTransaction(
 }
 
 // Helper function to compute the transaction cost
+// SignatureFee is the fee for the post-quantum signatures the sender's permission can need, as
+// the node's create and estimate endpoints add it
+func (n *ProcessorNode) SignatureFee(tx *transaction.Transaction) (int64, error) {
+	account, err := n.AccountsAdapter.GetExistingAccount(tx.GetSender())
+	if errors.Is(err, common.ErrAccNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+
+	userAccount, ok := account.(state.UserAccountHandler)
+	if !ok {
+		return 0, nil
+	}
+	permission, _, err := userAccount.GetPermission(tx.GetRawData().GetPermissionID())
+	if err != nil {
+		return 0, nil
+	}
+
+	return n.EconomicsData.ComputeSignatureFee(permission)
+}
+
 func (n *ProcessorNode) computeTransactionCost(tx *transaction.Transaction) error {
 	cost, err := n.EconomicsData.ComputeTransactionCost(tx, true)
 	if err != nil {
 		return err
 	}
-	tx.RawData.BandwidthFee = cost.BandwidthFee
+	signatureFee, err := n.SignatureFee(tx)
+	if err != nil {
+		return err
+	}
+	tx.RawData.BandwidthFee, err = tools.SafeAddI64(cost.BandwidthFee, signatureFee)
+	if err != nil {
+		return err
+	}
 	tx.RawData.KAppFee = cost.KAppFee
 
 	// Add up estimated gas into BandwidthFee
@@ -322,6 +354,7 @@ func (n *ProcessorNode) commonTransactionValidation(
 		txSingleSigner,
 		n.NodeAccount.KeygenTxSign,
 		n.KappController,
+		n.EconomicsData,
 		core.MaxTxNonceDeltaAllowed,
 	)
 

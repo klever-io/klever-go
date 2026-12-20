@@ -329,6 +329,11 @@ func (inTx *InterceptedTransaction) SignatureEnvelope() []*transaction.TxSignatu
 	return nil
 }
 
+// FeeTransaction returns the transaction whose fees admission checks
+func (inTx *InterceptedTransaction) FeeTransaction() *transaction.Transaction {
+	return inTx.tx
+}
+
 // SenderAddress returns the transaction sender address
 func (inTx *InterceptedTransaction) SenderAddress() []byte {
 	if inTx.tx != nil && inTx.tx.RawData != nil {

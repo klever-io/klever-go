@@ -6,6 +6,7 @@ import (
 	"github.com/klever-io/klever-go/core/process"
 	"github.com/klever-io/klever-go/core/process/txsimulator"
 	"github.com/klever-io/klever-go/data"
+	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/kapps"
 )
@@ -63,4 +64,9 @@ func (fh *FeeHandler) IsProposalControllerSet() bool {
 // IsInterfaceNil returns true if there is no value under the interface
 func (fh *FeeHandler) IsInterfaceNil() bool {
 	return fh == nil
+}
+
+// ComputeSignatureFee returns 0
+func (fh *FeeHandler) ComputeSignatureFee(_ *state.Permission) (int64, error) {
+	return 0, nil
 }

@@ -3,6 +3,7 @@ package node
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"time"
@@ -204,6 +205,15 @@ func (n *Node) computeTransactionFees(tx *transaction.Transaction, base *transac
 		}
 	}
 
+	signatureFee, err := n.computeSignatureFee(tx)
+	if err != nil {
+		return nil, err
+	}
+	fees.BandwidthFee, err = tools.SafeAddI64(fees.BandwidthFee, signatureFee)
+	if err != nil {
+		return nil, err
+	}
+
 	// Compute KDAFee if any
 	if len(base.KDAFee) > 0 && base.KDAFee != string(kdautils.KLVIdentifier) {
 		fees.KDAFees = &transaction.Transaction_KDAFee{
@@ -226,6 +236,36 @@ func (n *Node) computeTransactionFees(tx *transaction.Transaction, base *transac
 	}
 
 	return fees, nil
+}
+
+// computeSignatureFee is the fee for the post-quantum signatures the sender's permission can need,
+// as block processing charges it. An account that doesn't exist yet, or a permission it doesn't
+// hold, pays nothing here: the first has only the default ed25519 owner, and the second fails in
+// processing whatever the fee.
+func (n *Node) computeSignatureFee(tx *transaction.Transaction) (int64, error) {
+	if check.IfNil(n.accounts) {
+		return 0, common.ErrNilAccountsAdapter
+	}
+
+	accountHandler, err := n.accounts.GetExistingAccount(tx.GetSender())
+	if err != nil {
+		if errors.Is(err, common.ErrAccNotFound) {
+			return 0, nil
+		}
+		return 0, err
+	}
+
+	account, ok := n.castAccountToUserAccount(accountHandler)
+	if !ok {
+		return 0, nil
+	}
+
+	permission, _, err := account.GetPermission(tx.GetRawData().GetPermissionID())
+	if err != nil {
+		return 0, nil
+	}
+
+	return n.feeHandler.ComputeSignatureFee(permission)
 }
 
 // Helper function to compute transaction fees and set fees to the transaction

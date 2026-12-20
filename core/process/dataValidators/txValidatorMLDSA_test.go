@@ -62,6 +62,7 @@ func TestTxValidator_MLDSA44ReadsTheSendersKey(t *testing.T) {
 				&singlesig.Ed25519Signer{},
 				signing.NewKeyGenerator(ed25519.NewEd25519()),
 				getKAppControllerWithForks(t, &mock.ForkControllerStub{PQSignaturesV1Value: true}),
+				&mock.FeeHandlerStub{},
 				core.MaxTxNonceDeltaAllowed,
 			)
 			require.NoError(t, err)

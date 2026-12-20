@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/klever-io/klever-go/common"
+	"github.com/klever-io/klever-go/core/process"
 	"github.com/klever-io/klever-go/core/process/kda/kdautils"
 	"github.com/klever-io/klever-go/crypto/signing/keyid"
 	"github.com/klever-io/klever-go/crypto/signing/mldsa44"
@@ -100,7 +101,9 @@ func repriceAndSign(
 	t.Helper()
 	cost, err := node.EconomicsData.ComputeTransactionCost(tx, true)
 	require.NoError(t, err)
-	tx.RawData.BandwidthFee = cost.BandwidthFee
+	signatureFee, err := node.SignatureFee(tx)
+	require.NoError(t, err)
+	tx.RawData.BandwidthFee = cost.BandwidthFee + signatureFee
 	tx.RawData.KAppFee = cost.KAppFee
 
 	return signWithWallet(t, node, wallet, tx)
@@ -369,18 +372,92 @@ func TestPQKeys_AKeyRegisteredEarlierInTheBlockSigns(t *testing.T) {
 
 	register, _ := updatePermissionTx(t, nodes[0], wallets[0], ownerPermission(1, walletSigner(wallets[0]), key.withProof(1)))
 	before := balance(nodes[0], wallets[1])
-	tx, txHash := transferTx(t, nodes[0], wallets[0], wallets[1], 1000)
+	// priced before the key exists, so the transfer adds the fee for the ML-DSA signature it
+	// will owe once the registration ran (KLC-2924)
+	tx, _ := transferTx(t, nodes[0], wallets[0], wallets[1], 1000)
+	tx.RawData.BandwidthFee += defaultFeePerPQSignature
 	tx.Signature = nil
-	tx.Signatures = []*transaction.TxSignature{key.sign(t, txHash)}
-	poolHash, err := tools.CalculateHash(nodes[0].InternalMarshalizer, nodes[0].Hasher, tx.GetRaw())
-	require.NoError(t, err)
-	for _, n := range nodes {
-		n.DataPool.Transactions().AddData(poolHash, tx, 100, "0")
-	}
+	tx.Signatures = []*transaction.TxSignature{key.sign(t, hashOf(t, nodes[0], tx))}
+	addToEveryPool(t, nodes, tx)
 
 	nodes = proposeOneBlock(t, nodes, c, register)
 	for _, n := range nodes {
 		require.Equal(t, uint64(2), nonce(n, wallets[0]), "both transactions are in the block")
 		require.Equal(t, before+1000, balance(n, wallets[1]))
+	}
+}
+
+// defaultFeePerPQSignature is FeePerPQSignature as PQSignaturesV1 sets it: 1 KLV
+const defaultFeePerPQSignature = 1_000_000
+
+// addToEveryPool puts a transaction straight into every node's pool, past admission
+func addToEveryPool(t *testing.T, nodes []*processorNode.ProcessorNode, tx *transaction.Transaction) {
+	t.Helper()
+	poolHash, err := tools.CalculateHash(nodes[0].InternalMarshalizer, nodes[0].Hasher, tx.GetRaw())
+	require.NoError(t, err)
+	for _, n := range nodes {
+		n.DataPool.Transactions().AddData(poolHash, tx, 100, "0")
+	}
+}
+
+// KLC-2924: the fee for post-quantum signatures comes from the permission in state when the
+// transaction runs. Block processing checks it before charging any fee, so a transfer priced
+// before its signer was registered is left out of the block on every node, and admission refuses
+// such a transfer once the registration is committed.
+func TestPQKeys_ATransferThatDoesNotPayForItsPQSignatureIsRefused(t *testing.T) {
+	nodes, wallets := setupNodes(t)
+	key := newMLDSAKey(t, 1)
+	c := newChain()
+
+	register, _ := updatePermissionTx(t, nodes[0], wallets[0], ownerPermission(1, walletSigner(wallets[0]), key.withProof(1)))
+	before := balance(nodes[0], wallets[1])
+	tx, txHash := transferTx(t, nodes[0], wallets[0], wallets[1], 1000)
+	tx.Signature = nil
+	tx.Signatures = []*transaction.TxSignature{key.sign(t, txHash)}
+	addToEveryPool(t, nodes, tx)
+
+	nodes = proposeOneBlock(t, nodes, c, register)
+	for _, n := range nodes {
+		require.Equal(t, uint64(1), nonce(n, wallets[0]), "the underpaid transfer is left out: the registration only")
+		require.Equal(t, before, balance(n, wallets[1]))
+	}
+
+	_, err := nodes[0].SendTransaction(tx)
+	require.ErrorIs(t, err, process.ErrInvalidTransactionFees)
+
+	tx.RawData.BandwidthFee += defaultFeePerPQSignature
+	tx.Signatures = []*transaction.TxSignature{key.sign(t, hashOf(t, nodes[0], tx))}
+	_, err = nodes[0].SendTransaction(tx)
+	require.NoError(t, err, "the same transfer paying for its signature is admitted")
+}
+
+// KLC-2924: the node prices a transaction under a permission with post-quantum signers with the
+// fee its signatures will owe, and an account with ed25519 signers only pays what it paid before
+func TestPQKeys_TheNodePricesThePQSignatures(t *testing.T) {
+	nodes, wallets := setupNodes(t)
+	key := newMLDSAKey(t, 1)
+	other := newMLDSAKey(t, 2)
+	c := newChain()
+
+	legacy, _ := transferTx(t, nodes[0], wallets[0], wallets[1], 1000)
+	cost, err := nodes[0].EconomicsData.ComputeTransactionCost(legacy, false)
+	require.NoError(t, err)
+	require.Equal(t, cost.BandwidthFee, legacy.GetBandwidthFee(), "no post-quantum signer, no extra fee")
+	wallets[0].Nonce--
+
+	// hybrid: ed25519 + ML-DSA, threshold 2, and a second ML-DSA key that can stand in for the
+	// ed25519 one: the two ML-DSA keys together reach the threshold, so the fee counts two
+	register, _ := updatePermissionTx(t, nodes[0], wallets[0], ownerPermission(2, walletSigner(wallets[0]), key.withProof(1), other.withProof(1)))
+	nodes = proposeOneBlock(t, nodes, c, register)
+
+	tx, txHash := transferTx(t, nodes[0], wallets[0], wallets[1], 1000)
+	require.Equal(t, cost.BandwidthFee+2*defaultFeePerPQSignature, tx.GetBandwidthFee())
+
+	before := balance(nodes[0], wallets[1])
+	tx.Signature = nil
+	tx.Signatures = []*transaction.TxSignature{key.sign(t, txHash), walletEntry(t, nodes[0], wallets[0], tx)}
+	nodes = proposeOneBlock(t, nodes, c, tx)
+	for _, n := range nodes {
+		require.Equal(t, before+1000, balance(n, wallets[1]), "paying for two signatures and carrying one is fine")
 	}
 }

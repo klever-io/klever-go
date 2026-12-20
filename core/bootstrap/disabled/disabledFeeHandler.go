@@ -6,6 +6,7 @@ import (
 	"github.com/klever-io/klever-go/core/process"
 	"github.com/klever-io/klever-go/core/process/txsimulator"
 	"github.com/klever-io/klever-go/data"
+	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/kapps"
 )
@@ -63,4 +64,9 @@ func (ed *FeeHandler) ComputeGas(tx *transaction.Transaction, computedCost *tran
 // ComputeTransactionCost will calculate how many gas units a transaction will consume
 func (ed *FeeHandler) ComputeTransactionCost(_ process.TransactionWithFeeHandler, _ bool) (*transaction.CostResponse, error) {
 	return &transaction.CostResponse{}, nil
+}
+
+// ComputeSignatureFee returns 0
+func (fh *FeeHandler) ComputeSignatureFee(_ *state.Permission) (int64, error) {
+	return 0, nil
 }

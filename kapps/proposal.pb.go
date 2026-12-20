@@ -151,6 +151,7 @@ const (
 	EnumParameter_MaxGasPerBlock                   EnumParameter = 39
 	EnumParameter_MaxGasPerTX                      EnumParameter = 40
 	EnumParameter_MinKFIVoteAmount                 EnumParameter = 41
+	EnumParameter_FeePerPQSignature                EnumParameter = 42
 )
 
 // Enum value maps for EnumParameter.
@@ -198,6 +199,7 @@ var (
 		39: "MaxGasPerBlock",
 		40: "MaxGasPerTX",
 		41: "MinKFIVoteAmount",
+		42: "FeePerPQSignature",
 	}
 	EnumParameter_value = map[string]int32{
 		"FeePerDataByte":                   0,
@@ -242,6 +244,7 @@ var (
 		"MaxGasPerBlock":                   39,
 		"MaxGasPerTX":                      40,
 		"MinKFIVoteAmount":                 41,
+		"FeePerPQSignature":                42,
 	}
 )
 
@@ -787,7 +790,7 @@ const file_proposal_proto_rawDesc = "" +
 	"Complex128\x10\f\x12\n" +
 	"\n" +
 	"\x06String\x10\r\x12\t\n" +
-	"\x05Bytes\x10\x0e*\xf0\a\n" +
+	"\x05Bytes\x10\x0e*\x87\b\n" +
 	"\rEnumParameter\x12\x12\n" +
 	"\x0eFeePerDataByte\x10\x00\x12\x1a\n" +
 	"\x16KAppFeeCreateValidator\x10\x01\x12\x16\n" +
@@ -832,7 +835,8 @@ const file_proposal_proto_rawDesc = "" +
 	"\rGasMultiplier\x10&\x12\x12\n" +
 	"\x0eMaxGasPerBlock\x10'\x12\x0f\n" +
 	"\vMaxGasPerTX\x10(\x12\x14\n" +
-	"\x10MinKFIVoteAmount\x10)B\n" +
+	"\x10MinKFIVoteAmount\x10)\x12\x15\n" +
+	"\x11FeePerPQSignature\x10*B\n" +
 	"Z\b./;kappsb\x06proto3"
 
 var (

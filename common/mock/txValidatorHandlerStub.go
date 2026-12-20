@@ -13,6 +13,7 @@ type TxValidatorHandlerStub struct {
 	NonceCalled                       func() uint64
 	SignatureCalled                   func() [][]byte
 	SignatureEnvelopeCalled           func() []*transaction.TxSignature
+	FeeTransactionCalled              func() *transaction.Transaction
 	ValidatePermissionOperationCalled func([]byte) error
 }
 
@@ -66,6 +67,14 @@ func (tvhs *TxValidatorHandlerStub) Signature() [][]byte {
 func (tvhs *TxValidatorHandlerStub) SignatureEnvelope() []*transaction.TxSignature {
 	if tvhs.SignatureEnvelopeCalled != nil {
 		return tvhs.SignatureEnvelopeCalled()
+	}
+	return nil
+}
+
+// FeeTransaction -
+func (tvhs *TxValidatorHandlerStub) FeeTransaction() *transaction.Transaction {
+	if tvhs.FeeTransactionCalled != nil {
+		return tvhs.FeeTransactionCalled()
 	}
 	return nil
 }
