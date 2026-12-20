@@ -3,6 +3,7 @@ package memorydb_test
 import (
 	"testing"
 
+	"github.com/klever-io/klever-go/storage"
 	"github.com/klever-io/klever-go/storage/memorydb"
 	"github.com/stretchr/testify/assert"
 )
@@ -40,6 +41,8 @@ func TestGetNotPresent(t *testing.T) {
 
 	v, err := mdb.Get(key)
 	assert.NotNil(t, err, "error expected but got nil, value %s", v)
+	assert.ErrorIs(t, err, storage.ErrKeyNotFound)
+	assert.ErrorIs(t, mdb.Has(key), storage.ErrKeyNotFound)
 }
 
 func TestHasPresent(t *testing.T) {

@@ -595,8 +595,7 @@ func (ps *PruningStorer) SearchFirst(key []byte) ([]byte, error) {
 // keepReadErr returns the failed read that a miss in every persister reports as its cause: kept, or
 // err when it says more. A key that is only missing is no failure. An import source that could not
 // be read comes before any other failure, since the import stops on it. A missing key is told from
-// a failure by storage.ErrKeyNotFound alone: a persister that reports it with another error, as the
-// in-memory one does, has that error kept as the cause.
+// a failure by storage.ErrKeyNotFound alone.
 func keepReadErr(kept error, err error) error {
 	if errors.Is(err, storage.ErrImportSourceUnreadable) {
 		if errors.Is(kept, storage.ErrImportSourceUnreadable) {
@@ -740,21 +739,36 @@ func (ps *PruningStorer) RemoveFromAllActivePersisters(key []byte) error {
 // given epoch, opening it if it is closed. It reaches data written in an epoch the active window
 // has since left, as after a rollback across an epoch boundary. Returns the first error.
 func (ps *PruningStorer) RemoveFromEpoch(key []byte, epoch uint32) error {
+	// under the write lock the cache is cleared after the active persisters, so a concurrent Get,
+	// which caches only what it reads from them, cannot re-cache the removed value
 	ps.lock.Lock()
-	defer ps.lock.Unlock()
-
 	firstErr := ps.removeFromActivePersisters(key)
-	if pd, ok := ps.persistersMapByEpoch[epoch]; ok {
-		persister, closePersister, err := ps.createAndInitPersisterIfClosed(pd)
-		if err == nil {
-			err = persister.Remove(key)
-			closePersister()
-		}
-		if err != nil && firstErr == nil {
-			firstErr = err
+	pd, ok := ps.persistersMapByEpoch[epoch]
+	isActive := false
+	for _, activePersister := range ps.activePersisters {
+		if activePersister == pd {
+			isActive = true
+			break
 		}
 	}
 	ps.cacher.Remove(key)
+	ps.lock.Unlock()
+	if !ok || isActive {
+		// an active epoch already had the key removed, under the lock
+		return firstErr
+	}
+
+	// the epoch is opened after the lock is released: a closed epoch can be held open by a long
+	// read, and waiting for it under the lock would stop every other user of the storer. Reads by
+	// epoch number do not cache, so the value cannot come back to the cache from here.
+	persister, closePersister, err := ps.createAndInitPersisterIfClosed(pd)
+	if err == nil {
+		err = persister.Remove(key)
+		closePersister()
+	}
+	if err != nil && firstErr == nil {
+		firstErr = err
+	}
 
 	return firstErr
 }
@@ -1008,11 +1022,16 @@ func (ps *PruningStorer) changeEpochWithExisting(epoch uint32) error {
 	}
 	ps.lock.RUnlock()
 
+	reopenedPersisters := make([]*persisterData, 0)
 	for _, p := range activePersisters {
-		_, err := p.reopen(ps.persisterFactory)
+		reopened, err := p.reopen(ps.persisterFactory)
 		if err != nil {
 			ps.recordUnreadableEpoch(err)
+			ps.closeReopenedPersisters(reopenedPersisters)
 			return fmt.Errorf("reopening epoch %d of %s: %w", p.epoch, ps.identifier, err)
+		}
+		if reopened {
+			reopenedPersisters = append(reopenedPersisters, p)
 		}
 	}
 
@@ -1027,6 +1046,13 @@ func (ps *PruningStorer) changeEpochWithExisting(epoch uint32) error {
 	ps.lock.Unlock()
 
 	return ps.closePersisters(persistersToClose)
+}
+
+// closeReopenedPersisters closes the epochs a failed epoch change had already opened again. The
+// active window was not changed, so they would stay open outside it.
+func (ps *PruningStorer) closeReopenedPersisters(persisters []*persisterData) {
+	// closePersisters logs each failure; the caller returns the error that stopped the change
+	_ = ps.closePersisters(persisters)
 }
 
 // closePersisters closes every given persister and returns the first error
@@ -1063,6 +1089,7 @@ func (ps *PruningStorer) extendActivePersisters(from uint32, to uint32) error {
 		reopened, err := p.reopen(ps.persisterFactory)
 		if err != nil {
 			ps.recordUnreadableEpoch(err)
+			ps.closeReopenedPersisters(reOpenedPersisters)
 			return err
 		}
 		if reopened {

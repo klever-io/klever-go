@@ -267,7 +267,7 @@ func TestPruningStorer_Put_ShouldPutInSpecifiedEpoch(t *testing.T) {
 	persistersByPath := make(map[string]storage.Persister)
 	persistersByPath["Epoch_0"] = memorydb.New()
 	expectedEpoch := uint32(37)
-	key := fmt.Sprintf("Epoch_%d", expectedEpoch)
+	key := fmt.Sprintf(epochPathFormat, expectedEpoch)
 	persistersByPath[key] = memorydb.New()
 	args.PersisterFactory = &mock.PersisterFactoryStub{
 		// simulate an opening of an existing database from the file path by saving activePersisters in a map based on their path
@@ -910,7 +910,7 @@ func TestPruningStorer_ChangeEpochWithExisting(t *testing.T) {
 	args.NumOfEpochsToKeep = 3
 
 	ps, _ := pruning.NewPruningStorer(args)
-	key0 := []byte("key_ep0")
+	key0 := []byte(keyEpoch0)
 	val0 := []byte("value_key_ep0")
 	key1 := []byte("key_ep1")
 	val1 := []byte("value_key_ep1")
@@ -1299,7 +1299,7 @@ func newLevelDBStorerArgs(t *testing.T, numOfActivePersisters uint32, numOfEpoch
 	dir := t.TempDir()
 	args := getDefaultArgsSerialDB()
 	args.PathManager = &mock.PathManagerStub{PathForEpochCalled: func(epoch uint32, identifier string) string {
-		return filepath.Join(dir, fmt.Sprintf("Epoch_%d", epoch), identifier)
+		return filepath.Join(dir, fmt.Sprintf(epochPathFormat, epoch), identifier)
 	}}
 	args.NumOfActivePersisters = numOfActivePersisters
 	args.NumOfEpochsToKeep = numOfEpochsToKeep
@@ -1326,7 +1326,7 @@ func TestPruningStorer_RollbackAcrossEpochStartReopensTheClosedEpoch(t *testing.
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ps.Close() })
 
-	key0, val0 := []byte("key_ep0"), []byte("value_ep0")
+	key0, val0 := []byte(keyEpoch0), []byte(valueEpoch0)
 	key1, val1 := []byte("key_ep1"), []byte("value_ep1")
 	key2, val2 := []byte("key_ep2"), []byte("value_ep2")
 
@@ -1393,7 +1393,7 @@ func TestPruningStorer_ClosedEpochReadersTakeTurnsAndSurviveAReopen(t *testing.T
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ps.Close() })
 
-	key0, val0 := []byte("key_ep0"), []byte("value_ep0")
+	key0, val0 := []byte(keyEpoch0), []byte(valueEpoch0)
 	putInCurrentEpoch(t, ps, 0, key0, val0)
 	require.NoError(t, ps.ChangeEpochSimple(1))
 	require.NoError(t, ps.ChangeEpochSimple(2))
@@ -1448,10 +1448,29 @@ func TestPruningStorer_ClosedEpochReadersTakeTurnsAndSurviveAReopen(t *testing.T
 // database does when it is not retried. Once errOpen is set, every open fails with it.
 var errTrackedAlreadyOpen = errors.New("database is already open")
 
+const (
+	keyEpoch0       = "key_ep0"
+	valueEpoch0     = "value_ep0"
+	epochPathFormat = "Epoch_%d"
+)
+
 type trackedPersisters struct {
 	mut     sync.Mutex
 	byPath  map[string]*closeTrackingPersister
 	errOpen error
+	// errOpenByPath fails the opens of single paths
+	errOpenByPath map[string]error
+}
+
+// failOpensOf makes every open of the epoch's database fail with err; nil lets it open again
+func (tp *trackedPersisters) failOpensOf(epoch uint32, err error) {
+	tp.mut.Lock()
+	defer tp.mut.Unlock()
+
+	if tp.errOpenByPath == nil {
+		tp.errOpenByPath = make(map[string]error)
+	}
+	tp.errOpenByPath[fmt.Sprintf(epochPathFormat, epoch)] = err
 }
 
 func (tp *trackedPersisters) failOpens(err error) {
@@ -1466,6 +1485,9 @@ func (tp *trackedPersisters) create(path string) (storage.Persister, error) {
 
 	if tp.errOpen != nil {
 		return nil, tp.errOpen
+	}
+	if errPath := tp.errOpenByPath[path]; errPath != nil {
+		return nil, errPath
 	}
 	if tp.byPath == nil {
 		tp.byPath = make(map[string]*closeTrackingPersister)
@@ -1492,7 +1514,7 @@ func (tp *trackedPersisters) holdReads(t *testing.T, epoch uint32) (reading <-ch
 	t.Helper()
 
 	tp.mut.Lock()
-	persister, ok := tp.byPath[fmt.Sprintf("Epoch_%d", epoch)]
+	persister, ok := tp.byPath[fmt.Sprintf(epochPathFormat, epoch)]
 	tp.mut.Unlock()
 	require.True(t, ok, "epoch %d was never opened", epoch)
 
@@ -1514,7 +1536,7 @@ func (tp *trackedPersisters) isClosed(t *testing.T, epoch uint32) bool {
 	t.Helper()
 
 	tp.mut.Lock()
-	persister, ok := tp.byPath[fmt.Sprintf("Epoch_%d", epoch)]
+	persister, ok := tp.byPath[fmt.Sprintf(epochPathFormat, epoch)]
 	tp.mut.Unlock()
 	require.True(t, ok, "epoch %d was never opened", epoch)
 
@@ -1530,7 +1552,7 @@ func newTrackedStorer(t *testing.T, numOfActivePersisters uint32, numOfEpochsToK
 	tracked := &trackedPersisters{}
 	args := getDefaultArgs()
 	args.PathManager = &mock.PathManagerStub{PathForEpochCalled: func(epoch uint32, _ string) string {
-		return fmt.Sprintf("Epoch_%d", epoch)
+		return fmt.Sprintf(epochPathFormat, epoch)
 	}}
 	args.PersisterFactory = &mock.PersisterFactoryStub{CreateCalled: tracked.create}
 	args.NumOfActivePersisters = numOfActivePersisters
@@ -1538,6 +1560,7 @@ func newTrackedStorer(t *testing.T, numOfActivePersisters uint32, numOfEpochsToK
 
 	ps, err := pruning.NewPruningStorer(args)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = ps.Close() })
 
 	return ps, tracked
 }
@@ -1573,7 +1596,7 @@ func TestPruningStorer_ClosedEpochKeepsItsNumberWhenEpochsAreSkipped(t *testing.
 	t.Parallel()
 
 	ps, tracked := newTrackedStorer(t, 2, 6)
-	key0, val0 := []byte("key_ep0"), []byte("value_ep0")
+	key0, val0 := []byte(keyEpoch0), []byte(valueEpoch0)
 	require.NoError(t, ps.Put(key0, val0))
 
 	require.NoError(t, ps.ChangeEpochSimple(1))
@@ -1667,7 +1690,7 @@ func TestPruningStorer_ExtendingTheActiveWindowReopensTheClosedEpoch(t *testing.
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ps.Close() })
 
-	key0, val0 := []byte("key_ep0"), []byte("value_ep0")
+	key0, val0 := []byte(keyEpoch0), []byte(valueEpoch0)
 	putInCurrentEpoch(t, ps, 0, key0, val0)
 	require.NoError(t, ps.ChangeEpochSimple(1))
 	require.NoError(t, ps.ChangeEpochSimple(2))
@@ -1698,7 +1721,7 @@ func TestPruningStorer_RollbackFailsWhenTheClosedEpochCannotBeReopened(t *testin
 	t.Parallel()
 
 	ps, tracked := newTrackedStorer(t, 2, 6)
-	key0, val0 := []byte("key_ep0"), []byte("value_ep0")
+	key0, val0 := []byte(keyEpoch0), []byte(valueEpoch0)
 	putInCurrentEpoch(t, ps, 0, key0, val0)
 	require.NoError(t, ps.ChangeEpochSimple(1))
 	require.NoError(t, ps.ChangeEpochSimple(2))
@@ -1733,7 +1756,7 @@ func TestPruningStorer_FailedOpenOfAClosedEpochDoesNotHoldIt(t *testing.T) {
 	t.Parallel()
 
 	ps, tracked := newTrackedStorer(t, 1, 6)
-	key0, val0 := []byte("key_ep0"), []byte("value_ep0")
+	key0, val0 := []byte(keyEpoch0), []byte(valueEpoch0)
 	putInCurrentEpoch(t, ps, 0, key0, val0)
 	require.NoError(t, ps.ChangeEpochSimple(1))
 	require.True(t, tracked.isClosed(t, 0))
@@ -1787,7 +1810,7 @@ func TestPruningStorer_UnreadableSourceIsTheCauseKeptAmongFailedReads(t *testing
 		args.NumOfActivePersisters = 2
 		args.NumOfEpochsToKeep = 4
 		args.PathManager = &mock.PathManagerStub{PathForEpochCalled: func(epoch uint32, _ string) string {
-			return fmt.Sprintf("Epoch_%d", epoch)
+			return fmt.Sprintf(epochPathFormat, epoch)
 		}}
 		args.PersisterFactory = &mock.PersisterFactoryStub{
 			CreateCalled: func(path string) (storage.Persister, error) {
@@ -1844,7 +1867,7 @@ func TestPruningStorer_ReopenWaitsForTheReaderThatHasTheClosedEpochOpen(t *testi
 	t.Parallel()
 
 	ps, tracked := newTrackedStorer(t, 2, 6)
-	key0, val0 := []byte("key_ep0"), []byte("value_ep0")
+	key0, val0 := []byte(keyEpoch0), []byte(valueEpoch0)
 	putInCurrentEpoch(t, ps, 0, key0, val0)
 	require.NoError(t, ps.ChangeEpochSimple(1))
 	require.NoError(t, ps.ChangeEpochSimple(2))
@@ -1881,4 +1904,131 @@ func TestPruningStorer_ReopenWaitsForTheReaderThatHasTheClosedEpochOpen(t *testi
 	require.NoError(t, <-rollbackDone)
 	require.Equal(t, []uint32{1, 0}, ps.GetActivePersistersEpochs())
 	require.False(t, tracked.isClosed(t, 0))
+}
+
+// A rollback that reopens one epoch and then fails on the next closes the one it reopened: the
+// active window was not changed, so that epoch would stay open outside it.
+func TestPruningStorer_FailedRollbackClosesTheEpochsItReopened(t *testing.T) {
+	t.Parallel()
+
+	ps, tracked := newTrackedStorer(t, 3, 8)
+	key1, val1 := []byte("key_ep1"), []byte("value_ep1")
+	for epoch := uint32(1); epoch <= 4; epoch++ {
+		require.NoError(t, ps.ChangeEpochSimple(epoch))
+		if epoch == 1 {
+			putInCurrentEpoch(t, ps, 1, key1, val1)
+		}
+	}
+	require.Equal(t, []uint32{4, 3, 2}, ps.GetActivePersistersEpochs())
+	require.True(t, tracked.isClosed(t, 1))
+	require.True(t, tracked.isClosed(t, 0))
+
+	errOpen := errors.New("too many open files")
+	tracked.failOpensOf(0, errOpen)
+	require.ErrorIs(t, ps.ChangeEpochSimple(2), errOpen)
+	require.Equal(t, []uint32{4, 3, 2}, ps.GetActivePersistersEpochs())
+	require.True(t, tracked.isClosed(t, 1), "epoch 1 was reopened and left open outside the window")
+	require.True(t, tracked.isClosed(t, 0))
+
+	tracked.failOpensOf(0, nil)
+	require.NoError(t, ps.ChangeEpochSimple(2))
+	require.Equal(t, []uint32{2, 1, 0}, ps.GetActivePersistersEpochs())
+	require.False(t, tracked.isClosed(t, 1))
+	require.False(t, tracked.isClosed(t, 0))
+	ps.ClearCache()
+
+	got, err := ps.GetFromEpoch(key1, 1)
+	require.NoError(t, err, "the epoch the failed rollback closed again is read once it is reopened")
+	require.Equal(t, val1, got)
+}
+
+// Extending the active window for a stuck shard reopens the older epochs one by one. When one of
+// them fails, the ones already reopened are closed, and the next extension leaves no gap.
+func TestPruningStorer_FailedExtensionClosesTheEpochsItReopened(t *testing.T) {
+	t.Parallel()
+
+	ps, tracked := newTrackedStorer(t, 1, 8)
+	require.NoError(t, ps.ChangeEpochSimple(1))
+	require.NoError(t, ps.ChangeEpochSimple(2))
+	require.Equal(t, []uint32{2}, ps.GetActivePersistersEpochs())
+
+	// a prepare header naming epoch 0 asks for every epoch back to it to stay active
+	require.NoError(t, ps.PrepareChangeEpoch(&block.Block{Header: &block.BlockHeader{Epoch: 0}}))
+	tracked.failOpensOf(0, errors.New("too many open files"))
+	require.NoError(t, ps.ChangeEpoch(&mock.HeaderHandlerStub{EpochField: 3}))
+	require.Equal(t, []uint32{3}, ps.GetActivePersistersEpochs(), "the window was not extended")
+	require.True(t, tracked.isClosed(t, 1), "epoch 1 was reopened and left open outside the window")
+	require.True(t, tracked.isClosed(t, 0))
+
+	tracked.failOpensOf(0, nil)
+	require.NoError(t, ps.ChangeEpoch(&mock.HeaderHandlerStub{EpochField: 4}))
+	require.Equal(t, []uint32{4, 3, 2, 1, 0}, ps.GetActivePersistersEpochs())
+	for epoch := uint32(0); epoch <= 4; epoch++ {
+		require.False(t, tracked.isClosed(t, epoch), "epoch %d", epoch)
+	}
+}
+
+// Removing a key from a closed epoch waits for the reader that has that epoch open, and the rest
+// of the storer keeps working meanwhile.
+func TestPruningStorer_RemoveFromAClosedEpochDoesNotHoldTheStorer(t *testing.T) {
+	t.Parallel()
+
+	ps, tracked := newTrackedStorer(t, 2, 6)
+	key0, val0 := []byte(keyEpoch0), []byte(valueEpoch0)
+	putInCurrentEpoch(t, ps, 0, key0, val0)
+	require.NoError(t, ps.ChangeEpochSimple(1))
+	require.NoError(t, ps.ChangeEpochSimple(2))
+	require.True(t, tracked.isClosed(t, 0))
+	ps.SetEpochForPutOperation(2)
+	ps.ClearCache()
+
+	reading, release := tracked.holdReads(t, 0)
+	defer release()
+
+	readDone := make(chan error, 1)
+	go func() {
+		_, errGet := ps.GetBulkFromEpoch([][]byte{key0}, 0)
+		readDone <- errGet
+	}()
+	<-reading
+
+	removeDone := make(chan error, 1)
+	go func() {
+		removeDone <- ps.RemoveFromEpoch(key0, 0)
+	}()
+
+	// the removal waits for the reader; writes and reads of the active epochs do not wait for it.
+	// They run a few times, so that some of them start after the removal is waiting.
+	usersDone := make(chan error, 1)
+	go func() {
+		var errUse error
+		for i := 0; i < 20 && errUse == nil; i++ {
+			keyNew, valNew := []byte(fmt.Sprintf("key_ep2_%d", i)), []byte("value_ep2")
+			errUse = ps.Put(keyNew, valNew)
+			if errUse == nil {
+				_, errUse = ps.Get(keyNew)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		usersDone <- errUse
+	}()
+	select {
+	case errUse := <-usersDone:
+		require.NoError(t, errUse)
+	case <-time.After(10 * time.Second):
+		require.Fail(t, "the storer is held while a removal waits for a closed epoch")
+	}
+	select {
+	case errRemove := <-removeDone:
+		require.Fail(t, "the removal did not wait for the reader", "it returned: %v", errRemove)
+	default:
+	}
+
+	release()
+	require.NoError(t, <-readDone)
+	require.NoError(t, <-removeDone)
+	ps.ClearCache()
+
+	_, err := ps.GetFromEpoch(key0, 0)
+	require.Error(t, err, "the key is gone from the closed epoch")
 }
