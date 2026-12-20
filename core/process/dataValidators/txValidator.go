@@ -15,6 +15,7 @@ import (
 	disabledSig "github.com/klever-io/klever-go/crypto/signing/disabled/singlesig"
 	"github.com/klever-io/klever-go/data/retriever"
 	"github.com/klever-io/klever-go/data/state"
+	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/storage"
 	"github.com/klever-io/klever-go/tools"
 	"github.com/klever-io/klever-go/tools/check"
@@ -216,7 +217,7 @@ func (txv *txValidator) checkSignatures(
 	interceptedTx process.TxValidatorHandler,
 	txHash []byte,
 	account state.UserAccountHandler,
-	checkSignatureFee bool,
+	checkFees bool,
 ) error {
 	switch txv.singleSigner.(type) {
 	case *disabledSig.DisabledSingleSig:
@@ -236,32 +237,36 @@ func (txv *txValidator) checkSignatures(
 		return err
 	}
 
+	// before the signatures, so an underpaid tx costs no post-quantum verification
+	if checkFees {
+		err = txv.checkFees(interceptedTx, permission)
+		if err != nil {
+			return err
+		}
+	}
+
 	signWeight, err := txv.verifySignatures(interceptedTx, txHash, permission, account)
 	if err != nil {
 		return err
 	}
 
-	err = process.CheckPermissionThreshold(permission, signWeight)
-	if err != nil || !checkSignatureFee {
-		return err
-	}
-
-	return txv.checkSignatureFee(interceptedTx, permission)
+	return process.CheckPermissionThreshold(permission, signWeight)
 }
 
-// checkSignatureFee refuses a tx whose bandwidth fee doesn't cover the post-quantum signatures its
-// permission can need, as block processing does (KLC-2924). Block processing refuses such a tx
-// before it charges any fee, so without this check it would cost its sender nothing. A requested
-// tx skips it, like the balance check: earlier txs of its block may change the permission.
-func (txv *txValidator) checkSignatureFee(interceptedTx process.TxValidatorHandler, permission *state.Permission) error {
-	signatureFee, err := txv.feeHandler.ComputeSignatureFee(permission)
-	if err != nil || signatureFee == 0 {
-		return err
-	}
-
+// checkFees prices the tx as block processing does (KLC-2924): its bandwidth fee must cover the
+// cost plus the post-quantum signatures its permission can need, and what is left becomes gas,
+// within the per-tx cap. Block processing refuses a tx that fails either before it charges any
+// fee, so without this check such a tx would cost its sender nothing. The interceptor can't tell
+// the signature fee from gas, so the gas it set is replaced with the exact one. A requested tx
+// skips this, like the balance check: earlier txs of its block may change the permission.
+func (txv *txValidator) checkFees(interceptedTx process.TxValidatorHandler, permission *state.Permission) error {
 	tx := interceptedTx.FeeTransaction()
 	if tx == nil {
 		return process.ErrNilTransaction
+	}
+	signatureFee, err := txv.feeHandler.ComputeSignatureFee(permission)
+	if err != nil {
+		return err
 	}
 	cost, err := txv.feeHandler.ComputeTransactionCost(tx, false)
 	if err != nil {
@@ -275,6 +280,17 @@ func (txv *txValidator) checkSignatureFee(interceptedTx process.TxValidatorHandl
 		return fmt.Errorf("%w: bandwidth fee %d is below %d, of which %d pays for post-quantum signatures",
 			process.ErrInvalidTransactionFees, tx.GetBandwidthFee(), required, signatureFee)
 	}
+
+	gasLimit, gasMultiplier, err := txv.feeHandler.ComputeGas(tx, &transaction.CostResponse{
+		KAppFee:       cost.KAppFee,
+		BandwidthFee:  required,
+		GasMultiplier: cost.GasMultiplier,
+	})
+	if err != nil {
+		return err
+	}
+	tx.GasLimit = gasLimit
+	tx.GasMultiplier = gasMultiplier
 
 	return nil
 }

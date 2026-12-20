@@ -101,7 +101,6 @@ func (n *ProcessorNode) addContractsToTransaction(
 	return nil
 }
 
-// Helper function to compute the transaction cost
 // SignatureFee is the fee for the post-quantum signatures the sender's permission can need, as
 // the node's create and estimate endpoints add it
 func (n *ProcessorNode) SignatureFee(tx *transaction.Transaction) (int64, error) {
@@ -125,6 +124,7 @@ func (n *ProcessorNode) SignatureFee(tx *transaction.Transaction) (int64, error)
 	return n.EconomicsData.ComputeSignatureFee(permission)
 }
 
+// Helper function to compute the transaction cost
 func (n *ProcessorNode) computeTransactionCost(tx *transaction.Transaction) error {
 	cost, err := n.EconomicsData.ComputeTransactionCost(tx, true)
 	if err != nil {

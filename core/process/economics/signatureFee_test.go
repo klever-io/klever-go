@@ -79,3 +79,19 @@ func TestComputeSignatureFee(t *testing.T) {
 		assert.ErrorIs(t, err, common.ErrInt64Overflow)
 	})
 }
+
+// The most any tx can pay for its signatures: the price for each of core.MaxPermissionSigners
+func TestMaxSignatureFee(t *testing.T) {
+	t.Parallel()
+
+	fee, err := withSignaturePrice("1000000").MaxSignatureFee()
+	require.NoError(t, err)
+	assert.Equal(t, int64(10_000_000), fee)
+
+	fee, err = newMockEconomicsData().MaxSignatureFee()
+	require.NoError(t, err)
+	assert.Zero(t, fee, "no price before the fork")
+
+	_, err = (&EconomicsData{}).MaxSignatureFee()
+	assert.ErrorIs(t, err, process.ErrProposalNotInitialized)
+}

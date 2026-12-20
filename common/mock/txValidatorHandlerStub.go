@@ -76,5 +76,5 @@ func (tvhs *TxValidatorHandlerStub) FeeTransaction() *transaction.Transaction {
 	if tvhs.FeeTransactionCalled != nil {
 		return tvhs.FeeTransactionCalled()
 	}
-	return nil
+	return &transaction.Transaction{}
 }

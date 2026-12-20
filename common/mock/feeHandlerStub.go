@@ -18,6 +18,7 @@ type FeeHandlerStub struct {
 	ComputeGasCalled              func(tx *transaction.Transaction, computedCost *transaction.CostResponse) (uint64, uint64, error)
 	EpochConfirmedCalled          func(epoch uint32)
 	SetProposalControllerCalled   func(controller kapps.ActiveProposalController) error
+	MaxSignatureFeeCalled         func() (int64, error)
 	ComputeSignatureFeeCalled     func(permission *state.Permission) (int64, error)
 	IsProposalControllerSetCalled func() bool
 }
@@ -98,6 +99,14 @@ func (fhs *FeeHandlerStub) IsInterfaceNil() bool {
 func (fhs *FeeHandlerStub) ComputeSignatureFee(permission *state.Permission) (int64, error) {
 	if fhs.ComputeSignatureFeeCalled != nil {
 		return fhs.ComputeSignatureFeeCalled(permission)
+	}
+	return 0, nil
+}
+
+// MaxSignatureFee -
+func (fhs *FeeHandlerStub) MaxSignatureFee() (int64, error) {
+	if fhs.MaxSignatureFeeCalled != nil {
+		return fhs.MaxSignatureFeeCalled()
 	}
 	return 0, nil
 }

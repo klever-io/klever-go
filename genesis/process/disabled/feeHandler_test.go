@@ -17,4 +17,8 @@ func TestFeeHandler_ComputeSignatureFeeIsZero(t *testing.T) {
 	fee, err := fh.ComputeSignatureFee(permission)
 	require.NoError(t, err)
 	require.Zero(t, fee)
+
+	fee, err = fh.MaxSignatureFee()
+	require.NoError(t, err)
+	require.Zero(t, fee)
 }

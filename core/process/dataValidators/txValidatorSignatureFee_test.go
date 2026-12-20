@@ -60,6 +60,7 @@ func TestTxValidator_ChecksTheSignatureFee(t *testing.T) {
 	sender := bytes.Repeat([]byte{0x0a}, 32)
 
 	const baseFee, signatureFee = int64(100), int64(50)
+	const gasMultiplier = uint64(3)
 	expected := errors.New("expected")
 
 	type setup struct {
@@ -68,9 +69,12 @@ func TestTxValidator_ChecksTheSignatureFee(t *testing.T) {
 		noTransaction bool
 		feeErr        error
 		costErr       error
+		gasErr        error
 		baseFee       int64
+		noSignatures  bool
+		admitted      *transaction.Transaction
 	}
-	check := func(t *testing.T, s setup) error {
+	check := func(t *testing.T, s *setup) error {
 		accounts := &mock.AccountsStub{
 			GetExistingAccountCalled: func(address []byte) (state.AccountHandler, error) {
 				acc, _ := state.NewUserAccount(address)
@@ -84,10 +88,20 @@ func TestTxValidator_ChecksTheSignatureFee(t *testing.T) {
 		feeHandler := &mock.FeeHandlerStub{
 			ComputeSignatureFeeCalled: func(p *state.Permission) (int64, error) {
 				require.Len(t, p.Signers, 1)
+				if s.noSignatures {
+					return 0, s.feeErr
+				}
 				return signatureFee, s.feeErr
 			},
 			ComputeTransactionCostCalled: func(tx process.TransactionWithFeeHandler) (*transaction.CostResponse, error) {
-				return &transaction.CostResponse{BandwidthFee: s.baseFee}, s.costErr
+				return &transaction.CostResponse{BandwidthFee: s.baseFee, GasMultiplier: gasMultiplier}, s.costErr
+			},
+			// as economics does: what the bandwidth fee leaves above the cost is gas
+			ComputeGasCalled: func(tx *transaction.Transaction, cost *transaction.CostResponse) (uint64, uint64, error) {
+				if s.gasErr != nil {
+					return 0, 0, s.gasErr
+				}
+				return uint64(tx.GetBandwidthFee()-cost.BandwidthFee) * cost.GasMultiplier, cost.GasMultiplier, nil // #nosec G115
 			},
 		}
 		whiteList := &mock.WhiteListHandlerStub{IsWhiteListedCalled: func(process.InterceptedData) bool { return s.whiteListed }}
@@ -115,7 +129,10 @@ func TestTxValidator_ChecksTheSignatureFee(t *testing.T) {
 			if s.noTransaction {
 				return nil
 			}
-			return &transaction.Transaction{RawData: &transaction.Transaction_Raw{BandwidthFee: s.declared}}
+			if s.admitted == nil {
+				s.admitted = &transaction.Transaction{RawData: &transaction.Transaction_Raw{BandwidthFee: s.declared}}
+			}
+			return s.admitted
 		}
 
 		return txValidator.CheckTxValidity(struct {
@@ -129,30 +146,46 @@ func TestTxValidator_ChecksTheSignatureFee(t *testing.T) {
 
 	t.Run("paying for the signature", func(t *testing.T) {
 		t.Parallel()
-		require.NoError(t, check(t, setup{declared: baseFee + signatureFee, baseFee: baseFee}))
+		require.NoError(t, check(t, &setup{declared: baseFee + signatureFee, baseFee: baseFee}))
+	})
+	t.Run("the gas is what is left after the signatures, not the interceptor's guess", func(t *testing.T) {
+		t.Parallel()
+		s := &setup{declared: baseFee + signatureFee + 7, baseFee: baseFee}
+		require.NoError(t, check(t, s))
+		assert.Equal(t, 7*gasMultiplier, s.admitted.GasLimit)
+		assert.Equal(t, gasMultiplier, s.admitted.GasMultiplier)
+	})
+	t.Run("without post-quantum signers the whole surplus is gas, under the exact cap", func(t *testing.T) {
+		t.Parallel()
+		s := &setup{declared: baseFee + 7, baseFee: baseFee, noSignatures: true}
+		require.NoError(t, check(t, s))
+		assert.Equal(t, 7*gasMultiplier, s.admitted.GasLimit)
+
+		err := check(t, &setup{declared: baseFee + 7, baseFee: baseFee, noSignatures: true, gasErr: process.ErrInvalidMaxGasLimitPerTx})
+		require.ErrorIs(t, err, process.ErrInvalidMaxGasLimitPerTx)
 	})
 	t.Run("paying less", func(t *testing.T) {
 		t.Parallel()
-		err := check(t, setup{declared: baseFee + signatureFee - 1, baseFee: baseFee})
+		err := check(t, &setup{declared: baseFee + signatureFee - 1, baseFee: baseFee})
 		require.ErrorIs(t, err, process.ErrInvalidTransactionFees)
 		assert.EqualError(t, err, process.ErrInvalidTransactionFees.Error()+
 			": bandwidth fee 149 is below 150, of which 50 pays for post-quantum signatures")
 	})
 	t.Run("a requested tx is not checked: earlier txs of its block may change the permission", func(t *testing.T) {
 		t.Parallel()
-		require.NoError(t, check(t, setup{declared: 0, baseFee: baseFee, whiteListed: true}))
+		require.NoError(t, check(t, &setup{declared: 0, baseFee: baseFee, whiteListed: true}))
 	})
 	t.Run("no transaction to price", func(t *testing.T) {
 		t.Parallel()
-		require.ErrorIs(t, check(t, setup{noTransaction: true, baseFee: baseFee}), process.ErrNilTransaction)
+		require.ErrorIs(t, check(t, &setup{noTransaction: true, baseFee: baseFee}), process.ErrNilTransaction)
 	})
 	t.Run("the fee handler's errors", func(t *testing.T) {
 		t.Parallel()
-		require.ErrorIs(t, check(t, setup{declared: math.MaxInt64, feeErr: expected}), expected)
-		require.ErrorIs(t, check(t, setup{declared: math.MaxInt64, costErr: expected}), expected)
+		require.ErrorIs(t, check(t, &setup{declared: math.MaxInt64, feeErr: expected}), expected)
+		require.ErrorIs(t, check(t, &setup{declared: math.MaxInt64, costErr: expected}), expected)
 	})
 	t.Run("a sum that overflows", func(t *testing.T) {
 		t.Parallel()
-		require.ErrorIs(t, check(t, setup{declared: math.MaxInt64, baseFee: math.MaxInt64}), common.ErrInt64Overflow)
+		require.ErrorIs(t, check(t, &setup{declared: math.MaxInt64, baseFee: math.MaxInt64}), common.ErrInt64Overflow)
 	})
 }

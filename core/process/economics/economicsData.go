@@ -248,7 +248,17 @@ func (ed *EconomicsData) ComputeGas(tx *transaction.Transaction, computedCost *t
 // the same fee for a tx. Before PQSignaturesV1 the parameter doesn't exist and no permission holds
 // a post-quantum signer, so the fee is 0.
 func (ed *EconomicsData) ComputeSignatureFee(permission *state.Permission) (int64, error) {
-	count := process.PQSignerCount(permission)
+	return ed.signatureFeeFor(process.PQSignerCount(permission))
+}
+
+// MaxSignatureFee is the most any tx can pay for its post-quantum signatures: FeePerPQSignature
+// for each of core.MaxPermissionSigners. It needs no state, so the stateless interceptor uses it
+// to bound the part of a declared bandwidth fee that may be a signature fee rather than gas.
+func (ed *EconomicsData) MaxSignatureFee() (int64, error) {
+	return ed.signatureFeeFor(core.MaxPermissionSigners)
+}
+
+func (ed *EconomicsData) signatureFeeFor(count int) (int64, error) {
 	if count == 0 {
 		return 0, nil
 	}

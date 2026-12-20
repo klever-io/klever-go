@@ -503,6 +503,7 @@ type EconomicsDataHandler interface {
 	CheckValidityTxValues(tx TransactionWithFeeHandler) (*transaction.CostResponse, error)
 	ComputeGas(tx *transaction.Transaction, computedCost *transaction.CostResponse) (uint64, uint64, error)
 	ComputeSignatureFee(permission *state.Permission) (int64, error)
+	MaxSignatureFee() (int64, error)
 	LeaderPercentage() float64
 	MaxGasLimitPerBlock() uint64
 	MaxGasLimitPerTX() uint64

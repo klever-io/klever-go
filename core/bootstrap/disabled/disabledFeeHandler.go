@@ -66,6 +66,11 @@ func (ed *FeeHandler) ComputeTransactionCost(_ process.TransactionWithFeeHandler
 	return &transaction.CostResponse{}, nil
 }
 
+// MaxSignatureFee returns 0
+func (fh *FeeHandler) MaxSignatureFee() (int64, error) {
+	return 0, nil
+}
+
 // ComputeSignatureFee returns 0
 func (fh *FeeHandler) ComputeSignatureFee(_ *state.Permission) (int64, error) {
 	return 0, nil

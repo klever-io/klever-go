@@ -66,6 +66,11 @@ func (fh *FeeHandler) IsInterfaceNil() bool {
 	return fh == nil
 }
 
+// MaxSignatureFee returns 0
+func (fh *FeeHandler) MaxSignatureFee() (int64, error) {
+	return 0, nil
+}
+
 // ComputeSignatureFee returns 0
 func (fh *FeeHandler) ComputeSignatureFee(_ *state.Permission) (int64, error) {
 	return 0, nil

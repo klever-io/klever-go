@@ -28,6 +28,7 @@ type EconomicsHandlerStub struct {
 	RewardsTopUpGradientPointCalled        func() int64
 	RewardsTopUpFactorCalled               func() float64
 	GenesisTotalSupplyCalled               func() *big.Int
+	MaxSignatureFeeCalled                  func() (int64, error)
 	ComputeSignatureFeeCalled              func(permission *state.Permission) (int64, error)
 	IsProposalControllerSetCalled          func() bool
 	TxSimulatorProcessor                   txsimulator.TransactionSimulatorProcessor
@@ -175,6 +176,14 @@ func (e *EconomicsHandlerStub) SetTXSimulatorProcessor(txSimulatorProcessor txsi
 func (e *EconomicsHandlerStub) ComputeSignatureFee(permission *state.Permission) (int64, error) {
 	if e.ComputeSignatureFeeCalled != nil {
 		return e.ComputeSignatureFeeCalled(permission)
+	}
+	return 0, nil
+}
+
+// MaxSignatureFee -
+func (e *EconomicsHandlerStub) MaxSignatureFee() (int64, error) {
+	if e.MaxSignatureFeeCalled != nil {
+		return e.MaxSignatureFeeCalled()
 	}
 	return 0, nil
 }

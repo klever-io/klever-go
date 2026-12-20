@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/mldsa"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -459,5 +460,55 @@ func TestPQKeys_TheNodePricesThePQSignatures(t *testing.T) {
 	nodes = proposeOneBlock(t, nodes, c, tx)
 	for _, n := range nodes {
 		require.Equal(t, before+1000, balance(n, wallets[1]), "paying for two signatures and carrying one is fine")
+	}
+}
+
+// setSignaturePrice sets FeePerPQSignature on every node, as a passed proposal would
+func setSignaturePrice(nodes []*processorNode.ProcessorNode, price int64) {
+	for _, n := range nodes {
+		params := n.ProposalController.GetActiveParameters()
+		params[int32(kapps.EnumParameter_FeePerPQSignature)] = &kapps.Parameter{
+			Type: kapps.EnumType_Int64, Value: []byte(strconv.FormatInt(price, 10)),
+		}
+		n.ProposalController.RestoreParameters(params)
+	}
+}
+
+// KLC-2924: governance may price a post-quantum signature above what the per-tx gas cap allows as
+// gas. The signature fee is not gas, so the account can still transact; a legacy tx declaring the
+// same surplus is gas, and is still refused at admission. The test nodes' interceptor runs on a
+// free fee handler, so this covers the tx validator's exact check and block processing; the
+// interceptor's side is TestInterceptedTransaction_ASignatureFeeAboveTheGasCapIsNotGas.
+func TestPQKeys_ASignatureFeeAboveTheGasCapIsNotGas(t *testing.T) {
+	nodes, wallets := setupNodes(t)
+	key := newMLDSAKey(t, 1)
+	c := newChain()
+
+	register, _ := updatePermissionTx(t, nodes[0], wallets[0], ownerPermission(1, walletSigner(wallets[0]), key.withProof(1)))
+	nodes = proposeOneBlock(t, nodes, c, register)
+
+	legacy, _ := transferTx(t, nodes[0], wallets[1], wallets[0], 1000)
+	cost, err := nodes[0].EconomicsData.ComputeTransactionCost(legacy, false)
+	require.NoError(t, err)
+	require.NotZero(t, cost.GasMultiplier)
+	price := int64(nodes[0].EconomicsData.MaxGasLimitPerTX()/cost.GasMultiplier) + 1 // #nosec G115
+	setSignaturePrice(nodes, price)
+
+	legacy.RawData.BandwidthFee = cost.BandwidthFee + price
+	signWithWallet(t, nodes[0], wallets[1], legacy)
+	_, err = nodes[0].SendTransaction(legacy)
+	require.ErrorIs(t, err, process.ErrInvalidMaxGasLimitPerTx, "as gas, the surplus is over the cap")
+
+	before := balance(nodes[0], wallets[1])
+	tx, txHash := transferTx(t, nodes[0], wallets[0], wallets[1], 1000)
+	require.Equal(t, cost.BandwidthFee+price, tx.GetBandwidthFee())
+	tx.Signature = nil
+	tx.Signatures = []*transaction.TxSignature{key.sign(t, txHash)}
+	_, err = nodes[0].SendTransaction(tx)
+	require.NoError(t, err, "the same surplus paying for a signature is admitted")
+
+	nodes = proposeOneBlock(t, nodes, c, tx)
+	for _, n := range nodes {
+		require.Equal(t, before+1000, balance(n, wallets[1]))
 	}
 }
