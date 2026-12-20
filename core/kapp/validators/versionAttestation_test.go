@@ -203,6 +203,7 @@ func TestRequiredVersionForEpoch_AgreesWithHeaderIntegrityVerifier(t *testing.T)
 			GetCalled: func(key []byte) (interface{}, bool) { return nil, false },
 			PutCalled: func(key []byte, value interface{}, sizeInBytes int) bool { return false },
 		},
+		&mock.ForkControllerStub{},
 	)
 	require.NoError(t, err)
 
@@ -702,17 +703,17 @@ func TestUpdateValidator_VersionAttestation(t *testing.T) {
 
 	ownerAddress := makeAddress("owner")
 
-	setup := func(t *testing.T, forkActive bool) *validatorsKApp {
+	setup := func(t *testing.T, forkActive bool) (*validatorsKApp, []byte) {
 		v := setupValidatorsKApp(t)
 		addFunctionalCacher(t, v)
 		addStorageCacher(v)
-		registerValidator(t, v, ownerAddress, []byte("blspubkey"))
+		blsKey := registerValidator(t, v, ownerAddress)
 		v.forkController.(*mock.ForkControllerStub).VersionAttestationValue = forkActive
-		return v
+		return v, blsKey
 	}
 
 	t.Run("attestation is stored when fork is active", func(t *testing.T) {
-		v := setup(t, true)
+		v, blsKey := setup(t, true)
 
 		// registerValidator's own addContext call leaves the block header's Epoch at its
 		// zero value, which would make a broken AttestedEpoch recording (e.g. storing 0,
@@ -732,7 +733,7 @@ func TestUpdateValidator_VersionAttestation(t *testing.T) {
 
 		tc := &transaction.ValidatorConfigContract{
 			Config: &transaction.ValidatorConfig{
-				BLSPublicKey: []byte("blspubkey"),
+				BLSPublicKey: blsKey,
 				NodeVersion:  "v1.9.0",
 			},
 		}
@@ -750,11 +751,11 @@ func TestUpdateValidator_VersionAttestation(t *testing.T) {
 	})
 
 	t.Run("attestation is ignored before the fork", func(t *testing.T) {
-		v := setup(t, false)
+		v, blsKey := setup(t, false)
 
 		tc := &transaction.ValidatorConfigContract{
 			Config: &transaction.ValidatorConfig{
-				BLSPublicKey: []byte("blspubkey"),
+				BLSPublicKey: blsKey,
 				NodeVersion:  "v1.9.0",
 			},
 		}
@@ -771,11 +772,11 @@ func TestUpdateValidator_VersionAttestation(t *testing.T) {
 	})
 
 	t.Run("oversized version is rejected", func(t *testing.T) {
-		v := setup(t, true)
+		v, blsKey := setup(t, true)
 
 		tc := &transaction.ValidatorConfigContract{
 			Config: &transaction.ValidatorConfig{
-				BLSPublicKey: []byte("blspubkey"),
+				BLSPublicKey: blsKey,
 				NodeVersion:  "v1.9.0-longbuildsuffix",
 			},
 		}
@@ -785,11 +786,11 @@ func TestUpdateValidator_VersionAttestation(t *testing.T) {
 	})
 
 	t.Run("invalid utf8 version is rejected", func(t *testing.T) {
-		v := setup(t, true)
+		v, blsKey := setup(t, true)
 
 		tc := &transaction.ValidatorConfigContract{
 			Config: &transaction.ValidatorConfig{
-				BLSPublicKey: []byte("blspubkey"),
+				BLSPublicKey: blsKey,
 				NodeVersion:  string([]byte{0xff, 0xfe}),
 			},
 		}
@@ -900,7 +901,7 @@ func TestProcessEconomicsEndOfEpoch_VersionDemotionAndRestore(t *testing.T) {
 			"owner3": "v1.8.0",
 		})
 
-		require.NoError(t, v.ProcessEconomicsEndOfEpoch(currentEpoch, infos))
+		require.NoError(t, v.ProcessEconomicsEndOfEpoch(currentEpoch, infos, kapp.ElectionParams{}))
 
 		outdatedPeer, err := v.accountsCacher.GetExistingPeer([]byte("bls_owner3"))
 		require.NoError(t, err)
@@ -927,7 +928,7 @@ func TestProcessEconomicsEndOfEpoch_VersionDemotionAndRestore(t *testing.T) {
 				info.List = state.List_observer.String()
 			}
 		}
-		require.NoError(t, v.ProcessEconomicsEndOfEpoch(currentEpoch+1, infos))
+		require.NoError(t, v.ProcessEconomicsEndOfEpoch(currentEpoch+1, infos, kapp.ElectionParams{}))
 
 		restoredPeer, err := v.accountsCacher.GetExistingPeer([]byte("bls_owner3"))
 		require.NoError(t, err)
@@ -942,7 +943,7 @@ func TestProcessEconomicsEndOfEpoch_VersionDemotionAndRestore(t *testing.T) {
 			"owner3": "",
 		})
 
-		require.NoError(t, v.ProcessEconomicsEndOfEpoch(currentEpoch, infos))
+		require.NoError(t, v.ProcessEconomicsEndOfEpoch(currentEpoch, infos, kapp.ElectionParams{}))
 
 		for _, blsKey := range []string{"bls_owner1", "bls_owner2", "bls_owner3"} {
 			peerAcc, err := v.accountsCacher.GetExistingPeer([]byte(blsKey))
@@ -960,7 +961,7 @@ func TestProcessEconomicsEndOfEpoch_VersionDemotionAndRestore(t *testing.T) {
 			"owner3": "",
 		})
 
-		require.NoError(t, v.ProcessEconomicsEndOfEpoch(9, infos))
+		require.NoError(t, v.ProcessEconomicsEndOfEpoch(9, infos, kapp.ElectionParams{}))
 
 		outdatedPeer, err := v.accountsCacher.GetExistingPeer([]byte("bls_owner3"))
 		require.NoError(t, err)

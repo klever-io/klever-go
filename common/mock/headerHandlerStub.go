@@ -22,6 +22,7 @@ type HeaderHandlerStub struct {
 	GetPrevEpochStartSlotCalled func() uint64
 	GetEpochCaled               func() uint32
 	GetSlotCalled               func() uint64
+	GetTimestampCalled          func() int64
 	GetTxRootHashCalled         func() []byte
 	GetProducerPublicKeyCalled  func() []byte
 	GetBlockHeaderCalled        func() interface{}
@@ -57,6 +58,9 @@ func (hhs *HeaderHandlerStub) GetProducerPublicKey() []byte {
 // SetProducerPublicKey -
 func (hhs *HeaderHandlerStub) ComputeRootHash(_ hashing.Hasher) ([]byte, error) {
 	panic("implement me")
+}
+
+func (hhs *HeaderHandlerStub) DropBlockLevelUnknownFields() {
 }
 
 // SetProducerPublicKey -
@@ -183,7 +187,11 @@ func (hhs *HeaderHandlerStub) GetSlot() uint64 {
 
 // GetTimestamp -
 func (hhs *HeaderHandlerStub) GetTimestamp() int64 {
-	panic("implement me")
+	if hhs.GetTimestampCalled != nil {
+		return hhs.GetTimestampCalled()
+	}
+
+	return 0
 }
 
 // GetParentHash -
@@ -245,6 +253,11 @@ func (hhs *HeaderHandlerStub) GetTxCount() uint32 {
 
 // GetReserved -
 func (hhs *HeaderHandlerStub) GetReserved() []byte {
+	return nil
+}
+
+// GetHeaderUnknownFields -
+func (hhs *HeaderHandlerStub) GetHeaderUnknownFields() []byte {
 	return nil
 }
 

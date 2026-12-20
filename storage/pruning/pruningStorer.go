@@ -27,6 +27,9 @@ var log = logger.GetOrCreate("storage/pruning")
 // and requires data from older epochs
 const maxNumEpochsToKeepIfAShardIsStuck = 5
 
+// keyNotFoundFormat formats the error of a key missing from a unit: the key in hex, then the unit
+const keyNotFoundFormat = "key %s not found in %s"
+
 // epochForDefaultEpochPrepareHdr represents the default epoch number for the meta block which is saved on EpochPrepareAction
 // it is useful for checking if any metablock of this kind is received
 const epochForDefaultEpochPrepareHdr = math.MaxUint32 - 7
@@ -71,6 +74,7 @@ type PruningStorer struct {
 	epochForPutOperation  uint32
 	cleanOldEpochsData    bool
 	pruningEnabled        bool
+	unreadableEpochErr    error
 }
 
 // NewPruningStorer will return a new instance of PruningStorer without sharded directories' naming scheme
@@ -154,6 +158,7 @@ func initPruningStorer(
 	if args.BloomFilterConf.Size != 0 { // if size is 0, that means an empty config was used so bloom filter will be nil
 		bf, err = storageUnit.NewBloomFilter(args.BloomFilterConf)
 		if err != nil {
+			closeOpenPersisters(persisters, persistersMapByEpoch, identifier)
 			return nil, err
 		}
 
@@ -215,6 +220,7 @@ func initPersistersInEpoch(
 		log.Debug("initPersistersInEpoch(): createPersisterDataForEpoch", "identifier", args.Identifier, "epoch", epoch, "shardID", shardIDStr)
 		p, err := createPersisterDataForEpoch(args, uint32(epoch), shardIDStr) // #nosec G115
 		if err != nil {
+			closeOpenPersisters(persisters, persistersMapByEpoch, args.Identifier)
 			return nil, nil, err
 		}
 
@@ -272,6 +278,14 @@ func (ps *PruningStorer) doPutInPersister(key, data []byte, persister storage.Pe
 // PutInEpoch adds data to specified epoch
 func (ps *PruningStorer) PutInEpoch(key, data []byte, epoch uint32) error {
 	ps.cacher.Put(key, data, len(data))
+
+	if !ps.pruningEnabled {
+		ps.lock.RLock()
+		persisterToUse := ps.activePersisters[0]
+		ps.lock.RUnlock()
+
+		return ps.doPutInPersister(key, data, persisterToUse.persister)
+	}
 
 	ps.lock.RLock()
 	pd, exists := ps.persistersMapByEpoch[epoch]
@@ -333,12 +347,14 @@ func (ps *PruningStorer) Get(key []byte) ([]byte, error) {
 		// not found in cache
 		// search it in active persisters
 		found := false
+		var errRead error
 		ps.lock.RLock()
 		// #nosec G115
 		for idx := uint32(0); (idx < ps.numOfActivePersisters) && (idx < uint32(len(ps.activePersisters))); idx++ {
 			if ps.bloomFilter == nil || ps.bloomFilter.MayContain(key) {
 				v, err = ps.activePersisters[idx].persister.Get(key)
 				if err != nil {
+					errRead = keepUnreadableSourceErr(errRead, err)
 					continue
 				}
 
@@ -356,8 +372,8 @@ func (ps *PruningStorer) Get(key []byte) ([]byte, error) {
 		ps.lock.RUnlock()
 
 		if !found {
-			return nil, fmt.Errorf("key %s not found in %s",
-				hex.EncodeToString(key), ps.identifier)
+			return nil, ps.withUnreadableEpochErr(withCause(fmt.Errorf(keyNotFoundFormat,
+				hex.EncodeToString(key), ps.identifier), errRead))
 		}
 	}
 
@@ -396,7 +412,7 @@ func (ps *PruningStorer) GetFromEpoch(key []byte, epoch uint32) ([]byte, error) 
 	pd, exists := ps.persistersMapByEpoch[epoch]
 	ps.lock.RUnlock()
 	if !exists {
-		return nil, fmt.Errorf("key %s not found in %s",
+		return nil, fmt.Errorf(keyNotFoundFormat,
 			hex.EncodeToString(key), ps.identifier)
 	}
 
@@ -417,8 +433,8 @@ func (ps *PruningStorer) GetFromEpoch(key []byte, epoch uint32) ([]byte, error) 
 		"key", key,
 		"error", err.Error())
 
-	return nil, fmt.Errorf("key %s not found in %s",
-		hex.EncodeToString(key), ps.identifier)
+	return nil, withCause(fmt.Errorf(keyNotFoundFormat,
+		hex.EncodeToString(key), ps.identifier), keepUnreadableSourceErr(nil, err))
 
 }
 
@@ -472,6 +488,7 @@ func (ps *PruningStorer) SearchFirst(key []byte) ([]byte, error) {
 
 	var res []byte
 	var err error
+	var errRead error
 
 	ps.lock.RLock()
 	defer ps.lock.RUnlock()
@@ -480,14 +497,59 @@ func (ps *PruningStorer) SearchFirst(key []byte) ([]byte, error) {
 		if err == nil {
 			return res, nil
 		}
+		errRead = keepUnreadableSourceErr(errRead, err)
 	}
 
-	return nil, fmt.Errorf("%w - SearchFirst, unit = %s, key = %s, num active persisters = %d",
+	return nil, ps.withUnreadableEpochErrLocked(withCause(fmt.Errorf("%w - SearchFirst, unit = %s, key = %s, num active persisters = %d",
 		storage.ErrKeyNotFound,
 		ps.identifier,
 		hex.EncodeToString(key),
 		len(ps.activePersisters),
-	)
+	), errRead))
+}
+
+// keepUnreadableSourceErr returns kept, or err when nothing is kept yet and err reports an import
+// source that could not be read. A miss in every persister then still reports the failed read.
+func keepUnreadableSourceErr(kept error, err error) error {
+	if kept == nil && errors.Is(err, storage.ErrImportSourceUnreadable) {
+		return err
+	}
+
+	return kept
+}
+
+// withCause adds cause to err, when there is one
+func withCause(err error, cause error) error {
+	if cause == nil {
+		return err
+	}
+
+	return fmt.Errorf("%w: %w", err, cause)
+}
+
+// recordUnreadableEpoch keeps the error of an import source epoch that is on disk but could not be
+// opened, so a lookup that misses reports it instead of looking like the end of the data
+func (ps *PruningStorer) recordUnreadableEpoch(err error) {
+	if !errors.Is(err, storage.ErrImportSourceUnreadable) {
+		return
+	}
+
+	ps.lock.Lock()
+	if ps.unreadableEpochErr == nil {
+		ps.unreadableEpochErr = err
+	}
+	ps.lock.Unlock()
+}
+
+func (ps *PruningStorer) withUnreadableEpochErr(err error) error {
+	ps.lock.RLock()
+	defer ps.lock.RUnlock()
+
+	return ps.withUnreadableEpochErrLocked(err)
+}
+
+func (ps *PruningStorer) withUnreadableEpochErrLocked(err error) error {
+	return withCause(err, ps.unreadableEpochErr)
 }
 
 // Has checks if the key is in the Unit.
@@ -566,6 +628,55 @@ func (ps *PruningStorer) Remove(key []byte) error {
 	}
 
 	return err
+}
+
+// RemoveFromAllActivePersisters removes the key from the cache and from every active persister,
+// since Remove stops at the first persister that reports no error; returns the first error
+func (ps *PruningStorer) RemoveFromAllActivePersisters(key []byte) error {
+	// write lock and cache cleared last, so a concurrent Get cannot re-cache the removed value
+	ps.lock.Lock()
+	defer ps.lock.Unlock()
+
+	firstErr := ps.removeFromActivePersisters(key)
+	ps.cacher.Remove(key)
+
+	return firstErr
+}
+
+// RemoveFromEpoch removes the key from the cache, every active persister and the persister of the
+// given epoch, opening it if it is closed. It reaches data written in an epoch the active window
+// has since left, as after a rollback across an epoch boundary. Returns the first error.
+func (ps *PruningStorer) RemoveFromEpoch(key []byte, epoch uint32) error {
+	ps.lock.Lock()
+	defer ps.lock.Unlock()
+
+	firstErr := ps.removeFromActivePersisters(key)
+	if pd, ok := ps.persistersMapByEpoch[epoch]; ok {
+		persister, closePersister, err := ps.createAndInitPersisterIfClosed(pd)
+		if err == nil {
+			err = persister.Remove(key)
+			closePersister()
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	ps.cacher.Remove(key)
+
+	return firstErr
+}
+
+// removeFromActivePersisters must be called under the write lock
+func (ps *PruningStorer) removeFromActivePersisters(key []byte) error {
+	var firstErr error
+	for _, pd := range ps.activePersisters {
+		err := pd.persister.Remove(key)
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	return firstErr
 }
 
 // ClearCache cleans up the entire cache
@@ -695,6 +806,7 @@ func (ps *PruningStorer) changeEpoch(header data.HeaderHandler) error {
 	db, err := ps.persisterFactory.Create(filePath)
 	if err != nil {
 		log.Warn("change epoch", "persister", ps.identifier, "error", err.Error())
+		ps.recordUnreadableEpoch(err)
 		return err
 	}
 
@@ -804,6 +916,7 @@ func (ps *PruningStorer) changeEpochWithExisting(epoch uint32) error {
 		if p.getIsClosed() {
 			_, err = ps.persisterFactory.Create(p.path)
 			if err != nil {
+				ps.recordUnreadableEpoch(err)
 				return err
 			}
 		}
@@ -836,6 +949,7 @@ func (ps *PruningStorer) extendActivePersisters(from uint32, to uint32) error {
 		if p.getIsClosed() {
 			_, err := ps.persisterFactory.Create(p.path)
 			if err != nil {
+				ps.recordUnreadableEpoch(err)
 				return err
 			}
 			reOpenedPersisters = append(reOpenedPersisters, p)
@@ -916,6 +1030,32 @@ func (ps *PruningStorer) IsInterfaceNil() bool {
 	return ps == nil
 }
 
+// closeOpenPersisters closes the persisters opened before a later step of
+// building the storer failed, so a storer that is never built holds no
+// database open. With pruning off the single persister is only in the active
+// list, so both the list and the map are walked. It closes, and never
+// destroys: the databases stay on disk as they were.
+func closeOpenPersisters(activePersisters []*persisterData, persistersMapByEpoch map[uint32]*persisterData, identifier string) {
+	closeOne := func(pd *persisterData) {
+		if pd.getIsClosed() {
+			return
+		}
+
+		err := pd.persister.Close()
+		if err != nil {
+			log.Debug("persister.Close() after a failed open", "identifier", identifier, "epoch", pd.epoch, "error", err.Error())
+		}
+		pd.setIsClosed(true)
+	}
+
+	for _, pd := range activePersisters {
+		closeOne(pd)
+	}
+	for _, pd := range persistersMapByEpoch {
+		closeOne(pd)
+	}
+}
+
 func createShallowPersisterDataForEpoch(args *StorerArgs, epoch uint32, shard string) *persisterData {
 	filePath := createPersisterPathForEpoch(args, epoch, shard)
 
@@ -955,6 +1095,7 @@ func createPersisterDataForEpoch(args *StorerArgs, epoch uint32, shard string) (
 	err = p.persister.Init()
 	if err != nil {
 		log.Warn("init old persister", "error", err.Error())
+		closeOpenPersisters([]*persisterData{p}, nil, args.Identifier)
 		return nil, err
 	}
 

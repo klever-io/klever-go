@@ -44,3 +44,16 @@ var ErrNilTrackableDataTrie = errors.New("nil trackable data trie")
 
 // ErrInvalidNonce signals that invalid nonce for kda
 var ErrInvalidNonce = errors.New("invalid nonce for kda")
+
+// ErrCompoundAssetID signals a fungible balance asked for an asset ID holding the key separator, which
+// names an NFT or SFT unit's key (KLC-2876)
+var ErrCompoundAssetID = errors.New("asset id holds the key separator")
+
+// ErrAPRGainDropped signals that an APR gain was dropped under FixAuditChangesV6 because it could not be credited
+var ErrAPRGainDropped = errors.New("apr gain dropped")
+
+// ErrNegativeCirculatingSupply signals that an asset's circulating supply is negative
+var ErrNegativeCirculatingSupply = errors.New("negative circulating supply")
+
+// ErrCodeEntryNotFound signals that an account's code hash points to no stored code entry
+var ErrCodeEntryNotFound = errors.New("code entry not found")

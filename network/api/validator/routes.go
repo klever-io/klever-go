@@ -70,14 +70,7 @@ func Statistics(c *gin.Context) {
 	}
 	valStats, err := facade.ValidatorStatisticsAPI()
 	if err != nil {
-		c.JSON(
-			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data:  nil,
-				Error: err.Error(),
-				Code:  shared.ReturnCodeRequestError,
-			},
-		)
+		shared.RespondWithValidationError(c, err.Error())
 		return
 	}
 
@@ -105,14 +98,7 @@ func Peers(c *gin.Context) {
 	}
 	valStats, err := facade.PeersAPI()
 	if err != nil {
-		c.JSON(
-			http.StatusBadRequest,
-			shared.GenericAPIResponse{
-				Data:  nil,
-				Error: err.Error(),
-				Code:  shared.ReturnCodeRequestError,
-			},
-		)
+		shared.RespondWithValidationError(c, err.Error())
 		return
 	}
 

@@ -22,6 +22,7 @@ import (
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/kapps"
+	"github.com/klever-io/klever-go/kvm/crypto/signing/bls"
 	"github.com/klever-io/klever-go/sharding"
 	"github.com/klever-io/klever-go/tools"
 	"github.com/klever-io/klever-go/tools/check"
@@ -61,6 +62,11 @@ type blsPublicKeyValidator interface {
 	CheckPublicKeyValid(b []byte) error
 }
 
+// blsSignatureVerifier verifies a BLS signature by a public key over a message
+type blsSignatureVerifier interface {
+	VerifyBLS(key []byte, msg []byte, sig []byte) error
+}
+
 type validatorsKApp struct {
 	marshalizer       marshal.Marshalizer
 	pubkeyConv        core.PubkeyConverter
@@ -69,6 +75,7 @@ type validatorsKApp struct {
 	ratingsData       process.RatingsInfoHandler
 	rater             sharding.PeerAccountListAndRatingHandler
 	blsKeyValidator   blsPublicKeyValidator
+	blsVerifier       blsSignatureVerifier
 	addressLen        int
 	versionsByEpochs  []config.VersionByEpochs
 	minElectableNodes uint32
@@ -132,6 +139,7 @@ func NewValidatorKApp(
 		pubkeyConv:        args.PubkeyConv,
 		forkController:    args.ForkController,
 		blsKeyValidator:   blsKeyValidator,
+		blsVerifier:       bls.NewBLS(),
 		versionsByEpochs:  args.VersionsByEpochs,
 		minElectableNodes: args.MinElectableNodes,
 	}
@@ -150,6 +158,32 @@ func (v *validatorsKApp) validateBLSPublicKey(blsPubKey []byte) error {
 
 	if err := v.blsKeyValidator.CheckPublicKeyValid(blsPubKey); err != nil {
 		return common.ErrInvalidBLSPublicKey
+	}
+
+	return nil
+}
+
+// verifyBLSKeyProof checks that sig is a BLS signature by blsPubKey over
+// transaction.BLSKeyProofMessage(owner, blsPubKey), which proves the owner holds the
+// private key and stops a copied key (or a copied proof) being bound to another
+// owner. Callers validate owner and blsPubKey first. Gated behind FixAuditChangesV6;
+// skipped at genesis (nonce 0), where validators are registered with public keys only.
+func (v *validatorsKApp) verifyBLSKeyProof(ctx kapp.KappContext, owner, blsPubKey, sig []byte) error {
+	if !v.forkController.FixAuditChangesV6() {
+		return nil
+	}
+
+	if ctx.Block().GetNonce() == 0 {
+		return nil
+	}
+
+	if len(sig) == 0 {
+		return common.ErrInvalidBLSKeyProof
+	}
+
+	err := v.blsVerifier.VerifyBLS(blsPubKey, transaction.BLSKeyProofMessage(owner, blsPubKey), sig)
+	if err != nil {
+		return common.ErrInvalidBLSKeyProof
 	}
 
 	return nil
@@ -229,14 +263,17 @@ func (v *validatorsKApp) GetValidatorsInfo(validators [][]byte) ([]kapp.Validato
 func (v *validatorsKApp) getValidator(app state.KAppAccountHandler, sender []byte) (*ValidatorData, error) {
 	// Check if account already registered as validator
 	vKey := v.validatorKey(sender)
-	data := app.GetStorage(vKey)
+	data, err := app.GetStorageWithError(vKey)
+	if err != nil {
+		return nil, err
+	}
 	if len(data) == 0 {
 		return nil, common.ErrValidatorNotFound
 	}
 
 	val := &ValidatorData{}
 
-	err := v.marshalizer.Unmarshal(val, data)
+	err = v.marshalizer.Unmarshal(val, data)
 	if err != nil {
 		return nil, err
 	}
@@ -254,62 +291,12 @@ func (v *validatorsKApp) setValidator(app state.KAppAccountHandler, address []by
 	return app.SetStorage(vKey, data)
 }
 
-// Register
-func (v *validatorsKApp) Register(tc *transaction.CreateValidatorContract) (transaction.Transaction_TXResultCode, error) {
+// Register registers the validator of tc's owner, sent by sender
+func (v *validatorsKApp) Register(sender []byte, tc *transaction.CreateValidatorContract) (transaction.Transaction_TXResultCode, error) {
 	ctx := v.KAppController.GetCurrentKAppContext()
 
-	// Check validator info
-	if len(tc.GetOwnerAddress()) != v.addressLen {
-		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidOwnerAddress, process.ErrInvalidRcvAddr.Error())
-		return transaction.Transaction_AccountError, process.ErrInvalidRcvAddr
-	}
-
-	if len(tc.GetConfig().GetRewardAddress()) != v.addressLen {
-		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidRewardAddress, process.ErrInvalidRcvAddr.Error())
-		return transaction.Transaction_AccountError, process.ErrInvalidRcvAddr
-	}
-
-	commission := tc.GetConfig().GetCommission()
-	if commission > core.HundredPercent {
-		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidCommission, common.ErrInvalidValue.Error())
-		return transaction.Transaction_CommissionTooHigh, common.ErrInvalidValue
-	}
-
-	maxDelegationAmount := tc.GetConfig().GetMaxDelegationAmount()
-	if maxDelegationAmount < 0 {
-		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidDelegation, common.ErrInvalidValue.Error())
-		return transaction.Transaction_DelegationAmountInvalid, common.ErrInvalidValue
-	}
-
-	if !utf8.ValidString(tc.GetConfig().GetLogo()) || len(tc.GetConfig().GetLogo()) > core.MaxLogoURISize {
-		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidLogo, common.ErrInvalidValue.Error())
-		return transaction.Transaction_ParameterInvalid, common.ErrInvalidValue
-	}
-
-	if len(tc.GetConfig().GetURIs()) > core.MaxURIMapSize {
-		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldURICountExceeded, common.ErrInvalidValue.Error())
-		return transaction.Transaction_ParameterInvalid, common.ErrInvalidValue
-	}
-
-	for key, uri := range tc.GetConfig().GetURIs() {
-		if !utf8.ValidString(key) ||
-			!utf8.ValidString(uri) ||
-			len(key) > core.MaxURIKeySize ||
-			len(uri) > core.MaxURIValueSize {
-			ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidURI, common.ErrInvalidValue.Error())
-			return transaction.Transaction_ParameterInvalid, common.ErrInvalidValue
-		}
-	}
-
-	if !utf8.ValidString(tc.GetConfig().GetName()) ||
-		len(tc.GetConfig().GetName()) > core.MaxNameSize {
-		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidName, common.ErrInvalidValue.Error())
-		return transaction.Transaction_ParameterInvalid, common.ErrInvalidValue
-	}
-
-	if err := v.validateBLSPublicKey(tc.GetConfig().GetBLSPublicKey()); err != nil {
-		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidBLSKey, err.Error())
-		return transaction.Transaction_ParameterInvalid, err
+	if resultCode, err := v.validateRegisterContract(ctx, sender, tc); err != nil {
+		return resultCode, err
 	}
 
 	// load Kapp Accoount
@@ -320,42 +307,18 @@ func (v *validatorsKApp) Register(tc *transaction.CreateValidatorContract) (tran
 
 	// Check if account already registered as validator
 	vKey := v.validatorKey(tc.GetOwnerAddress())
-	data := app.GetStorage(vKey)
+	data, err := app.GetStorageWithError(vKey)
+	if err != nil {
+		return transaction.Transaction_KAPPError, err
+	}
 	if len(data) > 0 {
 		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldValidatorAlreadySet, common.ErrAccountValidatorSet.Error())
 		return transaction.Transaction_AccountError, common.ErrAccountValidatorSet
 	}
 
-	peerAcc, err := v.loadPeerAccount(tc.GetConfig().GetBLSPublicKey())
+	peerAcc, resultCode, err := v.claimPeerAccount(ctx, tc.GetOwnerAddress(), tc.GetConfig().GetBLSPublicKey(), tc.GetConfig().GetBLSSignature())
 	if err != nil {
-		return transaction.Transaction_AccountError, err
-	}
-
-	// verify if BLS key is been used as validator...
-	if len(peerAcc.GetOwnerAddress()) > 0 {
-		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldBLSKeyAlreadyUsed, common.ErrAccountValidatorSet.Error())
-		return transaction.Transaction_AccountError, common.ErrAccountValidatorSet
-	}
-
-	// check if bls has been revoked
-	if v.forkController.FixStakingBuckets() && peerAcc.GetRevoked() {
-		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldBLSKeyRevoked, common.ErrAccountValidatorSet.Error())
-		return transaction.Transaction_AccountError, common.ErrAccountValidatorSet
-	}
-
-	err = peerAcc.SetOwnerAddress(tc.GetOwnerAddress())
-	if err != nil {
-		return transaction.Transaction_AccountError, err
-	}
-
-	err = peerAcc.SetBLSPublicKey(tc.GetConfig().GetBLSPublicKey())
-	if err != nil {
-		return transaction.Transaction_AccountError, err
-	}
-
-	err = v.accountsCacher.UpdatePeer(peerAcc)
-	if err != nil {
-		return transaction.Transaction_Fail, err
+		return resultCode, err
 	}
 
 	val := &ValidatorData{
@@ -405,6 +368,133 @@ func (v *validatorsKApp) Register(tc *transaction.CreateValidatorContract) (tran
 	return transaction.Transaction_Ok, nil
 }
 
+// validateRegisterContract runs Register's stateless checks, in order: owner address and
+// sender, reward address, commission and delegation cap, metadata, BLS key. The proof of the
+// key is checked in claimPeerAccount, after the cheaper state lookups
+func (v *validatorsKApp) validateRegisterContract(ctx kapp.KappContext, sender []byte, tc *transaction.CreateValidatorContract) (transaction.Transaction_TXResultCode, error) {
+	if len(tc.GetOwnerAddress()) != v.addressLen {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidOwnerAddress, process.ErrInvalidRcvAddr.Error())
+		return transaction.Transaction_AccountError, process.ErrInvalidRcvAddr
+	}
+
+	// from FixAuditChangesV6 on only the owner registers its validator, so a proof copied from
+	// a pending transaction cannot register the same validator first with another sender's terms
+	if v.forkController.FixAuditChangesV6() && ctx.Block().GetNonce() != 0 && !bytes.Equal(sender, tc.GetOwnerAddress()) {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidOwnerAddress, common.ErrValidatorOwnerNotSender.Error())
+		return transaction.Transaction_AccountError, common.ErrValidatorOwnerNotSender
+	}
+
+	if len(tc.GetConfig().GetRewardAddress()) != v.addressLen {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidRewardAddress, process.ErrInvalidRcvAddr.Error())
+		return transaction.Transaction_AccountError, process.ErrInvalidRcvAddr
+	}
+
+	if resultCode, err := validateCommissionAndDelegation(ctx, tc.GetConfig()); err != nil {
+		return resultCode, err
+	}
+
+	if resultCode, err := validateValidatorMetadata(ctx, tc.GetConfig()); err != nil {
+		return resultCode, err
+	}
+
+	if err := v.validateBLSPublicKey(tc.GetConfig().GetBLSPublicKey()); err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidBLSKey, err.Error())
+		return transaction.Transaction_ParameterInvalid, err
+	}
+
+	return transaction.Transaction_Ok, nil
+}
+
+// claimPeerAccount binds an unused, unrevoked BLS key to owner on registration, once its
+// proof of possession for owner verifies
+func (v *validatorsKApp) claimPeerAccount(ctx kapp.KappContext, owner, blsPubKey, proof []byte) (state.PeerAccountHandler, transaction.Transaction_TXResultCode, error) {
+	peerAcc, err := v.loadPeerAccount(blsPubKey)
+	if err != nil {
+		return nil, transaction.Transaction_AccountError, err
+	}
+
+	// verify if BLS key is been used as validator...
+	if len(peerAcc.GetOwnerAddress()) > 0 {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldBLSKeyAlreadyUsed, common.ErrAccountValidatorSet.Error())
+		return nil, transaction.Transaction_AccountError, common.ErrAccountValidatorSet
+	}
+
+	// check if bls has been revoked
+	if v.forkController.FixStakingBuckets() && peerAcc.GetRevoked() {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldBLSKeyRevoked, common.ErrAccountValidatorSet.Error())
+		return nil, transaction.Transaction_AccountError, common.ErrAccountValidatorSet
+	}
+
+	// the pairing runs after the lookups that refuse a registration cheaply, and before any write
+	if err = v.verifyBLSKeyProof(ctx, owner, blsPubKey, proof); err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidBLSKeyProof, err.Error())
+		return nil, transaction.Transaction_AccountError, err
+	}
+
+	err = peerAcc.SetOwnerAddress(owner)
+	if err != nil {
+		return nil, transaction.Transaction_AccountError, err
+	}
+
+	err = peerAcc.SetBLSPublicKey(blsPubKey)
+	if err != nil {
+		return nil, transaction.Transaction_AccountError, err
+	}
+
+	err = v.accountsCacher.UpdatePeer(peerAcc)
+	if err != nil {
+		return nil, transaction.Transaction_Fail, err
+	}
+
+	return peerAcc, transaction.Transaction_Ok, nil
+}
+
+// validateCommissionAndDelegation checks the commission and the delegation cap
+func validateCommissionAndDelegation(ctx kapp.KappContext, cfg *transaction.ValidatorConfig) (transaction.Transaction_TXResultCode, error) {
+	if cfg.GetCommission() > core.HundredPercent {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidCommission, common.ErrInvalidValue.Error())
+		return transaction.Transaction_CommissionTooHigh, common.ErrInvalidValue
+	}
+
+	if cfg.GetMaxDelegationAmount() < 0 {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidDelegation, common.ErrInvalidValue.Error())
+		return transaction.Transaction_DelegationAmountInvalid, common.ErrInvalidValue
+	}
+
+	return transaction.Transaction_Ok, nil
+}
+
+// validateValidatorMetadata checks the logo, the URIs and the name, in that order;
+// empty values pass
+func validateValidatorMetadata(ctx kapp.KappContext, cfg *transaction.ValidatorConfig) (transaction.Transaction_TXResultCode, error) {
+	if !utf8.ValidString(cfg.GetLogo()) || len(cfg.GetLogo()) > core.MaxLogoURISize {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidLogo, common.ErrInvalidValue.Error())
+		return transaction.Transaction_ParameterInvalid, common.ErrInvalidValue
+	}
+
+	if len(cfg.GetURIs()) > core.MaxURIMapSize {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldURICountExceeded, common.ErrInvalidValue.Error())
+		return transaction.Transaction_ParameterInvalid, common.ErrInvalidValue
+	}
+
+	for key, uri := range cfg.GetURIs() {
+		if !utf8.ValidString(key) ||
+			!utf8.ValidString(uri) ||
+			len(key) > core.MaxURIKeySize ||
+			len(uri) > core.MaxURIValueSize {
+			ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidURI, common.ErrInvalidValue.Error())
+			return transaction.Transaction_ParameterInvalid, common.ErrInvalidValue
+		}
+	}
+
+	if !utf8.ValidString(cfg.GetName()) || len(cfg.GetName()) > core.MaxNameSize {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidName, common.ErrInvalidValue.Error())
+		return transaction.Transaction_ParameterInvalid, common.ErrInvalidValue
+	}
+
+	return transaction.Transaction_Ok, nil
+}
+
 // UpdateValidator
 func (v *validatorsKApp) UpdateValidator(sender []byte, tc *transaction.ValidatorConfigContract) (transaction.Transaction_TXResultCode, error) {
 	ctx := v.KAppController.GetCurrentKAppContext()
@@ -415,16 +505,8 @@ func (v *validatorsKApp) UpdateValidator(sender []byte, tc *transaction.Validato
 		return transaction.Transaction_AccountError, process.ErrInvalidRcvAddr
 	}
 
-	commission := tc.GetConfig().GetCommission()
-	if commission > core.HundredPercent {
-		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidCommission, common.ErrInvalidValue.Error())
-		return transaction.Transaction_CommissionTooHigh, common.ErrInvalidValue
-	}
-
-	maxDelegationAmount := tc.GetConfig().GetMaxDelegationAmount()
-	if maxDelegationAmount < 0 {
-		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidDelegation, common.ErrInvalidValue.Error())
-		return transaction.Transaction_DelegationAmountInvalid, common.ErrInvalidValue
+	if resultCode, err := validateCommissionAndDelegation(ctx, tc.GetConfig()); err != nil {
+		return resultCode, err
 	}
 
 	// load Kapp Accoount
@@ -440,130 +522,22 @@ func (v *validatorsKApp) UpdateValidator(sender []byte, tc *transaction.Validato
 		return transaction.Transaction_AccountError, err
 	}
 
-	// check if BLS Key matchs current
-	if len(tc.GetConfig().GetBLSPublicKey()) > 0 &&
-		!bytes.Equal(val.BlsPubKey, tc.GetConfig().GetBLSPublicKey()) {
-
-		if err := v.validateBLSPublicKey(tc.GetConfig().GetBLSPublicKey()); err != nil {
-			ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidBLSKey, err.Error())
-			return transaction.Transaction_InvalidPeerKey, err
-		}
-
-		// Reset old peer
-		peerAccOld, err := v.revokePeerAccount(val.BlsPubKey)
-		if err != nil {
-			_ = bugsnag.Notify(err)
-			return transaction.Transaction_InvalidPeerKey, err
-		}
-
-		peerAcc, err := v.loadPeerAccount(tc.GetConfig().GetBLSPublicKey())
-		if err != nil {
-			return transaction.Transaction_InvalidPeerKey, err
-		}
-
-		if !bytes.Equal(peerAcc.GetBLSPublicKey(), tc.GetConfig().GetBLSPublicKey()) {
-			err = peerAcc.SetBLSPublicKey(tc.GetConfig().GetBLSPublicKey())
-			if err != nil {
-				return transaction.Transaction_InvalidPeerKey, err
-			}
-
-			if v.forkController.FixStakingBuckets() {
-				// copy info from old peer
-				err = peerAcc.CopyFrom(peerAccOld)
-				if err != nil {
-					return transaction.Transaction_InvalidPeerKey, err
-				}
-
-				if peerAcc.GetList() == state.List_elected {
-					peerAcc.SetRating(0)
-					peerAcc.SetTempRating(0)
-					peerAcc.SetList(state.List_jailed)
-				}
-			}
-		}
-
-		if peerAcc.GetRevoked() {
-			ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldBLSKeyRevoked, common.ErrBLSKeyRevoked.Error())
-			return transaction.Transaction_InvalidPeerKey, common.ErrBLSKeyRevoked
-		}
-
-		// check inconsistences in peerAcc
-		if len(peerAcc.GetOwnerAddress()) > 0 &&
-			!bytes.Equal(sender, peerAcc.GetOwnerAddress()) {
-			ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldBLSKeyNotOwned, common.ErrAccountValidatorNotOwner.Error())
-			return transaction.Transaction_InvalidPeerKey, common.ErrAccountValidatorNotOwner
-		}
-
-		// Set New BLS Key
-		err = peerAcc.SetOwnerAddress(sender)
-		if err != nil {
-			return transaction.Transaction_InvalidPeerKey, err
-		}
-
-		err = v.accountsCacher.UpdatePeer(peerAcc)
-		if err != nil {
-			return transaction.Transaction_Fail, err
-		}
-
-		// Update BLS in validator account
-		val.BlsPubKey = tc.Config.GetBLSPublicKey()
-	}
-
-	if len(tc.GetConfig().GetRewardAddress()) > 0 {
-		val.RewardsAddress = tc.GetConfig().GetRewardAddress()
-	}
-
-	if len(tc.GetConfig().GetLogo()) > 0 {
-		if !utf8.ValidString(tc.GetConfig().GetLogo()) || len(tc.GetConfig().GetLogo()) > core.MaxLogoURISize {
-			ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidLogo, common.ErrInvalidValue.Error())
-			return transaction.Transaction_ParameterInvalid, common.ErrInvalidValue
-		}
-
-		val.Logo = tc.GetConfig().GetLogo()
-	}
-
-	if len(tc.GetConfig().GetURIs()) > 0 {
-		if len(tc.GetConfig().GetURIs()) > core.MaxURIMapSize {
-			ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldURICountExceeded, common.ErrInvalidValue.Error())
-			return transaction.Transaction_ParameterInvalid, common.ErrInvalidValue
-		}
-
-		for key, uri := range tc.GetConfig().GetURIs() {
-			if !utf8.ValidString(key) ||
-				!utf8.ValidString(uri) ||
-				len(key) > core.MaxURIKeySize ||
-				len(uri) > core.MaxURIValueSize {
-				ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidURI, common.ErrInvalidValue.Error())
-				return transaction.Transaction_ParameterInvalid, common.ErrInvalidValue
-			}
-		}
-
-		val.URIs = tc.GetConfig().GetURIs()
-	}
-
-	if len(tc.GetConfig().GetName()) > 0 {
-		if !utf8.ValidString(tc.GetConfig().GetName()) ||
-			len(tc.GetConfig().GetName()) > core.MaxNameSize {
-			ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidName, common.ErrInvalidValue.Error())
-			return transaction.Transaction_ParameterInvalid, common.ErrInvalidValue
-		}
-
-		val.Name = tc.GetConfig().GetName()
-	}
-
+	// checked before the key rotation so a refused attestation writes nothing
 	if code, err := v.applyNodeVersionAttestation(ctx, val, tc); err != nil {
 		return code, err
 	}
 
-	// Unlike RewardAddress/Logo/URIs/Name/NodeVersion above, these three are overwritten
-	// unconditionally from the transaction, with no len(...)>0 guard — an absent field
-	// means zero. An attestation-only transaction (BLSPublicKey + NodeVersion, nothing
+	if resultCode, err := v.rotateKeyAndCheckMetadata(ctx, sender, val, tc.GetConfig()); err != nil {
+		return resultCode, err
+	}
+
+	// Like RewardAddress/Logo/URIs/Name, an empty NodeVersion keeps the current value, but
+	// CanDelegate/Commission/MaxDelegation are overwritten unconditionally (an absent field
+	// means zero). An attestation-only transaction (BLSPublicKey + NodeVersion, nothing
 	// else set) therefore silently resets commission to 0, disables delegation and clears
 	// MaxDelegation. Callers/tooling MUST echo the validator's full current config in every
 	// ValidatorConfig transaction, attestation-only ones included.
-	val.CanDelegate = tc.GetConfig().GetCanDelegate()
-	val.Commission = tc.GetConfig().GetCommission()
-	val.MaxDelegation = tc.GetConfig().GetMaxDelegationAmount()
+	applyValidatorConfig(val, tc.GetConfig())
 
 	err = v.setValidator(app, sender, val)
 	if err != nil {
@@ -617,6 +591,191 @@ func (v *validatorsKApp) applyNodeVersionAttestation(
 	return transaction.Transaction_Ok, nil
 }
 
+// rotateKeyAndCheckMetadata rotates the BLS key when cfg changes it and checks cfg's metadata.
+// From FixAuditChangesV6 on the metadata is checked first, so a refused update writes nothing.
+// Before it the metadata is checked after the rotation, as it always was, so the result of a
+// transaction that fails both stays the same
+func (v *validatorsKApp) rotateKeyAndCheckMetadata(ctx kapp.KappContext, sender []byte, val *ValidatorData, cfg *transaction.ValidatorConfig) (transaction.Transaction_TXResultCode, error) {
+	metadataFirst := v.forkController.FixAuditChangesV6()
+	if metadataFirst {
+		if resultCode, err := validateValidatorMetadata(ctx, cfg); err != nil {
+			return resultCode, err
+		}
+	}
+
+	// check if BLS Key matchs current
+	if len(cfg.GetBLSPublicKey()) > 0 && !bytes.Equal(val.BlsPubKey, cfg.GetBLSPublicKey()) {
+		if resultCode, err := v.rotateBLSKey(ctx, sender, val, cfg); err != nil {
+			return resultCode, err
+		}
+	}
+
+	if metadataFirst {
+		return transaction.Transaction_Ok, nil
+	}
+
+	return validateValidatorMetadata(ctx, cfg)
+}
+
+// rotateBLSKey moves sender's validator from val.BlsPubKey to cfg's BLS key: it revokes
+// the current key, binds the new one to sender and updates val.BlsPubKey
+func (v *validatorsKApp) rotateBLSKey(ctx kapp.KappContext, sender []byte, val *ValidatorData, cfg *transaction.ValidatorConfig) (transaction.Transaction_TXResultCode, error) {
+	newKey := cfg.GetBLSPublicKey()
+
+	if err := v.validateBLSPublicKey(newKey); err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidBLSKey, err.Error())
+		return transaction.Transaction_InvalidPeerKey, err
+	}
+
+	// from FixAuditChangesV6 on the new key is checked before the current one is revoked, so a
+	// refused rotation leaves the current key untouched even where its writes are kept
+	checkTargetFirst := v.forkController.FixAuditChangesV6()
+	if checkTargetFirst {
+		if resultCode, err := v.loadAndCheckRotationTarget(ctx, sender, newKey); err != nil {
+			return resultCode, err
+		}
+	}
+
+	// the proof is only checked from FixAuditChangesV6 on, after the cheaper target check
+	if err := v.verifyBLSKeyProof(ctx, sender, newKey, cfg.GetBLSSignature()); err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidBLSKeyProof, err.Error())
+		return transaction.Transaction_InvalidPeerKey, err
+	}
+
+	// Reset old peer
+	peerAccOld, err := v.revokePeerAccount(val.BlsPubKey)
+	if err != nil {
+		_ = bugsnag.Notify(err)
+		return transaction.Transaction_InvalidPeerKey, err
+	}
+
+	peerAcc, err := v.loadPeerAccount(newKey)
+	if err != nil {
+		return transaction.Transaction_InvalidPeerKey, err
+	}
+
+	err = v.initRotatedPeerAccount(peerAcc, peerAccOld, newKey)
+	if err != nil {
+		return transaction.Transaction_InvalidPeerKey, err
+	}
+
+	if !checkTargetFirst {
+		if resultCode, err := checkRotationTarget(ctx, sender, peerAcc); err != nil {
+			return resultCode, err
+		}
+	}
+
+	// Set New BLS Key
+	err = peerAcc.SetOwnerAddress(sender)
+	if err != nil {
+		return transaction.Transaction_InvalidPeerKey, err
+	}
+
+	err = v.accountsCacher.UpdatePeer(peerAcc)
+	if err != nil {
+		return transaction.Transaction_Fail, err
+	}
+
+	// Update BLS in validator account
+	val.BlsPubKey = newKey
+
+	return transaction.Transaction_Ok, nil
+}
+
+// checkRotationTarget refuses rotating sender's validator to a revoked key or to a key bound to another owner
+func checkRotationTarget(ctx kapp.KappContext, sender []byte, peerAcc state.PeerAccountHandler) (transaction.Transaction_TXResultCode, error) {
+	if peerAcc.GetRevoked() {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldBLSKeyRevoked, common.ErrBLSKeyRevoked.Error())
+		return transaction.Transaction_InvalidPeerKey, common.ErrBLSKeyRevoked
+	}
+
+	if len(peerAcc.GetOwnerAddress()) > 0 &&
+		!bytes.Equal(sender, peerAcc.GetOwnerAddress()) {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldBLSKeyNotOwned, common.ErrAccountValidatorNotOwner.Error())
+		return transaction.Transaction_InvalidPeerKey, common.ErrAccountValidatorNotOwner
+	}
+
+	return transaction.Transaction_Ok, nil
+}
+
+// loadAndCheckRotationTarget runs checkRotationTarget on the peer account of newKey
+func (v *validatorsKApp) loadAndCheckRotationTarget(ctx kapp.KappContext, sender, newKey []byte) (transaction.Transaction_TXResultCode, error) {
+	peerAcc, err := v.loadPeerAccount(newKey)
+	if err != nil {
+		return transaction.Transaction_InvalidPeerKey, err
+	}
+
+	return checkRotationTarget(ctx, sender, peerAcc)
+}
+
+// initRotatedPeerAccount sets the BLS key on a peer account seen for the first time and,
+// from FixStakingBuckets on, carries the old peer's state over, jailing it if elected.
+// From FixAuditChangesV7 the copied epoch fees and counters are cleared on the old peer.
+// Epoch end does not pay that key. The clear keeps a sum over every peer from counting
+// the snapshot twice, and it drops this epoch's stats from the revoked key.
+func (v *validatorsKApp) initRotatedPeerAccount(peerAcc, peerAccOld state.PeerAccountHandler, newKey []byte) error {
+	if bytes.Equal(peerAcc.GetBLSPublicKey(), newKey) {
+		return nil
+	}
+
+	err := peerAcc.SetBLSPublicKey(newKey)
+	if err != nil {
+		return err
+	}
+
+	if !v.forkController.FixStakingBuckets() {
+		return nil
+	}
+
+	// copy info from old peer
+	err = peerAcc.CopyFrom(peerAccOld)
+	if err != nil {
+		return err
+	}
+
+	// the copy leaves the snapshot on both keys; drop it from the revoked key, which epoch end
+	// does not pay, and only after the copy has succeeded
+	if v.forkController.FixAuditChangesV7() {
+		peerAccOld.ClearEpochAccounting()
+		err = v.accountsCacher.UpdatePeer(peerAccOld)
+		if err != nil {
+			return err
+		}
+	}
+
+	if peerAcc.GetList() == state.List_elected {
+		peerAcc.SetRating(0)
+		peerAcc.SetTempRating(0)
+		peerAcc.SetList(state.List_jailed)
+	}
+
+	return nil
+}
+
+// applyValidatorConfig copies cfg onto val; an empty reward address, logo, URI map or
+// name keeps the current value
+func applyValidatorConfig(val *ValidatorData, cfg *transaction.ValidatorConfig) {
+	if len(cfg.GetRewardAddress()) > 0 {
+		val.RewardsAddress = cfg.GetRewardAddress()
+	}
+
+	if len(cfg.GetLogo()) > 0 {
+		val.Logo = cfg.GetLogo()
+	}
+
+	if len(cfg.GetURIs()) > 0 {
+		val.URIs = cfg.GetURIs()
+	}
+
+	if len(cfg.GetName()) > 0 {
+		val.Name = cfg.GetName()
+	}
+
+	val.CanDelegate = cfg.GetCanDelegate()
+	val.Commission = cfg.GetCommission()
+	val.MaxDelegation = cfg.GetMaxDelegationAmount()
+}
+
 func (v *validatorsKApp) getExistingAccountFromAddress(adrSrc []byte) (state.UserAccountHandler, error) {
 	userAcc, err := v.accountsCacher.GetExistingUser(adrSrc)
 	if err != nil {
@@ -666,35 +825,79 @@ func (v *validatorsKApp) undelegate(
 		return err
 	}
 
-	val.TotalStake -= b.Value
-	if bytes.Equal(validator, sender) || bytes.Equal(val.OwnerAddress, sender) {
-		val.SelfStake -= b.Value
-	}
+	addStake(val, validator, sender, -b.Value)
 
 	return v.setValidator(app, validator, val)
 }
 
+// addStake moves the validator's stake totals by delta for a bucket owned by staker.
+func addStake(val *ValidatorData, validator, staker []byte, delta int64) {
+	val.TotalStake += delta
+	if bytes.Equal(validator, staker) || bytes.Equal(val.OwnerAddress, staker) {
+		val.SelfStake += delta
+	}
+}
+
+// replacedBooking loads the target validator's buckets and its active booking of the bucket, which a
+// delegation replaces rather than adds to. Before FixAuditChangesV6 it loads nothing.
+func (v *validatorsKApp) replacedBooking(
+	app state.KAppAccountHandler,
+	validator []byte,
+	encodedBucketID string,
+) (*PeerData, *PeerBucket, error) {
+	if !v.forkController.FixAuditChangesV6() {
+		return nil, nil, nil
+	}
+
+	pd, err := v.getValidatorBuckets(app, validator)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	booking := pd.GetBuckets()[encodedBucketID]
+	if booking == nil || booking.GetUndelegatedEpoch() != core.DefaultUndelegatedEpoch {
+		return pd, nil, nil
+	}
+
+	return pd, booking, nil
+}
+
+// acceptsDelegation reports whether the validator takes amount from sender. Its owner always can;
+// anyone else needs CanDelegate and room under MaxDelegation once the replaced booking is taken out.
+func acceptsDelegation(val *ValidatorData, validator, sender []byte, amount int64, replaced *PeerBucket) bool {
+	if bytes.Equal(sender, validator) || bytes.Equal(sender, val.GetOwnerAddress()) {
+		return true
+	}
+
+	if !val.GetCanDelegate() {
+		return false
+	}
+
+	// only check if MaxDelegationAmount > 0
+	return val.GetMaxDelegation() == 0 || val.GetTotalStake()-replaced.GetValue()+amount <= val.GetMaxDelegation()
+}
+
+// delegate books the bucket on the validator, replacing the active booking pd and replaced come
+// from (both nil before FixAuditChangesV6).
 func (v *validatorsKApp) delegate(
 	app state.KAppAccountHandler,
-	blockTime int64,
-	blockEpoch uint32,
 	validator []byte,
-	sender []byte,
-	bucketID []byte,
-	amountDelegation int64,
+	encodedBucketID string,
+	booking *PeerBucket,
+	pd *PeerData,
+	replaced *PeerBucket,
 ) error {
 	val, err := v.getValidator(app, validator)
 	if err != nil {
 		return err
 	}
 
-	pd, err := v.getValidatorBuckets(app, validator)
-	if err != nil {
-		return err
+	if pd == nil {
+		pd, err = v.getValidatorBuckets(app, validator)
+		if err != nil {
+			return err
+		}
 	}
-
-	// must use string to marshal proto map due UTF8 issue
-	encodedBucketID := hex.EncodeToString(bucketID)
 
 	// Check if adding a new bucket would exceed the maximum limit
 	// (skip check if bucket already exists - it's a re-delegation)
@@ -705,23 +908,20 @@ func (v *validatorsKApp) delegate(
 		}
 	}
 
-	pd.Buckets[encodedBucketID] = &PeerBucket{
-		DelegatedAt:      blockTime,
-		DelegatedEpoch:   blockEpoch,
-		UndelegatedEpoch: core.DefaultUndelegatedEpoch,
-		Value:            amountDelegation,
-		Address:          sender,
+	// An active bucket being overwritten is still counted in the stake totals; take it out first so
+	// they keep matching the sum of the buckets.
+	if replaced != nil {
+		addStake(val, validator, replaced.Address, -replaced.Value)
 	}
+
+	pd.Buckets[encodedBucketID] = booking
 
 	err = v.setValidatorBuckets(app, validator, pd)
 	if err != nil {
 		return err
 	}
 
-	val.TotalStake += amountDelegation
-	if bytes.Equal(validator, sender) || bytes.Equal(val.OwnerAddress, sender) {
-		val.SelfStake += amountDelegation
-	}
+	addStake(val, validator, booking.Address, booking.Value)
 
 	return v.setValidator(app, validator, val)
 }
@@ -773,23 +973,19 @@ func (v *validatorsKApp) Delegate(
 		return transaction.Transaction_BucketIDInvalid, update, common.ErrInvalidValue
 	}
 
-	currentDelegation := make([]byte, len(bucket.Delegation))
-	if len(bucket.Delegation) > 0 {
-		copy(currentDelegation, bucket.Delegation)
-	}
+	currentDelegation := bytes.Clone(bucket.Delegation)
 
 	amountDelegation := bucket.Value
 
-	// if account is delegating to another peer, must check the for max delegation
-	if !bytes.Equal(sender, tc.GetToAddress()) &&
-		!bytes.Equal(sender, val.GetOwnerAddress()) {
+	// An active booking of this bucket on the target is replaced, not added to: the cap check and
+	// delegate both take it out of the totals.
+	pd, replaced, err := v.replacedBooking(app, tc.GetToAddress(), encodedBucketID)
+	if err != nil {
+		return transaction.Transaction_AccountError, update, err
+	}
 
-		// check if allow delegation
-		if !val.GetCanDelegate() ||
-			// only check if MaxDelegationAmount > 0
-			(val.GetMaxDelegation() != 0 && val.GetTotalStake()+amountDelegation > val.GetMaxDelegation()) {
-			return transaction.Transaction_MaxDelegationAmount, update, common.ErrInvalidValue
-		}
+	if !acceptsDelegation(val, tc.GetToAddress(), sender, amountDelegation, replaced) {
+		return transaction.Transaction_MaxDelegationAmount, update, common.ErrInvalidValue
 	}
 
 	// REMOVE previous delegation
@@ -802,7 +998,14 @@ func (v *validatorsKApp) Delegate(
 	}
 
 	// DELEGATE
-	err = v.delegate(app, blockTime, blockEpoch, tc.GetToAddress(), sender, tc.BucketID, amountDelegation)
+	booking := &PeerBucket{
+		DelegatedAt:      blockTime,
+		DelegatedEpoch:   blockEpoch,
+		UndelegatedEpoch: core.DefaultUndelegatedEpoch,
+		Value:            amountDelegation,
+		Address:          sender,
+	}
+	err = v.delegate(app, tc.GetToAddress(), encodedBucketID, booking, pd, replaced)
 	if err != nil {
 		return transaction.Transaction_AccountError, update, err
 	}
@@ -890,12 +1093,15 @@ func (v *validatorsKApp) getValidatorBuckets(app state.KAppAccountHandler, addre
 
 	// Check if account already registered as validator
 	vKey := v.validatorBucketsKey(address)
-	data := app.GetStorage(vKey)
+	data, err := app.GetStorageWithError(vKey)
+	if err != nil {
+		return nil, err
+	}
 	if len(data) == 0 {
 		return peerData, nil
 	}
 
-	err := v.marshalizer.Unmarshal(peerData, data)
+	err = v.marshalizer.Unmarshal(peerData, data)
 	if err != nil {
 		return nil, err
 	}
@@ -1021,24 +1227,28 @@ func (v *validatorsKApp) jailValidatorIfBadRating(peerAcc state.PeerAccountHandl
 	peerAcc.SetListAndIndex(state.List_jailed, peerAcc.GetIndex())
 }
 
+func (v *validatorsKApp) jailedAtReset(peerAcc state.PeerAccountHandler, previousList string) bool {
+	if previousList == string(core.ElectedList) || previousList == string(core.EligibleList) {
+		return false
+	}
+
+	if previousList == string(core.JailedList) && peerAcc.GetList() != state.List_jailed {
+		return true
+	}
+
+	return v.isValidatorWithLowRating(peerAcc)
+}
+
 func (v *validatorsKApp) setToJailedIfNeeded(
 	peerAcc state.PeerAccountHandler,
 	validator *state.ValidatorInfo,
 ) {
-	if validator.List == string(core.ElectedList) || validator.List == string(core.EligibleList) {
+	if !v.jailedAtReset(peerAcc, validator.List) {
 		return
 	}
 
-	if validator.List == string(core.JailedList) && peerAcc.GetList() != state.List_jailed {
-		log.Trace("setToJailedIfNeeded", "pubKey", validator.PublicKey)
-		peerAcc.SetListAndIndex(state.List_jailed, validator.Index)
-		return
-	}
-
-	if v.isValidatorWithLowRating(peerAcc) {
-		log.Trace("setToJailedIfNeeded isValidatorWithLowRating", "pubKey", validator.PublicKey)
-		peerAcc.SetListAndIndex(state.List_jailed, validator.Index)
-	}
+	log.Trace("setToJailedIfNeeded", "pubKey", validator.PublicKey)
+	peerAcc.SetListAndIndex(state.List_jailed, validator.Index)
 }
 
 func (v *validatorsKApp) saveUpdatesForList(
@@ -1162,7 +1372,10 @@ func (v *validatorsKApp) pendingRewardsKey(address []byte) []byte {
 // getPendingRewards retrieves pending rewards for a user from the KApp data trie
 func (v *validatorsKApp) getPendingRewards(app state.KAppAccountHandler, address []byte) (int64, error) {
 	key := v.pendingRewardsKey(address)
-	data := app.GetStorage(key)
+	data, err := app.GetStorageWithError(key)
+	if err != nil {
+		return 0, err
+	}
 	if len(data) == 0 {
 		return 0, nil
 	}

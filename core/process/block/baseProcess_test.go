@@ -1,15 +1,21 @@
 package block
 
 import (
+	"encoding/hex"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/klever-io/klever-go/common/mock"
 	"github.com/klever-io/klever-go/core"
+	consensusMock "github.com/klever-io/klever-go/core/consensus/mock"
+	"github.com/klever-io/klever-go/core/consensus/slot"
 	"github.com/klever-io/klever-go/core/process"
 	"github.com/klever-io/klever-go/crypto/hashing"
 	"github.com/klever-io/klever-go/crypto/hashing/blake2b"
 	"github.com/klever-io/klever-go/data"
 	"github.com/klever-io/klever-go/data/block"
+	"github.com/klever-io/klever-go/data/state"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -19,7 +25,8 @@ func getValidBlock(hasher hashing.Hasher) *block.Block {
 		Header: &block.BlockHeader{
 			TxCount: 1,
 		},
-		TxHashes: [][]byte{hasher.Compute("valid")},
+		TxHashes:  [][]byte{hasher.Compute("valid")},
+		TxResults: []uint32{0},
 	}
 
 	txRootHash, _ := validBlock.ComputeRootHash(hasher)
@@ -33,7 +40,8 @@ func getInvalidBlock(hasher hashing.Hasher, txHashes [][]byte) *block.Block {
 		Header: &block.BlockHeader{
 			TxCount: 1,
 		},
-		TxHashes: [][]byte{hasher.Compute("valid")},
+		TxHashes:  [][]byte{hasher.Compute("valid")},
+		TxResults: []uint32{0},
 	}
 
 	txRootHash, _ := validBlock.ComputeRootHash(hasher)
@@ -46,6 +54,24 @@ func getInvalidBlock(hasher hashing.Hasher, txHashes [][]byte) *block.Block {
 	return validBlock
 }
 
+func getBlockWithTxHashesSplitAtWrongWidth(hasher hashing.Hasher) *block.Block {
+	blk := &block.Block{
+		Header: &block.BlockHeader{
+			TxCount: 2,
+		},
+		TxHashes:  [][]byte{hasher.Compute("first"), hasher.Compute("second")},
+		TxResults: []uint32{0, 0},
+	}
+
+	txRootHash, _ := blk.ComputeRootHash(hasher)
+	blk.Header.TxRootHash = txRootHash
+
+	joined := append(append([]byte{}, blk.TxHashes[0]...), blk.TxHashes[1]...)
+	blk.TxHashes = [][]byte{joined[:hasher.Size()-1], joined[hasher.Size()-1:]}
+
+	return blk
+}
+
 func Test_validateTxRootHash(t *testing.T) {
 	hasher := &blake2b.Blake2b{HashSize: 32}
 
@@ -55,11 +81,12 @@ func Test_validateTxRootHash(t *testing.T) {
 	}
 
 	tests := []struct {
-		name        string
-		block       *block.Block
-		disableFork bool
-		wantErr     bool
-		err         error
+		name         string
+		block        *block.Block
+		disableFork  bool
+		wantErr      bool
+		err          error
+		bodyMismatch bool
 	}{
 		{
 			name: "should ok when doesn't have rootHash",
@@ -97,9 +124,11 @@ func Test_validateTxRootHash(t *testing.T) {
 				TxHashes: [][]byte{
 					hasher.Compute("valid"),
 				},
+				TxResults: []uint32{0},
 			},
-			wantErr: true,
-			err:     process.ErrTxRootHashDoesNotMatch,
+			wantErr:      true,
+			err:          process.ErrTxRootHashDoesNotMatch,
+			bodyMismatch: true,
 		},
 		{
 			name: "should error because empty txRootHash",
@@ -108,17 +137,79 @@ func Test_validateTxRootHash(t *testing.T) {
 					TxCount:    1,
 					TxRootHash: []byte(""),
 				},
+				TxHashes: [][]byte{
+					hasher.Compute("valid"),
+				},
+				TxResults: []uint32{0},
 			},
-			wantErr: true,
-			err:     process.ErrTxRootHashDoesNotMatch,
+			wantErr:      true,
+			err:          process.ErrTxRootHashDoesNotMatch,
+			bodyMismatch: true,
 		},
 		{
 			name: "should error because empty hash in TxHashes",
 			block: getInvalidBlock(hasher, [][]byte{
 				[]byte(""),
 			}),
-			wantErr: true,
-			err:     process.ErrTxRootHashDoesNotMatch,
+			wantErr:      true,
+			err:          process.ErrInvalidTxHashLength,
+			bodyMismatch: true,
+		},
+		{
+			name:         "should error when tx hashes are not hasher sized even if the root matches",
+			block:        getBlockWithTxHashesSplitAtWrongWidth(hasher),
+			wantErr:      true,
+			err:          process.ErrInvalidTxHashLength,
+			bodyMismatch: true,
+		},
+		{
+			name: "should error when the tx count does not match the tx hashes",
+			block: &block.Block{
+				Header: &block.BlockHeader{
+					TxCount: 2,
+				},
+				TxHashes:  [][]byte{hasher.Compute("valid")},
+				TxResults: []uint32{0},
+			},
+			wantErr:      true,
+			err:          process.ErrInvalidTXCount,
+			bodyMismatch: true,
+		},
+		{
+			name: "should error when tx results do not pair up with the tx hashes",
+			block: func() *block.Block {
+				blk := getValidBlock(hasher)
+				blk.TxResults = nil
+				return blk
+			}(),
+			wantErr:      true,
+			err:          process.ErrInvalidTXResultsCount,
+			bodyMismatch: true,
+		},
+		{
+			name: "should error when the tx count is zero but the block has tx hashes",
+			block: &block.Block{
+				Header: &block.BlockHeader{
+					TxCount: 0,
+				},
+				TxHashes:  [][]byte{hasher.Compute("valid")},
+				TxResults: []uint32{0},
+			},
+			wantErr:      true,
+			err:          process.ErrInvalidTXCount,
+			bodyMismatch: true,
+		},
+		{
+			name: "should error when a block without transactions carries tx results",
+			block: &block.Block{
+				Header: &block.BlockHeader{
+					TxCount: 0,
+				},
+				TxResults: []uint32{0},
+			},
+			wantErr:      true,
+			err:          process.ErrInvalidTXResultsCount,
+			bodyMismatch: true,
 		},
 		{
 			name: "should error when using EmptyHash without transactions",
@@ -171,7 +262,8 @@ func Test_validateTxRootHash(t *testing.T) {
 			err := bp.validateTxRootHash(tt.block)
 			if tt.wantErr {
 				require.Error(err)
-				assert.Equal(tt.err, err)
+				assert.ErrorIs(err, tt.err)
+				assert.Equal(tt.bodyMismatch, errors.Is(err, process.ErrBlockBodyNotMatchingHeader))
 			} else {
 				require.NoError(err)
 			}
@@ -240,4 +332,228 @@ func Test_updateStateStorage_NormalMode_CallsCheckpoint(t *testing.T) {
 	bp.updateStateStorage(header, []byte("rootHash"), []byte("prevRootHash"), accountsStub)
 
 	assert.True(t, checkpointCalled, "SetStateCheckpoint should be called in normal mode")
+}
+
+type slotTimestampStub struct {
+	consensusMock.SlotManagerMock
+	valid bool
+}
+
+func (s *slotTimestampStub) ValidateSlotTimestamp(_ int64, _ int64) bool {
+	return s.valid
+}
+
+func Test_checkBlockValidity_FirstBlockAgainstGenesis(t *testing.T) {
+	t.Parallel()
+
+	hasher := &blake2b.Blake2b{HashSize: 32}
+	genesisHash := []byte("genesis-hash")
+	genesisSeed := []byte("genesis-rand-seed")
+	newGenesis := func() *block.Block {
+		return &block.Block{Header: &block.BlockHeader{Timestamp: 1000, RandSeed: genesisSeed}}
+	}
+	validFirstBlock := func() *block.Block {
+		return &block.Block{Header: &block.BlockHeader{
+			Nonce:        1,
+			Slot:         2,
+			Timestamp:    1008,
+			ParentHash:   genesisHash,
+			PrevRandSeed: genesisSeed,
+			TxFees:       100,
+			TxBurnedFees: 100,
+		}}
+	}
+	newProcessor := func(genesis data.HeaderHandler, validSlotTimestamp bool) *baseProcessor {
+		return &baseProcessor{
+			hasher:                       hasher,
+			forkController:               mock.NewForkControllerStub(),
+			validatorStatisticsProcessor: &mock.ValidatorStatisticsProcessorStub{},
+			slotManager: &slotTimestampStub{
+				SlotManagerMock: consensusMock.SlotManagerMock{IndexCalled: func() int64 { return 10 }},
+				valid:           validSlotTimestamp,
+			},
+			blockChain: &mock.BlockChainMock{
+				GetCurrentBlockHeaderCalled: func() data.HeaderHandler { return nil },
+				GetGenesisHeaderCalled:      func() data.HeaderHandler { return genesis },
+				GetGenesisHeaderHashCalled:  func() []byte { return genesisHash },
+			},
+		}
+	}
+
+	tests := []struct {
+		name   string
+		mutate func(b *block.Block)
+		err    error
+	}{
+		{name: "valid first block", mutate: func(_ *block.Block) {}},
+		{name: "slot not after genesis", mutate: func(b *block.Block) { b.Header.Slot = 0 }, err: process.ErrLowerSlotInBlock},
+		{name: "timestamp before genesis", mutate: func(b *block.Block) { b.Header.Timestamp = 999 }, err: process.ErrInvalidBlockTimestamp},
+		{name: "wrong prev rand seed", mutate: func(b *block.Block) { b.Header.PrevRandSeed = []byte("forged") }, err: process.ErrRandSeedDoesNotMatch},
+		{name: "epoch differs from genesis", mutate: func(b *block.Block) { b.Header.Epoch = 1 }, err: process.ErrEpochDoesNotMatch},
+		{name: "forged burned fees", mutate: func(b *block.Block) { b.Header.TxBurnedFees = 1 }, err: process.ErrInvalidTXFees},
+		{name: "root hash on an empty block", mutate: func(b *block.Block) { b.Header.TxRootHash = []byte("forged") }, err: process.ErrTxRootHashInvalidForEmptyBlock},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			blk := validFirstBlock()
+			tt.mutate(blk)
+
+			err := newProcessor(newGenesis(), true).checkBlockValidity(blk)
+			if tt.err == nil {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, tt.err)
+		})
+	}
+
+	t.Run("timestamp outside its slot", func(t *testing.T) {
+		t.Parallel()
+
+		err := newProcessor(newGenesis(), false).checkBlockValidity(validFirstBlock())
+		require.ErrorIs(t, err, process.ErrInvalidBlockTimestamp)
+	})
+
+	t.Run("nil genesis header", func(t *testing.T) {
+		t.Parallel()
+
+		err := newProcessor(nil, true).checkBlockValidity(validFirstBlock())
+		require.ErrorIs(t, err, process.ErrNilBlockHeader)
+	})
+
+	t.Run("live network block 1 passes with every fork off", func(t *testing.T) {
+		t.Parallel()
+
+		// the shape of block 1 on mainnet, testnet and devnet: slot 1, genesis+4s, no txs
+		historicalFirstBlock := func(txRootHash []byte) *block.Block {
+			return &block.Block{Header: &block.BlockHeader{
+				Nonce:        1,
+				Slot:         1,
+				Timestamp:    1004,
+				ParentHash:   genesisHash,
+				PrevRandSeed: genesisSeed,
+				TxRootHash:   txRootHash,
+			}}
+		}
+
+		bp := newProcessor(newGenesis(), true)
+		forksOff := mock.NewForkControllerStub()
+		forksOff.SetAll(false)
+		bp.forkController = forksOff
+
+		// the real slot manager with 4s slots from genesis, as the nodes run it
+		genesisTime := time.Unix(newGenesis().GetTimestamp(), 0)
+		slotManager, err := slot.NewSlotManager(genesisTime, genesisTime.Add(40*time.Second), 4*time.Second, &consensusMock.SyncTimerMock{}, 0)
+		require.NoError(t, err)
+		bp.slotManager = slotManager
+
+		require.NoError(t, bp.checkBlockValidity(historicalFirstBlock(nil)))
+		require.NoError(t, bp.checkBlockValidity(historicalFirstBlock(hasher.EmptyHash())))
+
+		blk := historicalFirstBlock(nil)
+		blk.Header.PrevRandSeed = []byte("forged")
+		require.ErrorIs(t, bp.checkBlockValidity(blk), process.ErrRandSeedDoesNotMatch)
+
+		blk = historicalFirstBlock(nil)
+		blk.Header.Timestamp = 1008
+		require.ErrorIs(t, bp.checkBlockValidity(blk), process.ErrInvalidBlockTimestamp, "slot 1 ends at genesis+8s")
+	})
+}
+
+func Test_CheckStateAvailable(t *testing.T) {
+	t.Parallel()
+
+	header := &block.Block{Header: &block.BlockHeader{
+		Nonce:              7,
+		TrieRoot:           []byte("userRoot"),
+		KAppsTrieRoot:      []byte("kappsRoot"),
+		ValidatorsTrieRoot: []byte("validatorsRoot"),
+	}}
+	identifiers := []state.AccountsDbIdentifier{
+		state.UserAccountsState,
+		state.KAppAccountsState,
+		state.PeerAccountsState,
+	}
+	headerRoots := map[state.AccountsDbIdentifier][]byte{
+		state.UserAccountsState: header.GetTrieRoot(),
+		state.KAppAccountsState: header.GetKAppsTrieRoot(),
+		state.PeerAccountsState: header.GetValidatorsTrieRoot(),
+	}
+
+	newProcessor := func(unavailable map[state.AccountsDbIdentifier]bool) (*baseProcessor, map[state.AccountsDbIdentifier][][]byte) {
+		checkedRoots := make(map[state.AccountsDbIdentifier][][]byte)
+		accounts := make(map[state.AccountsDbIdentifier]state.AccountsAdapter)
+		for _, identifier := range identifiers {
+			identifier := identifier
+			accounts[identifier] = &mock.AccountsStub{
+				IsRootHashAvailableCalled: func(rootHash []byte) bool {
+					checkedRoots[identifier] = append(checkedRoots[identifier], rootHash)
+					return !unavailable[identifier]
+				},
+				RecreateTrieCalled: func(_ []byte) error {
+					require.Fail(t, "the check must not recreate a trie")
+					return nil
+				},
+			}
+		}
+
+		return &baseProcessor{accountsDB: accounts}, checkedRoots
+	}
+
+	t.Run("all tries available", func(t *testing.T) {
+		bp, checkedRoots := newProcessor(nil)
+
+		err := bp.CheckStateAvailable(header)
+		require.NoError(t, err)
+
+		for _, identifier := range identifiers {
+			assert.Equal(t, [][]byte{headerRoots[identifier]}, checkedRoots[identifier])
+		}
+	})
+
+	unavailableTries := []struct {
+		name       string
+		identifier state.AccountsDbIdentifier
+		trieName   string
+		checked    []state.AccountsDbIdentifier
+	}{
+		{
+			name:       "user accounts trie not available",
+			identifier: state.UserAccountsState,
+			trieName:   "user accounts trie",
+			checked:    []state.AccountsDbIdentifier{state.UserAccountsState},
+		},
+		{
+			name:       "kapps trie not available",
+			identifier: state.KAppAccountsState,
+			trieName:   "kapps trie",
+			checked:    []state.AccountsDbIdentifier{state.UserAccountsState, state.KAppAccountsState},
+		},
+		{
+			name:       "validators trie not available",
+			identifier: state.PeerAccountsState,
+			trieName:   "validators trie",
+			checked:    identifiers,
+		},
+	}
+
+	for _, tt := range unavailableTries {
+		t.Run(tt.name, func(t *testing.T) {
+			bp, checkedRoots := newProcessor(map[state.AccountsDbIdentifier]bool{tt.identifier: true})
+
+			err := bp.CheckStateAvailable(header)
+			require.ErrorIs(t, err, process.ErrStateNotAvailable)
+			assert.Contains(t, err.Error(), tt.trieName)
+			assert.Contains(t, err.Error(), "nonce 7")
+			assert.Contains(t, err.Error(), hex.EncodeToString(headerRoots[tt.identifier]))
+
+			require.Len(t, checkedRoots, len(tt.checked))
+			for _, identifier := range tt.checked {
+				assert.Equal(t, [][]byte{headerRoots[identifier]}, checkedRoots[identifier])
+			}
+		})
+	}
 }

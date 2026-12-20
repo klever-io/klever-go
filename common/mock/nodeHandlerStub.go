@@ -1,6 +1,7 @@
 package mock
 
 import (
+	"context"
 	"encoding/json"
 
 	"github.com/klever-io/klever-go/config"
@@ -18,11 +19,12 @@ import (
 
 // NodeHandlerStub - minimal stub for NodeHandler interface
 type NodeHandlerStub struct {
-	GetEconomicsCalled     func() (*models.EconomicsResponse, error)
-	GetAccountTotalsCalled func() (*models.AccountTotalsResponse, error)
-	GetProofCalled         func(address string) (*state.MerkleProof, error)
-	GetProofForRootCalled  func(rootHash []byte, address string) (*state.MerkleProof, error)
-	VerifyProofCalled      func(rootHash []byte, address string, proof [][]byte) (bool, error)
+	GetEconomicsCalled            func() (*models.EconomicsResponse, error)
+	GetEpochStartCheckpointCalled func(epoch uint32) (*api.EpochStartCheckpoint, error)
+	GetAccountTotalsCalled        func() (*models.AccountTotalsResponse, error)
+	GetProofCalled                func(address string) (*state.MerkleProof, error)
+	GetProofForRootCalled         func(rootHash []byte, address string) (*state.MerkleProof, error)
+	VerifyProofCalled             func(rootHash []byte, address string, proof [][]byte) (bool, error)
 }
 
 func (n *NodeHandlerStub) StartConsensus() error { return nil }
@@ -75,6 +77,9 @@ func (n *NodeHandlerStub) GetUserKDA(string, string) (*kapps.UserKDA, error) {
 func (n *NodeHandlerStub) GetAvailableClaim(string, string) (int64, map[string]int64, int64, error) {
 	return 0, nil, 0, nil
 }
+func (n *NodeHandlerStub) GetAvailableClaimList(context.Context, string, []string) (map[string]*models.AvailableClaimResponse, map[string]error, error) {
+	return nil, nil, nil
+}
 func (n *NodeHandlerStub) GetAsset(string) (*kapps.KDAData, error) { return nil, nil }
 func (n *NodeHandlerStub) GetEconomics() (*models.EconomicsResponse, error) {
 	if n.GetEconomicsCalled != nil {
@@ -114,6 +119,12 @@ func (n *NodeHandlerStub) GetProposalParameters() (map[int32]*kapps.Parameter, e
 }
 func (n *NodeHandlerStub) GetBlockByHash(string, bool) (*api.Block, error) { return nil, nil }
 func (n *NodeHandlerStub) GetBlockByNonce(uint64, bool) (*api.Block, error) {
+	return nil, nil
+}
+func (n *NodeHandlerStub) GetEpochStartCheckpoint(epoch uint32) (*api.EpochStartCheckpoint, error) {
+	if n.GetEpochStartCheckpointCalled != nil {
+		return n.GetEpochStartCheckpointCalled(epoch)
+	}
 	return nil, nil
 }
 func (n *NodeHandlerStub) SetRedundancy(int64) error { return nil }

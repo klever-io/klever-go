@@ -2,6 +2,7 @@ package sharding
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -44,6 +45,31 @@ func (v validatorList) Less(i, j int) bool {
 	return v[i].Index() < v[j].Index()
 }
 
+// sortByTrieLeafOrder sorts validators in the order the peer trie walk yields their
+// keys: the trie stores a key as nibbles from the last byte to the first, low nibble
+// first, followed by a terminator that sorts after every nibble
+func sortByTrieLeafOrder(validators []Validator) {
+	slices.SortStableFunc(validators, func(a, b Validator) int {
+		return CompareTrieLeafOrder(a.PubKey(), b.PubKey())
+	})
+}
+
+// CompareTrieLeafOrder compares two keys in the order a peer trie walk yields them
+func CompareTrieLeafOrder(a, b []byte) int {
+	for i := 1; i <= len(a) && i <= len(b); i++ {
+		byteA, byteB := a[len(a)-i], b[len(b)-i]
+		if c := cmp.Compare(byteA&0x0f, byteB&0x0f); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(byteA>>4, byteB>>4); c != 0 {
+			return c
+		}
+	}
+
+	// the shorter key reaches its terminator first, which sorts after any nibble
+	return cmp.Compare(len(b), len(a))
+}
+
 // TODO: move this to config parameters
 const nodeCoordinatorStoredEpochs = 10
 
@@ -61,6 +87,7 @@ type indexHashedNodesCoordinator struct {
 	mutNodesConfig                sync.RWMutex
 	epochStartRegistrationHandler EpochStartEventNotifier
 	nodesConfig                   map[uint32]*epochNodesConfig
+	mutValidatorsInfo             sync.RWMutex // guards validatorsInfo
 	validatorsInfo                map[uint32][]*block.EValidatorInfo
 	publicKeyToValidatorMap       map[string]Validator
 	savedStateKey                 []byte
@@ -342,6 +369,13 @@ func (ihgs *indexHashedNodesCoordinator) registryToNodesCoordinator(
 }
 
 func epochValidatorsToEpochNodesConfig(config *EpochValidators) (*epochNodesConfig, error) {
+	// a registry entry can be present but null in the stored JSON ("5": null).
+	// LoadState walks every epoch, including ones createNodesCoordinator never
+	// sees, so fail here before the first field access.
+	if config == nil {
+		return nil, fmt.Errorf("nil registry epoch validators")
+	}
+
 	result := &epochNodesConfig{}
 	var err error
 
@@ -356,6 +390,13 @@ func epochValidatorsToEpochNodesConfig(config *EpochValidators) (*epochNodesConf
 	}
 
 	result.waitingList, err = serializableValidatorArrayToValidatorArray(config.WaitingValidators)
+	if err != nil {
+		return nil, err
+	}
+
+	// registries saved before the leaving list was persisted have no
+	// LeavingValidators field; the list stays empty until the next epoch start
+	result.leavingList, err = serializableValidatorArrayToValidatorArray(config.LeavingValidators)
 	if err != nil {
 		return nil, err
 	}
@@ -575,7 +616,7 @@ func selectValidators(
 
 	electedListLen := uint32(len(electedList)) // #nosec G115
 	// check if the selected indexes are within the range of the elected list
-	if slices.Max(selectedIndexes) > electedListLen || len(electedList) == 0 {
+	if slices.Max(selectedIndexes) >= electedListLen || len(electedList) == 0 {
 		return nil, ErrSmallElectedListSize
 	}
 
@@ -605,60 +646,44 @@ func displayValidatorsForRandomness(validators []Validator, randomness []byte, s
 
 // GetAllElectedValidatorsKeys will return all validators elected public keys
 func (ihgs *indexHashedNodesCoordinator) GetAllElectedValidatorsKeys(epoch uint32, ownerKey bool) ([][]byte, error) {
-	validatorsPubKeys := make([][]byte, 0)
-
-	ihgs.mutNodesConfig.RLock()
-	nodesConfig, ok := ihgs.nodesConfig[epoch]
-	ihgs.mutNodesConfig.RUnlock()
-
-	if !ok {
-		return nil, fmt.Errorf("%w epoch=%v", ErrEpochNodesConfigDoesNotExist, epoch)
-	}
-
-	nodesConfig.mutNodesMaps.RLock()
-	defer nodesConfig.mutNodesMaps.RUnlock()
-
-	for i := 0; i < len(nodesConfig.electedList); i++ {
-		if ownerKey {
-			validatorsPubKeys = append(validatorsPubKeys, nodesConfig.electedList[i].OwnerAddress())
-		} else {
-			validatorsPubKeys = append(validatorsPubKeys, nodesConfig.electedList[i].PubKey())
-		}
-	}
-
-	return validatorsPubKeys, nil
+	return ihgs.getAllValidatorsKeys(epoch, ownerKey, func(nodesConfig *epochNodesConfig) []Validator {
+		return nodesConfig.electedList
+	})
 }
 
-// GetAllEligibleValidatorsPubGetAllEligibleValidatorsKeyslicKeys will return all validators public keys for all shards
+// GetAllEligibleValidatorsKeys will return all eligible validators public keys
 func (ihgs *indexHashedNodesCoordinator) GetAllEligibleValidatorsKeys(epoch uint32, ownerKey bool) ([][]byte, error) {
-	validatorsPubKeys := make([][]byte, 0)
-
-	ihgs.mutNodesConfig.RLock()
-	nodesConfig, ok := ihgs.nodesConfig[epoch]
-	ihgs.mutNodesConfig.RUnlock()
-
-	if !ok {
-		return nil, fmt.Errorf("%w epoch=%v", ErrEpochNodesConfigDoesNotExist, epoch)
-	}
-
-	nodesConfig.mutNodesMaps.RLock()
-	defer nodesConfig.mutNodesMaps.RUnlock()
-
-	for i := 0; i < len(nodesConfig.eligibleList); i++ {
-		if ownerKey {
-			validatorsPubKeys = append(validatorsPubKeys, nodesConfig.eligibleList[i].OwnerAddress())
-		} else {
-			validatorsPubKeys = append(validatorsPubKeys, nodesConfig.eligibleList[i].PubKey())
-		}
-	}
-
-	return validatorsPubKeys, nil
+	return ihgs.getAllValidatorsKeys(epoch, ownerKey, func(nodesConfig *epochNodesConfig) []Validator {
+		return nodesConfig.eligibleList
+	})
 }
 
-// GetAllWaitingValidatorsKeys will return all validators public keys for all shards
+// GetAllWaitingValidatorsKeys will return all waiting validators public keys
 func (ihgs *indexHashedNodesCoordinator) GetAllWaitingValidatorsKeys(epoch uint32, ownerKey bool) ([][]byte, error) {
-	validatorsPubKeys := make([][]byte, 0)
+	return ihgs.getAllValidatorsKeys(epoch, ownerKey, func(nodesConfig *epochNodesConfig) []Validator {
+		return nodesConfig.waitingList
+	})
+}
 
+// GetAllLeavingValidatorsKeys will return all leaving validators public keys.
+// The leaving list is populated by computeNodesConfigFromList from validators
+// whose list is jailed, minus the ones promoted back to eligible to fill the
+// consensus size.
+func (ihgs *indexHashedNodesCoordinator) GetAllLeavingValidatorsKeys(epoch uint32, ownerKey bool) ([][]byte, error) {
+	return ihgs.getAllValidatorsKeys(epoch, ownerKey, func(nodesConfig *epochNodesConfig) []Validator {
+		return nodesConfig.leavingList
+	})
+}
+
+// getAllValidatorsKeys returns the public keys (or owner addresses) of one of
+// the epoch's validator lists, selected by pickList. It is the single
+// implementation behind the GetAllXValidatorsKeys getters, so the epoch lookup
+// and the locking discipline live in one place.
+func (ihgs *indexHashedNodesCoordinator) getAllValidatorsKeys(
+	epoch uint32,
+	ownerKey bool,
+	pickList func(nodesConfig *epochNodesConfig) []Validator,
+) ([][]byte, error) {
 	ihgs.mutNodesConfig.RLock()
 	nodesConfig, ok := ihgs.nodesConfig[epoch]
 	ihgs.mutNodesConfig.RUnlock()
@@ -670,11 +695,13 @@ func (ihgs *indexHashedNodesCoordinator) GetAllWaitingValidatorsKeys(epoch uint3
 	nodesConfig.mutNodesMaps.RLock()
 	defer nodesConfig.mutNodesMaps.RUnlock()
 
-	for i := 0; i < len(nodesConfig.waitingList); i++ {
+	list := pickList(nodesConfig)
+	validatorsPubKeys := make([][]byte, 0, len(list))
+	for _, validator := range list {
 		if ownerKey {
-			validatorsPubKeys = append(validatorsPubKeys, nodesConfig.waitingList[i].OwnerAddress())
+			validatorsPubKeys = append(validatorsPubKeys, validator.OwnerAddress())
 		} else {
-			validatorsPubKeys = append(validatorsPubKeys, nodesConfig.waitingList[i].PubKey())
+			validatorsPubKeys = append(validatorsPubKeys, validator.PubKey())
 		}
 	}
 
@@ -719,6 +746,9 @@ func (ihgs *indexHashedNodesCoordinator) SetEpochValidatorsInfo(epoch uint32, va
 		list = append(list, info)
 	}
 
+	ihgs.mutValidatorsInfo.Lock()
+	defer ihgs.mutValidatorsInfo.Unlock()
+
 	// delete old epoch history
 	for vie := range ihgs.validatorsInfo {
 		if vie+2 < epoch {
@@ -730,8 +760,14 @@ func (ihgs *indexHashedNodesCoordinator) SetEpochValidatorsInfo(epoch uint32, va
 	return nil
 }
 
+// getEpochValidatorsInfo returns the list stored for the epoch. The slice is never modified
+// after SetEpochValidatorsInfo stores it, so it is safe to use once the lock is released.
+// A dedicated mutex is used instead of mutNodesConfig because EpochStartPrepare calls this
+// and then SetNodes, which takes mutNodesConfig.
 func (ihgs *indexHashedNodesCoordinator) getEpochValidatorsInfo(epoch uint32) ([]*block.EValidatorInfo, error) {
+	ihgs.mutValidatorsInfo.RLock()
 	info, ok := ihgs.validatorsInfo[epoch]
+	ihgs.mutValidatorsInfo.RUnlock()
 	if !ok {
 		return nil, ErrValidatorListNotFound
 	}
@@ -778,7 +814,7 @@ func (ihgs *indexHashedNodesCoordinator) EpochStartPrepare(metaHdr data.HeaderHa
 		return
 	}
 
-	err = ihgs.SetNodes(resUpdateNodes.Elected, resUpdateNodes.Eligible, newNodesConfig.waitingList, newEpoch)
+	err = ihgs.SetNodes(resUpdateNodes.Elected, resUpdateNodes.Eligible, newNodesConfig.waitingList, newNodesConfig.leavingList, newEpoch)
 	if err != nil {
 		log.Error("set nodes per shard failed", "error", err.Error())
 	}
@@ -816,6 +852,7 @@ func (ihgs *indexHashedNodesCoordinator) SetNodes(
 	elected []Validator,
 	eligible []Validator,
 	waiting []Validator,
+	leaving []Validator,
 	epoch uint32,
 ) error {
 	ihgs.mutNodesConfig.Lock()
@@ -839,6 +876,7 @@ func (ihgs *indexHashedNodesCoordinator) SetNodes(
 	nodesConfig.electedList = elected
 	nodesConfig.eligibleList = eligible
 	nodesConfig.waitingList = waiting
+	nodesConfig.leavingList = leaving
 	nodesConfig.selector, err = ihgs.createSelector(nodesConfig)
 	if err != nil {
 		return err
@@ -892,6 +930,11 @@ func (ihgs *indexHashedNodesCoordinator) IsInterfaceNil() bool {
 	return ihgs == nil
 }
 
+// ElectionLimits returns the minimum number of nodes and the nodes to shuffle that apply to the given epoch
+func (ihgs *indexHashedNodesCoordinator) ElectionLimits(epoch uint32) (uint32, uint32) {
+	return ihgs.shuffler.ElectionLimits(epoch)
+}
+
 // GetOwnPublicKey will return current node public key  for block sign
 func (ihgs *indexHashedNodesCoordinator) GetOwnPublicKey() []byte {
 	return ihgs.selfPubKey
@@ -923,9 +966,23 @@ func (ihgs *indexHashedNodesCoordinator) computeNodesConfigFromList(
 		case string(core.JailedList):
 			log.Debug("adding to leavingList", "pk", validatorInfo.PublicKey)
 			leavingList = append(leavingList, currentValidator)
+		case string(core.ObserverList):
+			// deliberately in no list: an observer does not take part in the election
+		default:
+			log.Debug("validator with unhandled list is not added to any nodes list",
+				"pk", validatorInfo.PublicKey, "list", validatorInfo.List)
 		}
 	}
 
+	// pin the promotion order to peer-trie leaf order, which is the order the input
+	// has always arrived in; this keeps the promoted subset identical to what the
+	// chain computed so far while making it independent of the input order
+	sortByTrieLeafOrder(leavingList)
+
+	// the promotion is all-or-nothing on purpose: a partial promotion can never
+	// reach consensusGroupSize, so the shuffler would still reject the lists with
+	// ErrSmallElectedListSize (its node count is >= consensusGroupSize) and the
+	// epoch config is not built anyway
 	numToStay := ihgs.consensusGroupSize - (len(electedList) + len(eligibleList))
 	if numToStay > 0 {
 		if len(leavingList) >= numToStay {
@@ -939,8 +996,8 @@ func (ihgs *indexHashedNodesCoordinator) computeNodesConfigFromList(
 	sort.Sort(validatorList(electedList))
 	sort.Sort(validatorList(waitingList))
 
-	if len(electedList) == 0 {
-		return nil, fmt.Errorf("%w elected list size is zero. No validators found", ErrListSizeZero)
+	if len(electedList) == 0 && len(eligibleList) == 0 {
+		return nil, fmt.Errorf("%w elected and eligible lists are empty. No validators found", ErrListSizeZero)
 	}
 
 	newNodesConfig := &epochNodesConfig{

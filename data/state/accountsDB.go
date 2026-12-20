@@ -66,12 +66,18 @@ type AccountsDB struct {
 
 	obsoleteDataTrieHashes map[string][][]byte
 
-	lastRootHash         []byte
-	dataTries            TriesHolder
-	entries              []JournalAccountEntry
-	mutOp                sync.RWMutex
+	lastRootHash []byte
+	dataTries    TriesHolder
+	entries      []JournalAccountEntry
+	mutOp        sync.RWMutex
+	// mutPrune keeps PruneTrie from removing trie nodes while a historical-root proof
+	// walks them, without that walk holding mutOp. Order: mutPrune before mutOp.
+	mutPrune sync.RWMutex
+	// numProofWalks counts the historical-root proofs in flight (maxHistoricalProofWalks).
+	numProofWalks        atomic.Int32
 	processingMode       core.NodeProcessingMode
 	numCheckpoints       uint32
+	mutCheckpoints       sync.Mutex
 	loadCodeMeasurements *loadingMeasurements
 }
 
@@ -646,6 +652,63 @@ func (adb *AccountsDB) getAccount(address []byte) (AccountHandler, error) {
 	return acnt, nil
 }
 
+// GetAccountCodeHash returns the code hash of an existing account, nil for an account without
+// code. It reads only the account, under mutOp and without loading its data trie, so it leaves
+// the data tries tracked for the next Commit untouched. It is meant for readers outside block
+// processing (KLC-3001).
+func (adb *AccountsDB) GetAccountCodeHash(address []byte) ([]byte, error) {
+	adb.mutOp.Lock()
+	defer adb.mutOp.Unlock()
+
+	userAccount, err := adb.getUserAccountForCodeRead(address)
+	if err != nil || userAccount == nil {
+		return nil, err
+	}
+
+	return userAccount.GetCodeHash(), nil
+}
+
+// GetAccountCode returns the code of an existing account, nil for an account without code,
+// and an error when the account's code hash points to code that cannot be read or decoded.
+// Like GetAccountCodeHash it does not load the account's data trie, and it reads the account
+// and its code under one hold of mutOp, so RecreateTrie cannot swap the main trie between the
+// two reads. The read is not counted in the code-load measurements, which report the block
+// path's code loads. It is meant for readers outside block processing (KLC-3001).
+func (adb *AccountsDB) GetAccountCode(address []byte) ([]byte, error) {
+	adb.mutOp.Lock()
+	defer adb.mutOp.Unlock()
+
+	userAccount, err := adb.getUserAccountForCodeRead(address)
+	if err != nil || userAccount == nil {
+		return nil, err
+	}
+
+	return adb.readCodeOrError(userAccount.GetCodeHash())
+}
+
+// getUserAccountForCodeRead returns the user account at address without loading its data
+// trie, or nil for an account that is not a user account. Called with mutOp held.
+func (adb *AccountsDB) getUserAccountForCodeRead(address []byte) (UserAccountHandler, error) {
+	if len(address) == 0 {
+		return nil, fmt.Errorf("%w in GetAccountCode", common.ErrNilAddress)
+	}
+
+	acnt, err := adb.getAccount(address)
+	if err != nil {
+		return nil, err
+	}
+	if check.IfNil(acnt) {
+		return nil, common.ErrAccNotFound
+	}
+
+	userAccount, ok := acnt.(UserAccountHandler)
+	if !ok {
+		return nil, nil
+	}
+
+	return userAccount, nil
+}
+
 // GetExistingAccount returns an existing account if exists or nil if missing
 func (adb *AccountsDB) GetExistingAccount(address []byte) (AccountHandler, error) {
 	adb.mutOp.Lock()
@@ -849,6 +912,26 @@ func (adb *AccountsDB) recreateTrie(rootHash []byte) error {
 	return nil
 }
 
+// IsRootHashAvailable returns true if the root node of the given root hash is found in the main storer or in a
+// snapshot. Only the root node is checked, the working trie is not replaced and nothing is written
+func (adb *AccountsDB) IsRootHashAvailable(rootHash []byte) bool {
+	adb.mutOp.Lock()
+	defer adb.mutOp.Unlock()
+
+	recreatedTrie, err := adb.mainTrie.RecreateFromMainDb(rootHash)
+	if err == nil && !check.IfNil(recreatedTrie) {
+		return true
+	}
+
+	snapshot := adb.mainTrie.GetStorageManager().GetSnapshotThatContainsHash(rootHash)
+	if check.IfNil(snapshot) {
+		return false
+	}
+	snapshot.DecreaseNumReferences()
+
+	return true
+}
+
 // RecreateAllTries recreates all the tries from the accounts DB
 func (adb *AccountsDB) RecreateAllTries(rootHash []byte, ctx context.Context) (map[string]data.Trie, error) {
 	// Recreated before the walk starts, so a failure here cannot abandon a running producer.
@@ -902,8 +985,11 @@ func (adb *AccountsDB) journalize(entry JournalAccountEntry) {
 	log.Trace("accountsDB.Journalize", "new length", len(adb.entries))
 }
 
-// PruneTrie removes old values from the trie database
+// PruneTrie removes old values from the trie database. It waits for historical-root proof
+// walks already in flight (mutPrune), then takes mutOp.
 func (adb *AccountsDB) PruneTrie(rootHash []byte, identifier data.TriePruningIdentifier) {
+	adb.mutPrune.Lock()
+	defer adb.mutPrune.Unlock()
 	adb.mutOp.Lock()
 	defer adb.mutOp.Unlock()
 
@@ -939,7 +1025,7 @@ func (adb *AccountsDB) SnapshotState(rootHash []byte, ctx context.Context) {
 
 		// Recording a checkpoint that was never completed would overstate the persisted count.
 		if errSnapshot == nil {
-			adb.increaseNumCheckpoints()
+			adb.increaseNumCheckpoints(trieStorageManager)
 		}
 
 		stats.SnapshotFinished()
@@ -1004,7 +1090,7 @@ func (adb *AccountsDB) SetStateCheckpoint(rootHash []byte, ctx context.Context) 
 
 		// Recording a checkpoint that was never completed would overstate the persisted count.
 		if errCheckpoint == nil {
-			adb.increaseNumCheckpoints()
+			adb.increaseNumCheckpoints(trieStorageManager)
 		}
 
 		stats.SnapshotFinished()
@@ -1015,12 +1101,13 @@ func (adb *AccountsDB) SetStateCheckpoint(rootHash []byte, ctx context.Context) 
 	}
 }
 
-func (adb *AccountsDB) increaseNumCheckpoints() {
-	trieStorageManager := adb.mainTrie.GetStorageManager()
+func (adb *AccountsDB) increaseNumCheckpoints(trieStorageManager data.StorageManager) {
 	time.Sleep(time.Duration(trieStorageManager.GetSnapshotDbBatchDelay()) * time.Second)
-	atomic.AddUint32(&adb.numCheckpoints, 1)
 
-	numCheckpoints := atomic.LoadUint32(&adb.numCheckpoints)
+	adb.mutCheckpoints.Lock()
+	defer adb.mutCheckpoints.Unlock()
+
+	numCheckpoints := atomic.AddUint32(&adb.numCheckpoints, 1)
 	numCheckpointsVal := make([]byte, 4)
 	binary.BigEndian.PutUint32(numCheckpointsVal, numCheckpoints)
 
@@ -1050,29 +1137,45 @@ func (adb *AccountsDB) GetNumCheckpoints() uint32 {
 
 // GetCode returns the code for the given account
 func (adb *AccountsDB) GetCode(codeHash []byte) []byte {
-	if len(codeHash) == 0 {
-		return nil
+	startTime := time.Now()
+	code := adb.readCode(codeHash)
+	if len(codeHash) > 0 {
+		adb.loadCodeMeasurements.addMeasurement(len(code), time.Since(startTime))
 	}
 
-	var codeEntry CodeEntry
+	return code
+}
 
-	startTime := time.Now()
-	defer func() {
-		duration := time.Since(startTime)
-		adb.loadCodeMeasurements.addMeasurement(len(codeEntry.Code), duration)
-	}()
+// readCode reads the code stored under codeHash without recording a code-load measurement,
+// and returns nil when it cannot be read; callers that must not race RecreateTrie hold mutOp
+func (adb *AccountsDB) readCode(codeHash []byte) []byte {
+	code, _ := adb.readCodeOrError(codeHash)
+	return code
+}
+
+// readCodeOrError is readCode that reports why a non-empty code hash yields no code: a trie
+// read error, a missing code entry or an undecodable one. An empty code hash is no code and
+// no error.
+func (adb *AccountsDB) readCodeOrError(codeHash []byte) ([]byte, error) {
+	if len(codeHash) == 0 {
+		return nil, nil
+	}
 
 	val, err := adb.mainTrie.Get(codeHash)
 	if err != nil {
-		return nil
+		return nil, err
+	}
+	if len(val) == 0 {
+		return nil, ErrCodeEntryNotFound
 	}
 
+	var codeEntry CodeEntry
 	err = adb.marshalizer.Unmarshal(&codeEntry, val)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("cannot decode the code entry: %w", err)
 	}
 
-	return codeEntry.Code
+	return codeEntry.Code, nil
 }
 
 // IsInterfaceNil returns true if there is no value under the interface

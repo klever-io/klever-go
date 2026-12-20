@@ -16,6 +16,7 @@ import (
 	"github.com/klever-io/klever-go/config"
 	"github.com/klever-io/klever-go/data/api"
 	"github.com/klever-io/klever-go/data/transaction"
+	indexerData "github.com/klever-io/klever-go/indexer/data"
 	apiErrors "github.com/klever-io/klever-go/network/api/errors"
 	"github.com/klever-io/klever-go/network/api/middleware"
 	"github.com/klever-io/klever-go/network/api/mock"
@@ -86,9 +87,12 @@ func getRoutesConfig() config.APIRoutesConfig {
 			"transaction": {
 				Routes: []config.RouteConfig{
 					{Name: "/send", Open: true},
+					{Name: "/decode", Open: true},
 					{Name: "/broadcast", Open: true},
 					{Name: "/:txhash", Open: true},
 					{Name: "/estimate-fee", Open: true},
+					{Name: "/pool", Open: true},
+					{Name: "/simulate", Open: true},
 				},
 			},
 		},
@@ -608,4 +612,244 @@ func TestBroadcastTX_BulkTransactions_SendBulkTransactionsError(t *testing.T) {
 	assert.True(t, strings.Contains(response.Error, apiErrors.ErrValidation.Error()))
 	assert.True(t, strings.Contains(response.Error, expectedError.Error()))
 	assert.Nil(t, response.Data)
+}
+
+func TestTXMemPool_InvalidPaginationShouldReturnBadRequest(t *testing.T) {
+	t.Parallel()
+
+	for _, query := range []string{"page=abc", "pageSize=abc"} {
+		ws := startNodeServer(&mock.Facade{})
+
+		req, _ := http.NewRequest("GET", "/transaction/pool?"+query, nil)
+		resp := httptest.NewRecorder()
+		ws.ServeHTTP(resp, req)
+
+		response := shared.GenericAPIResponse{}
+		loadResponse(resp.Body, &response)
+
+		assert.Equal(t, http.StatusBadRequest, resp.Code, query)
+		assert.Equal(t, shared.ReturnCodeRequestError, response.Code, query)
+		assert.True(t, strings.Contains(response.Error, apiErrors.ErrValidation.Error()), query)
+	}
+}
+
+func TestTXMemPool_ValidPaginationShouldWork(t *testing.T) {
+	t.Parallel()
+
+	ws := startNodeServer(&mock.Facade{})
+
+	req, _ := http.NewRequest("GET", "/transaction/pool?page=1&pageSize=10", nil)
+	resp := httptest.NewRecorder()
+	ws.ServeHTTP(resp, req)
+
+	assert.Equal(t, http.StatusOK, resp.Code)
+}
+
+func TestSendTX_EmptyObjectBodyShouldReturnBadRequest(t *testing.T) {
+	t.Parallel()
+
+	facade := mock.Facade{
+		CreateTransactionHandler: func(txType uint32, base *transaction.TXBaseInfo, contracts []json.RawMessage, skipValidate bool) (*transaction.Transaction, []byte, error) {
+			require.Fail(t, "CreateTransaction must not be called for a body without transaction fields")
+			return nil, nil, nil
+		},
+	}
+
+	ws := startNodeServer(&facade)
+
+	req, _ := http.NewRequest("POST", "/transaction/send", strings.NewReader(`{}`))
+	resp := httptest.NewRecorder()
+	ws.ServeHTTP(resp, req)
+
+	response := shared.GenericAPIResponse{}
+	loadResponse(resp.Body, &response)
+
+	assert.Equal(t, http.StatusBadRequest, resp.Code)
+	assert.Equal(t, shared.ReturnCodeRequestError, response.Code)
+	assert.True(t, strings.Contains(response.Error, apiErrors.ErrValidation.Error()))
+	assert.True(t, strings.Contains(response.Error, apiErrors.ErrInvalidJSONRequest.Error()))
+	assert.Nil(t, response.Data)
+}
+
+func TestSimulateTransaction_EmptyObjectBodyShouldReturnBadRequest(t *testing.T) {
+	t.Parallel()
+
+	facade := mock.Facade{
+		CreateTransactionHandler: func(txType uint32, base *transaction.TXBaseInfo, contracts []json.RawMessage, skipValidate bool) (*transaction.Transaction, []byte, error) {
+			require.Fail(t, "CreateTransaction must not be called for a body without transaction fields")
+			return nil, nil, nil
+		},
+	}
+
+	ws := startNodeServer(&facade)
+
+	req, _ := http.NewRequest("POST", "/transaction/simulate", strings.NewReader(`{}`))
+	resp := httptest.NewRecorder()
+	ws.ServeHTTP(resp, req)
+
+	response := shared.GenericAPIResponse{}
+	loadResponse(resp.Body, &response)
+
+	assert.Equal(t, http.StatusBadRequest, resp.Code)
+	assert.Equal(t, shared.ReturnCodeRequestError, response.Code)
+	assert.True(t, strings.Contains(response.Error, apiErrors.ErrValidation.Error()))
+	assert.True(t, strings.Contains(response.Error, apiErrors.ErrInvalidJSONRequest.Error()))
+	assert.Nil(t, response.Data)
+}
+
+func TestSendTX_MalformedJSONShouldReturnBadRequest(t *testing.T) {
+	t.Parallel()
+
+	facade := mock.Facade{
+		CreateTransactionHandler: func(txType uint32, base *transaction.TXBaseInfo, contracts []json.RawMessage, skipValidate bool) (*transaction.Transaction, []byte, error) {
+			require.Fail(t, "CreateTransaction must not be called for a malformed body")
+			return nil, nil, nil
+		},
+	}
+
+	ws := startNodeServer(&facade)
+
+	req, _ := http.NewRequest("POST", "/transaction/send", strings.NewReader("invalid json"))
+	resp := httptest.NewRecorder()
+	ws.ServeHTTP(resp, req)
+
+	response := shared.GenericAPIResponse{}
+	loadResponse(resp.Body, &response)
+
+	assert.Equal(t, http.StatusBadRequest, resp.Code)
+	assert.Equal(t, shared.ReturnCodeRequestError, response.Code)
+	assert.True(t, strings.Contains(response.Error, apiErrors.ErrValidation.Error()))
+	assert.Nil(t, response.Data)
+}
+
+func TestSimulateTransaction_MalformedJSONShouldReturnBadRequest(t *testing.T) {
+	t.Parallel()
+
+	facade := mock.Facade{
+		CreateTransactionHandler: func(txType uint32, base *transaction.TXBaseInfo, contracts []json.RawMessage, skipValidate bool) (*transaction.Transaction, []byte, error) {
+			require.Fail(t, "CreateTransaction must not be called for a malformed body")
+			return nil, nil, nil
+		},
+	}
+
+	ws := startNodeServer(&facade)
+
+	req, _ := http.NewRequest("POST", "/transaction/simulate", strings.NewReader("invalid json"))
+	resp := httptest.NewRecorder()
+	ws.ServeHTTP(resp, req)
+
+	response := shared.GenericAPIResponse{}
+	loadResponse(resp.Body, &response)
+
+	assert.Equal(t, http.StatusBadRequest, resp.Code)
+	assert.Equal(t, shared.ReturnCodeRequestError, response.Code)
+	assert.True(t, strings.Contains(response.Error, apiErrors.ErrValidation.Error()))
+	assert.Nil(t, response.Data)
+}
+
+func TestSendTX_CreateTransactionErrorShouldReturnBadRequestWithData(t *testing.T) {
+	t.Parallel()
+
+	facade := mock.Facade{
+		CreateTransactionHandler: func(txType uint32, base *transaction.TXBaseInfo, contracts []json.RawMessage, skipValidate bool) (*transaction.Transaction, []byte, error) {
+			return nil, nil, errors.New("create failed")
+		},
+	}
+
+	ws := startNodeServer(&facade)
+
+	req, _ := http.NewRequest("POST", "/transaction/send", strings.NewReader(`{"type":0,"sender":"klv1sender"}`))
+	resp := httptest.NewRecorder()
+	ws.ServeHTTP(resp, req)
+
+	assert.Equal(t, http.StatusBadRequest, resp.Code)
+	assert.JSONEq(t,
+		`{"data":{"result":null,"txHash":""},"error":"validation error: create failed","code":"bad_request"}`,
+		resp.Body.String(),
+	)
+}
+
+func TestDecodeTX_MalformedJSONShouldReturnBadRequest(t *testing.T) {
+	t.Parallel()
+
+	facade := mock.Facade{
+		DecodeTransactionHandler: func(tx *transaction.Transaction) (*indexerData.Transaction, error) {
+			require.Fail(t, "DecodeTransaction must not be called for a malformed body")
+			return nil, nil
+		},
+	}
+
+	ws := startNodeServer(&facade)
+
+	req, _ := http.NewRequest("POST", "/transaction/decode", strings.NewReader("invalid json"))
+	resp := httptest.NewRecorder()
+	ws.ServeHTTP(resp, req)
+
+	response := shared.GenericAPIResponse{}
+	loadResponse(resp.Body, &response)
+
+	assert.Equal(t, http.StatusBadRequest, resp.Code)
+	assert.Equal(t, shared.ReturnCodeRequestError, response.Code)
+	assert.True(t, strings.HasPrefix(response.Error, apiErrors.ErrValidation.Error()+": "))
+	assert.Nil(t, response.Data)
+}
+
+func TestDecodeTX_DecodeErrorShouldReturnBadRequest(t *testing.T) {
+	t.Parallel()
+
+	facade := mock.Facade{
+		DecodeTransactionHandler: func(tx *transaction.Transaction) (*indexerData.Transaction, error) {
+			return nil, errors.New("decode failed")
+		},
+	}
+
+	ws := startNodeServer(&facade)
+
+	req, _ := http.NewRequest("POST", "/transaction/decode", strings.NewReader(`{}`))
+	resp := httptest.NewRecorder()
+	ws.ServeHTTP(resp, req)
+
+	assert.Equal(t, http.StatusBadRequest, resp.Code)
+	assert.JSONEq(t,
+		`{"data":null,"error":"validation error: decode failed","code":"bad_request"}`,
+		resp.Body.String(),
+	)
+}
+
+// The router never matches /transaction/ with an empty :txhash, so the handler is called directly.
+func TestGetTransaction_EmptyHashShouldReturnBadRequest(t *testing.T) {
+	t.Parallel()
+
+	resp := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(resp)
+	c.Request, _ = http.NewRequest("GET", "/transaction/", nil)
+	c.Set("facade", &mock.Facade{})
+
+	tr.GetTransaction(c)
+
+	assert.Equal(t, http.StatusBadRequest, resp.Code)
+	assert.JSONEq(t,
+		`{"data":null,"error":"validation error: `+apiErrors.ErrValidationEmptyTxHash.Error()+`","code":"bad_request"}`,
+		resp.Body.String(),
+	)
+}
+
+func TestGetTransaction_InvalidWithResultsShouldReturnBadRequest(t *testing.T) {
+	t.Parallel()
+
+	facade := mock.Facade{
+		GetTransactionHandler: func(hash string, withResults bool) (*api.Transaction, error) {
+			require.Fail(t, "GetTransaction must not be called with an invalid withResults")
+			return nil, nil
+		},
+	}
+
+	ws := startNodeServer(&facade)
+
+	req, _ := http.NewRequest("GET", "/transaction/hash?withResults=notabool", nil)
+	resp := httptest.NewRecorder()
+	ws.ServeHTTP(resp, req)
+
+	assert.Equal(t, http.StatusBadRequest, resp.Code)
+	assert.JSONEq(t, `{"data":null,"error":"validation error","code":"bad_request"}`, resp.Body.String())
 }

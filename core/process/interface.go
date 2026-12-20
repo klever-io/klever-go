@@ -191,7 +191,7 @@ type TopicHandler interface {
 // InterceptorThrottler can monitor the number of the currently running interceptor go routines
 type InterceptorThrottler interface {
 	CanProcess() bool
-	StartProcessing()
+	TryStartProcessing() bool
 	EndProcessing()
 	IsInterfaceNil() bool
 }
@@ -254,6 +254,7 @@ type RequestHandler interface {
 	SetNumPeersToQuery(key string, intra int, cross int) error
 	GetNumPeersToQuery(key string) (int, int, error)
 	ResetRequests()
+	RemoveHeaderRequests(nonce uint64, hash []byte)
 	IsInterfaceNil() bool
 }
 
@@ -265,6 +266,7 @@ type BlockProcessor interface {
 	RevertStateToSnapshot(header data.HeaderHandler)
 	PruneStateOnRollback(currHeader data.HeaderHandler, prevHeader data.HeaderHandler)
 	RevertStateToBlock(header data.HeaderHandler) error
+	CheckStateAvailable(header data.HeaderHandler) error
 	CreateNewHeader(slot uint64, nonce uint64) data.HeaderHandler
 	RestoreBlockIntoPools(header data.HeaderHandler) error
 	CreateBlock(initialHdr data.HeaderHandler, haveTime func() bool) (data.HeaderHandler, error)
@@ -286,8 +288,9 @@ type Bootstrapper interface {
 	Close() error
 	AddSyncStateListener(func(isSyncing bool))
 	GetNodeState() core.NodeState
-	LoadStorage()
+	LoadStorage() error
 	LoadSyncUntil(syncUntil uint32)
+	ReachedSyncUntil(header data.HeaderHandler) bool
 	LoadStopNodeChannel(chanStopNodeProcess chan endProcess.ArgEndProcess)
 	StartSyncingBlocks()
 	SetStatusHandler(handler core.AppStatusHandler) error
@@ -353,6 +356,11 @@ type TxValidatorHandler interface {
 	Signature() [][]byte
 }
 
+// PermissionOperationValidator tells whether a transaction's contracts are allowed by a permission's operations
+type PermissionOperationValidator interface {
+	ValidatePermissionOperation(operations []byte) error
+}
+
 // TxVersionCheckerHandler defines the functionality that is needed for a TxVersionChecker to validate transaction version
 type TxVersionCheckerHandler interface {
 	CheckTxVersion(tx *transaction.Transaction) error
@@ -362,6 +370,7 @@ type TxVersionCheckerHandler interface {
 // BootStorer is the interface needed by bootstrapper to read/write data in storage
 type BootStorer interface {
 	SaveLastSlot(slot int64) error
+	RaiseHighestFinalBlockNonce(slot int64, nonce uint64, headerHash []byte) error
 	Put(slot int64, bootData *bootstrapStorage.BootstrapData) error
 	Get(slot int64) (*bootstrapStorage.BootstrapData, error)
 	GetHighestSlot() int64
@@ -383,7 +392,6 @@ type EpochBootstrapper interface {
 
 // TransactionProcessor is the main interface for transaction execution engine
 type TransactionProcessor interface {
-	SetProposalController(controller kapps.ActiveProposalController) error
 	PreProcessTransaction(tx *transaction.Transaction) (state.UserAccountHandler, []byte, error)
 	ProcessTransaction(block *block.Block, txHash []byte, tx *transaction.Transaction) error
 	ProcessBandwidthFee(txHash []byte, tx *transaction.Transaction, ownerAcc state.UserAccountHandler) (int64, error)
@@ -456,6 +464,7 @@ type TransactionCoordinator interface {
 	ProcessBlockTransactions(blk *block.Block, haveTime func() time.Duration, isImportDB bool) (data.ProcessResults, error)
 	GetAllCurrentUsedTxs() map[string]data.TransactionHandler
 	GetAllCurrentLogs() []*data.LogData
+	SaveLogsToStorage() error
 
 	RestoreBlockDataFromStorage(body *block.Block) (int, error)
 	RemoveBlockDataFromPool(body *block.Block) error
@@ -494,6 +503,7 @@ type EconomicsDataHandler interface {
 	LeaderPercentage() float64
 	MaxGasLimitPerBlock() uint64
 	MaxGasLimitPerTX() uint64
+	IsProposalControllerSet() bool
 	IsInterfaceNil() bool
 }
 
@@ -621,6 +631,7 @@ type SmartContractProcessor interface {
 	LastBlock() data.HeaderHandler
 	SetVMExecutionMode(mode vmcommon.ExecutionMode)
 	GetVMExecutionMode() vmcommon.ExecutionMode
+	DiscardTxOutput(txHash []byte)
 	IsInterfaceNil() bool
 }
 
@@ -651,14 +662,13 @@ type BlockChainHookHandler interface {
 	GetAllState(_ []byte) (map[string][]byte, error)
 	GetKDAToken(address []byte, tokenID []byte, nonce uint64) (*kapps.KDAData, *kapps.UserKDA, error)
 	GetSFTMeta(tokenID []byte, nonce uint64) (*kapps.MetaV2, error)
+	CountContractAccountRead() error
 	SetCurrentHeader(hdr data.HeaderHandler)
 	SaveCompiledCode(codeHash []byte, code []byte)
 	GetCompiledCode(codeHash []byte) (bool, []byte)
 	IsPayable(sndAddress []byte, recvAddress []byte) (bool, error)
 	DeleteCompiledCode(codeHash []byte)
 	ClearCompiledCodes()
-	GetSnapshot() int
-	RevertToSnapshot(snapshot int) error
 	ExecuteSmartContractCallOnOtherVM(input *vmcommon.ContractCallInput) (*vmcommon.VMOutput, error)
 	TransferValueOnly(destination []byte, sender []byte, value *big.Int) error
 	KDATransfer(sender []byte, tc *transaction.TransferContract) error
@@ -719,6 +729,9 @@ type TransactionLogProcessor interface {
 	GetAllCurrentLogs() []*data.LogData
 	GetLog(txHash []byte) (data.LogHandler, error)
 	SaveLog(txHash []byte, acntSender []byte, tc data.SmartContractHandler, contractID int, vmLogs []*vmcommon.LogEntry) error
+	SaveLogsToStorage() error
+	RemoveLog(txHash []byte)
+	RemoveStoredLogs(txHashes [][]byte, epoch uint32) error
 	Clean()
 	IsInterfaceNil() bool
 }

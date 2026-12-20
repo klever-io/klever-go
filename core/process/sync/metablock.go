@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"errors"
 
 	"github.com/klever-io/klever-go/common"
 	"github.com/klever-io/klever-go/core"
@@ -93,16 +94,22 @@ func NewMetaBootstrap(arguments ArgMetaBootstrapper) (*MetaBootstrap, error) {
 }
 
 // LoadStorage method will load the storage
-func (boot *MetaBootstrap) LoadStorage() {
+func (boot *MetaBootstrap) LoadStorage() error {
 	// when a node starts it first tries to bootstrap from storage, if there already exist a database saved
-	errNotCritical := boot.storageBootstrapper.LoadFromStorage()
-	if errNotCritical != nil {
-		log.Debug("syncFromStorer", "error", errNotCritical.Error())
-	} else {
-		numTxs, _ := updateMetricsFromStorage(boot.store, boot.uint64Converter, boot.marshalizer, boot.statusHandler, boot.storageBootstrapper.GetHighestBlockNonce())
-		boot.blockProcessor.SetNumProcessedObj(numTxs)
-		boot.setLastEpochStartSlot()
+	err := boot.storageBootstrapper.LoadFromStorage()
+	if errors.Is(err, process.ErrCannotFallBackToGenesis) {
+		return err
 	}
+	if err != nil {
+		log.Debug("syncFromStorer", "error", err.Error())
+		return nil
+	}
+
+	numTxs, _ := updateMetricsFromStorage(boot.store, boot.uint64Converter, boot.marshalizer, boot.statusHandler, boot.storageBootstrapper.GetHighestBlockNonce())
+	boot.blockProcessor.SetNumProcessedObj(numTxs)
+	boot.setLastEpochStartSlot()
+
+	return nil
 }
 
 func (boot *MetaBootstrap) LoadSyncUntil(syncUntil uint32) {

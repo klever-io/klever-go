@@ -1,13 +1,19 @@
 package sharding
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
+	"sync"
 	"testing"
 
+	"github.com/klever-io/klever-go/config"
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/crypto/hashing/sha256"
 	"github.com/klever-io/klever-go/data/block"
+	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/sharding/mock"
 	"github.com/klever-io/klever-go/tools/check"
 	"github.com/stretchr/testify/assert"
@@ -54,6 +60,7 @@ func createArguments() ArgNodesCoordinator {
 	shufflerArgs := &NodesShufflerArgs{
 		Nodes:                10,
 		MaxNodesEnableConfig: nil,
+		ForkController:       &forkControllerStub{},
 	}
 	nodeShuffler, _ := NewHashValidatorsShuffler(shufflerArgs)
 
@@ -179,6 +186,7 @@ func TestNodesCoordinator_NewNodesCoordinatorTooFewNodesShouldErr(t *testing.T) 
 	shufflerArgs := &NodesShufflerArgs{
 		Nodes:                10,
 		MaxNodesEnableConfig: nil,
+		ForkController:       &forkControllerStub{},
 	}
 	nodeShuffler, err := NewHashValidatorsShuffler(shufflerArgs)
 	require.Nil(t, err)
@@ -225,6 +233,7 @@ func TestNodesCoordinator_ComputeValidatorsGroup1ValidatorShouldReturnSame(t *te
 	shufflerArgs := &NodesShufflerArgs{
 		Nodes:                10,
 		MaxNodesEnableConfig: nil,
+		ForkController:       &forkControllerStub{},
 	}
 	nodeShuffler, err := NewHashValidatorsShuffler(shufflerArgs)
 	require.Nil(t, err)
@@ -260,6 +269,7 @@ func TestNodesCoordinator_ComputeValidatorsGroup25of400(t *testing.T) {
 	shufflerArgs := &NodesShufflerArgs{
 		Nodes:                nodes,
 		MaxNodesEnableConfig: nil,
+		ForkController:       &forkControllerStub{},
 	}
 	nodeShuffler, err := NewHashValidatorsShuffler(shufflerArgs)
 	require.Nil(t, err)
@@ -295,6 +305,7 @@ func TestNodesCoordinator_ComputeValidatorsGroupBiggerThanElected(t *testing.T) 
 	shufflerArgs := &NodesShufflerArgs{
 		Nodes:                nodes,
 		MaxNodesEnableConfig: nil,
+		ForkController:       &forkControllerStub{},
 	}
 	nodeShuffler, err := NewHashValidatorsShuffler(shufflerArgs)
 	require.Nil(t, err)
@@ -362,6 +373,7 @@ func TestIndexHashedNodesCoordinator_GetValidatorWithPublicKeyShouldWork(t *test
 	shufflerArgs := &NodesShufflerArgs{
 		Nodes:                10,
 		MaxNodesEnableConfig: nil,
+		ForkController:       &forkControllerStub{},
 	}
 	nodeShuffler, err := NewHashValidatorsShuffler(shufflerArgs)
 	require.Nil(t, err)
@@ -422,6 +434,63 @@ func TestNewNodesCoordinator_EpochStart(t *testing.T) {
 	require.NotNil(t, validators)
 }
 
+// The epoch-start notifier goroutine reads validatorsInfo through EpochStartPrepare
+// while block processing writes it through SetEpochValidatorsInfo. Run with -race.
+func TestNodesCoordinator_SetEpochValidatorsInfoConcurrentWithEpochStartPrepare(t *testing.T) {
+	t.Parallel()
+
+	ihgs, err := NewNodesCoordinator(createArguments())
+	require.Nil(t, err)
+
+	validatorsInfo := make([]*state.ValidatorInfo, 0)
+	for i := uint32(0); i < 4; i++ {
+		pk := []byte(fmt.Sprintf("pk%d_elected", i))
+		validatorsInfo = append(validatorsInfo, &state.ValidatorInfo{
+			OwnerAddress: pk,
+			PublicKey:    pk,
+			List:         string(core.ElectedList),
+			Index:        i,
+		})
+	}
+
+	const numEpochs = uint32(200)
+	errs := make([]error, numEpochs+1)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for epoch := uint32(1); epoch <= numEpochs; epoch++ {
+			errs[epoch] = ihgs.SetEpochValidatorsInfo(epoch, validatorsInfo)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for epoch := uint32(1); epoch <= numEpochs; epoch++ {
+			ihgs.EpochStartPrepare(&block.Block{
+				Header: &block.BlockHeader{
+					PrevRandSeed: []byte("rand seed"),
+					IsEpochStart: true,
+					Epoch:        epoch,
+				},
+			})
+		}
+	}()
+	wg.Wait()
+
+	for _, err := range errs {
+		require.Nil(t, err)
+	}
+
+	// only the last three epochs are kept
+	ihgs.mutValidatorsInfo.RLock()
+	defer ihgs.mutValidatorsInfo.RUnlock()
+	require.Len(t, ihgs.validatorsInfo, 3)
+	for epoch := numEpochs - 2; epoch <= numEpochs; epoch++ {
+		require.Len(t, ihgs.validatorsInfo[epoch], len(validatorsInfo))
+	}
+}
+
 func TestNodesCoordinator_EpochStart_ElectedSortedAscendingByIndex(t *testing.T) {
 	t.Parallel()
 
@@ -437,6 +506,7 @@ func TestNodesCoordinator_EpochStart_ElectedSortedAscendingByIndex(t *testing.T)
 	shufflerArgs := &NodesShufflerArgs{
 		Nodes:                2,
 		MaxNodesEnableConfig: nil,
+		ForkController:       &forkControllerStub{},
 	}
 	nodeShuffler, err := NewHashValidatorsShuffler(shufflerArgs)
 	require.Nil(t, err)
@@ -558,74 +628,29 @@ func TestNodesCoordinator_computeNodesConfigFromList_NoValidators(t *testing.T) 
 	assert.True(t, errors.Is(err, ErrListSizeZero))
 }
 
-func TestNodesCoordinator_allValidatorsInfo_EpochNodesConfigDoesNotExist(t *testing.T) {
+func TestNodesCoordinator_GetAllValidatorsKeys_EpochNodesConfigDoesNotExist(t *testing.T) {
 	t.Parallel()
 
-	electedList := createDummyNodesList(6, "elected")
-	eligibleList := createDummyNodesList(0, "eligible")
-
-	shufflerArgs := &NodesShufflerArgs{
-		Nodes:                5,
-		MaxNodesEnableConfig: nil,
-	}
-	nodeShuffler, err := NewHashValidatorsShuffler(shufflerArgs)
+	ihgs, err := NewNodesCoordinator(createArguments())
 	require.Nil(t, err)
 
-	epochStartSubscriber := &mock.EpochStartNotifierStub{}
-	bootStorer := mock.NewStorerMock()
-
-	arguments := ArgNodesCoordinator{
-		ConsensusGroupSize:  5,
-		Marshalizer:         &mock.MarshalizerMock{},
-		Hasher:              &mock.HasherMock{},
-		Shuffler:            nodeShuffler,
-		EpochStartNotifier:  epochStartSubscriber,
-		BootStorer:          bootStorer,
-		ElectedNodes:        electedList,
-		EligibleNodes:       eligibleList,
-		SelfPublicKey:       []byte("test"),
-		ConsensusGroupCache: &mock.NodesCoordinatorCacheMock{},
+	missingEpoch := uint32(1)
+	getters := map[string]func(epoch uint32, ownerKey bool) ([][]byte, error){
+		"elected":  ihgs.GetAllElectedValidatorsKeys,
+		"eligible": ihgs.GetAllEligibleValidatorsKeys,
+		"waiting":  ihgs.GetAllWaitingValidatorsKeys,
 	}
 
-	ihgs, err := NewNodesCoordinator(arguments)
-	require.Nil(t, err)
+	for name, getter := range getters {
+		for _, ownerKey := range []bool{false, true} {
+			keys, err := getter(missingEpoch, ownerKey)
+			require.Nil(t, keys, name)
+			require.True(t, errors.Is(err, ErrEpochNodesConfigDoesNotExist), name)
+		}
 
-	ihgs.currentEpoch.Store(1)
-}
-
-func TestNodesCoordinator_allValidatorsInfo_KeepLeavingIfNotEnoughValidators(t *testing.T) {
-	t.Parallel()
-
-	electedList := createDummyNodesList(6, "elected")
-	eligibleList := createDummyNodesList(0, "eligible")
-
-	shufflerArgs := &NodesShufflerArgs{
-		Nodes:                5,
-		MaxNodesEnableConfig: nil,
+		_, err := getter(0, false)
+		require.Nil(t, err, name)
 	}
-	nodeShuffler, err := NewHashValidatorsShuffler(shufflerArgs)
-	require.Nil(t, err)
-
-	epochStartSubscriber := &mock.EpochStartNotifierStub{}
-	bootStorer := mock.NewStorerMock()
-
-	arguments := ArgNodesCoordinator{
-		ConsensusGroupSize:  5,
-		Marshalizer:         &mock.MarshalizerMock{},
-		Hasher:              &mock.HasherMock{},
-		Shuffler:            nodeShuffler,
-		EpochStartNotifier:  epochStartSubscriber,
-		BootStorer:          bootStorer,
-		ElectedNodes:        electedList,
-		EligibleNodes:       eligibleList,
-		SelfPublicKey:       []byte("test"),
-		ConsensusGroupCache: &mock.NodesCoordinatorCacheMock{},
-	}
-
-	ihgs, err := NewNodesCoordinator(arguments)
-	require.Nil(t, err)
-
-	ihgs.nodesConfig[0].leavingList = append(ihgs.nodesConfig[0].leavingList, electedList[0])
 }
 
 func TestNodesCoordinator_computeNodesConfigFromList_NilPk(t *testing.T) {
@@ -659,6 +684,58 @@ func TestNodesCoordinator_computeNodesConfigFromList_NilPk(t *testing.T) {
 	assert.Nil(t, newNodesConfig)
 	assert.NotNil(t, err)
 	assert.Equal(t, ErrNilPubKey, err)
+}
+
+func TestNodesCoordinator_computeNodesConfigFromList_ObserverLeavingAndUnknownAreInNoList(t *testing.T) {
+	t.Parallel()
+
+	arguments := createArguments()
+	arguments.SelfPublicKey = []byte("pk")
+	ihgs, _ := NewNodesCoordinator(arguments)
+
+	newValidatorInfo := func(pk string, list string, index uint32) *block.EValidatorInfo {
+		return &block.EValidatorInfo{
+			OwnerAddress: []byte(pk),
+			PublicKey:    []byte(pk),
+			List:         list,
+			Index:        index,
+			TempRating:   2,
+		}
+	}
+
+	excluded := []*block.EValidatorInfo{
+		newValidatorInfo("pkObserver", string(core.ObserverList), 4),
+		newValidatorInfo("pkLeaving", string(core.LeavingList), 5),
+		newValidatorInfo("pkUnknown", "notAList", 6),
+	}
+	validatorInfos := append([]*block.EValidatorInfo{
+		newValidatorInfo("pkElected", string(core.ElectedList), 1),
+		newValidatorInfo("pkEligible", string(core.EligibleList), 2),
+		newValidatorInfo("pkWaiting", string(core.WaitingList), 3),
+	}, excluded...)
+
+	newNodesConfig, err := ihgs.computeNodesConfigFromList(validatorInfos)
+	require.Nil(t, err)
+
+	require.Len(t, newNodesConfig.electedList, 1)
+	require.Len(t, newNodesConfig.eligibleList, 1)
+	require.Len(t, newNodesConfig.waitingList, 1)
+	require.Empty(t, newNodesConfig.leavingList)
+
+	lists := map[string][]Validator{
+		"elected":  newNodesConfig.electedList,
+		"eligible": newNodesConfig.eligibleList,
+		"waiting":  newNodesConfig.waitingList,
+		"leaving":  newNodesConfig.leavingList,
+	}
+	for name, list := range lists {
+		for _, validator := range list {
+			for _, validatorInfo := range excluded {
+				require.NotEqual(t, validatorInfo.PublicKey, validator.PubKey(),
+					"%s validator must not be in the %s list", validatorInfo.List, name)
+			}
+		}
+	}
 }
 
 func TestNodesCoordinator_computeNodesConfigFromList_Validators(t *testing.T) {
@@ -743,6 +820,283 @@ func TestNodesCoordinator_computeNodesConfigFromList_Validators(t *testing.T) {
 	assert.Equal(t, nodeWaiting0.PublicKey, newNodesConfig.waitingList[0].PubKey())
 
 	assert.Equal(t, 0, len(newNodesConfig.leavingList))
+}
+
+func TestNodesCoordinator_computeNodesConfigFromList_JailedGoToLeavingList(t *testing.T) {
+	t.Parallel()
+
+	arguments := createArguments() // ConsensusGroupSize = 4
+	ihgs, err := NewNodesCoordinator(arguments)
+	require.Nil(t, err)
+
+	validatorInfos := []*block.EValidatorInfo{
+		{OwnerAddress: []byte("pk0"), PublicKey: []byte("pk0"), List: string(core.ElectedList), Index: 1},
+		{OwnerAddress: []byte("pk1"), PublicKey: []byte("pk1"), List: string(core.ElectedList), Index: 2},
+		{OwnerAddress: []byte("pk2"), PublicKey: []byte("pk2"), List: string(core.EligibleList), Index: 3},
+		{OwnerAddress: []byte("pk3"), PublicKey: []byte("pk3"), List: string(core.EligibleList), Index: 4},
+		{OwnerAddress: []byte("jailed0"), PublicKey: []byte("jailed0"), List: string(core.JailedList), Index: 5},
+		{OwnerAddress: []byte("jailed1"), PublicKey: []byte("jailed1"), List: string(core.JailedList), Index: 6},
+	}
+
+	newNodesConfig, err := ihgs.computeNodesConfigFromList(validatorInfos)
+	require.Nil(t, err)
+
+	// consensus size (4) is covered by elected+eligible, so nothing is promoted
+	require.Equal(t, 2, len(newNodesConfig.leavingList))
+	assert.True(t, containsValidatorWithPubKey(newNodesConfig.leavingList, []byte("jailed0")))
+	assert.True(t, containsValidatorWithPubKey(newNodesConfig.leavingList, []byte("jailed1")))
+	assert.Equal(t, 2, len(newNodesConfig.eligibleList))
+	assert.False(t, containsValidatorWithPubKey(newNodesConfig.eligibleList, []byte("jailed0")))
+}
+
+func TestNodesCoordinator_computeNodesConfigFromList_JailedPromotedWhenConsensusShort(t *testing.T) {
+	t.Parallel()
+
+	arguments := createArguments() // ConsensusGroupSize = 4
+	ihgs, err := NewNodesCoordinator(arguments)
+	require.Nil(t, err)
+
+	validatorInfos := []*block.EValidatorInfo{
+		{OwnerAddress: []byte("pk0"), PublicKey: []byte("pk0"), List: string(core.ElectedList), Index: 1},
+		{OwnerAddress: []byte("pk1"), PublicKey: []byte("pk1"), List: string(core.ElectedList), Index: 2},
+		{OwnerAddress: []byte("pk2"), PublicKey: []byte("pk2"), List: string(core.EligibleList), Index: 3},
+		{OwnerAddress: []byte("jailed0"), PublicKey: []byte("jailed0"), List: string(core.JailedList), Index: 4},
+		{OwnerAddress: []byte("jailed1"), PublicKey: []byte("jailed1"), List: string(core.JailedList), Index: 5},
+	}
+
+	newNodesConfig, err := ihgs.computeNodesConfigFromList(validatorInfos)
+	require.Nil(t, err)
+
+	// numToStay = 4 - 3 = 1: one jailed validator is promoted to eligible and
+	// removed from the leaving list, the remainder stays leaving
+	require.Equal(t, 2, len(newNodesConfig.eligibleList))
+	assert.True(t, containsValidatorWithPubKey(newNodesConfig.eligibleList, []byte("jailed0")))
+	require.Equal(t, 1, len(newNodesConfig.leavingList))
+	assert.True(t, containsValidatorWithPubKey(newNodesConfig.leavingList, []byte("jailed1")))
+}
+
+func containsValidatorWithPubKey(list []Validator, pubKey []byte) bool {
+	for _, v := range list {
+		if bytes.Equal(v.PubKey(), pubKey) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsByteSlice(haystack [][]byte, needle []byte) bool {
+	for _, h := range haystack {
+		if bytes.Equal(h, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+const (
+	testPk0      = "pk0"
+	testPk1      = "pk1"
+	testJailed0  = "jailed0"
+	testJailed1  = "jailed1"
+	testJailedAB = "jailed-ab"
+	testJailedBA = "jailed-ba"
+)
+
+// testValidatorInfo builds a validator info whose owner address and public key are both key
+func testValidatorInfo(key string, list core.PeerType) *block.EValidatorInfo {
+	return &block.EValidatorInfo{OwnerAddress: []byte(key), PublicKey: []byte(key), List: string(list)}
+}
+
+func TestNodesCoordinator_EpochStartPrepare_PromotesTrieOrderedJailedIntoElected(t *testing.T) {
+	t.Parallel()
+
+	shufflerArgs := &NodesShufflerArgs{
+		Nodes:                2,
+		MaxNodesEnableConfig: nil,
+		ForkController:       &forkControllerStub{},
+	}
+	nodeShuffler, err := NewHashValidatorsShuffler(shufflerArgs)
+	require.Nil(t, err)
+
+	arguments := ArgNodesCoordinator{
+		ConsensusGroupSize:  2,
+		Marshalizer:         &mock.MarshalizerMock{},
+		Hasher:              &mock.HasherMock{},
+		Shuffler:            nodeShuffler,
+		EpochStartNotifier:  &mock.EpochStartNotifierStub{},
+		BootStorer:          mock.NewStorerMock(),
+		ElectedNodes:        createDummyNodesList(2, "elected"),
+		EligibleNodes:       createDummyNodesList(0, "eligible"),
+		SelfPublicKey:       []byte("test"),
+		ConsensusGroupCache: &mock.NodesCoordinatorCacheMock{},
+	}
+	ihgs, err := NewNodesCoordinator(arguments)
+	require.Nil(t, err)
+
+	epoch := uint32(1)
+	// one elected validator and two jailed candidates: the deficit is 1, so exactly
+	// one jailed validator gets promoted
+	err = ihgs.SetEpochValidatorsInfo(epoch, []*state.ValidatorInfo{
+		{OwnerAddress: []byte(testPk0), PublicKey: []byte(testPk0), List: string(core.ElectedList)},
+		{OwnerAddress: []byte(testJailedAB), PublicKey: []byte(testJailedAB), List: string(core.JailedList)},
+		{OwnerAddress: []byte(testJailedBA), PublicKey: []byte(testJailedBA), List: string(core.JailedList)},
+	})
+	require.Nil(t, err)
+
+	ihgs.EpochStartPrepare(&block.Block{
+		Header: &block.BlockHeader{
+			PrevRandSeed: []byte("rand seed"),
+			IsEpochStart: true,
+			Epoch:        epoch,
+		},
+	})
+
+	// jailed-ba comes first in trie leaf order (last byte 'a' < 'b'), although it is
+	// second in both input and byte order
+	electedKeys, err := ihgs.GetAllElectedValidatorsKeys(epoch, false)
+	require.Nil(t, err)
+	require.Equal(t, 2, len(electedKeys))
+	assert.True(t, containsByteSlice(electedKeys, []byte(testPk0)))
+	assert.True(t, containsByteSlice(electedKeys, []byte(testJailedBA)))
+	assert.False(t, containsByteSlice(electedKeys, []byte(testJailedAB)))
+}
+
+func TestNodesCoordinator_computeNodesConfigFromList_NoPromotionWhenLeavingSmallerThanDeficit(t *testing.T) {
+	t.Parallel()
+
+	arguments := createArguments()
+	ihgs, err := NewNodesCoordinator(arguments)
+	require.Nil(t, err)
+
+	validatorInfos := []*block.EValidatorInfo{
+		{OwnerAddress: []byte(testPk0), PublicKey: []byte(testPk0), List: string(core.ElectedList), Index: 1},
+		{OwnerAddress: []byte(testPk1), PublicKey: []byte(testPk1), List: string(core.ElectedList), Index: 2},
+		{OwnerAddress: []byte(testJailed0), PublicKey: []byte(testJailed0), List: string(core.JailedList), Index: 3},
+	}
+
+	newNodesConfig, err := ihgs.computeNodesConfigFromList(validatorInfos)
+	require.Nil(t, err)
+
+	// deficit is 2 and only 1 jailed validator is available: promotion is
+	// all-or-nothing, so nobody is promoted and the leaving list stays intact
+	assert.Equal(t, 0, len(newNodesConfig.eligibleList))
+	require.Equal(t, 1, len(newNodesConfig.leavingList))
+	assert.True(t, containsValidatorWithPubKey(newNodesConfig.leavingList, []byte(testJailed0)))
+}
+
+func TestNodesCoordinator_computeNodesConfigFromList_PromotionAtExactDeficitPromotesAll(t *testing.T) {
+	t.Parallel()
+
+	arguments := createArguments()
+	ihgs, err := NewNodesCoordinator(arguments)
+	require.Nil(t, err)
+
+	validatorInfos := []*block.EValidatorInfo{
+		{OwnerAddress: []byte(testPk0), PublicKey: []byte(testPk0), List: string(core.ElectedList), Index: 1},
+		{OwnerAddress: []byte(testPk1), PublicKey: []byte(testPk1), List: string(core.ElectedList), Index: 2},
+		{OwnerAddress: []byte(testJailed0), PublicKey: []byte(testJailed0), List: string(core.JailedList), Index: 3},
+		{OwnerAddress: []byte(testJailed1), PublicKey: []byte(testJailed1), List: string(core.JailedList), Index: 4},
+	}
+
+	newNodesConfig, err := ihgs.computeNodesConfigFromList(validatorInfos)
+	require.Nil(t, err)
+
+	// deficit is 2 and exactly 2 jailed validators are available: the >= guard
+	// holds at equality, everyone is promoted and the leaving list empties
+	require.Equal(t, 2, len(newNodesConfig.eligibleList))
+	assert.True(t, containsValidatorWithPubKey(newNodesConfig.eligibleList, []byte(testJailed0)))
+	assert.True(t, containsValidatorWithPubKey(newNodesConfig.eligibleList, []byte(testJailed1)))
+	assert.Equal(t, 0, len(newNodesConfig.leavingList))
+}
+
+func TestNodesCoordinator_computeNodesConfigFromList_PromotionFollowsTrieLeafOrder(t *testing.T) {
+	t.Parallel()
+
+	arguments := createArguments()
+	ihgs, err := NewNodesCoordinator(arguments)
+	require.Nil(t, err)
+
+	// consensusGroupSize is 4: 2 elected + 1 eligible leaves a deficit of 1; the
+	// input lists jailed-ab first, which is also the byte-order head
+	validatorInfos := []*block.EValidatorInfo{
+		testValidatorInfo(testPk0, core.ElectedList),
+		testValidatorInfo(testPk1, core.ElectedList),
+		testValidatorInfo("pk2", core.EligibleList),
+		testValidatorInfo(testJailedAB, core.JailedList),
+		testValidatorInfo(testJailedBA, core.JailedList),
+	}
+
+	newNodesConfig, err := ihgs.computeNodesConfigFromList(validatorInfos)
+	require.Nil(t, err)
+
+	// trie leaf order compares the last byte first, so jailed-ba is the head
+	require.Equal(t, 2, len(newNodesConfig.eligibleList))
+	assert.True(t, containsValidatorWithPubKey(newNodesConfig.eligibleList, []byte(testJailedBA)))
+	assert.False(t, containsValidatorWithPubKey(newNodesConfig.eligibleList, []byte(testJailedAB)))
+	require.Equal(t, 1, len(newNodesConfig.leavingList))
+	assert.True(t, containsValidatorWithPubKey(newNodesConfig.leavingList, []byte(testJailedAB)))
+}
+
+func TestNodesCoordinator_computeNodesConfigFromList_PromotionIndependentOfInputOrder(t *testing.T) {
+	t.Parallel()
+
+	arguments := createArguments()
+	ihgs, err := NewNodesCoordinator(arguments)
+	require.Nil(t, err)
+
+	// 1 elected, deficit 3, 4 jailed candidates: a strict subset is promoted
+	orderA := []*block.EValidatorInfo{
+		testValidatorInfo(testPk0, core.ElectedList),
+		testValidatorInfo("j5", core.JailedList),
+		testValidatorInfo("j6", core.JailedList),
+		testValidatorInfo("j7", core.JailedList),
+		testValidatorInfo("j8", core.JailedList),
+	}
+	orderB := []*block.EValidatorInfo{orderA[0], orderA[4], orderA[3], orderA[2], orderA[1]}
+
+	configA, err := ihgs.computeNodesConfigFromList(orderA)
+	require.Nil(t, err)
+	configB, err := ihgs.computeNodesConfigFromList(orderB)
+	require.Nil(t, err)
+
+	require.Equal(t, len(configA.eligibleList), len(configB.eligibleList))
+	for i := range configA.eligibleList {
+		assert.Equal(t, configA.eligibleList[i].PubKey(), configB.eligibleList[i].PubKey())
+	}
+	require.Equal(t, len(configA.leavingList), len(configB.leavingList))
+	for i := range configA.leavingList {
+		assert.Equal(t, configA.leavingList[i].PubKey(), configB.leavingList[i].PubKey())
+	}
+
+	// the first three in trie leaf order are promoted, the last one keeps leaving
+	require.Equal(t, 1, len(configA.leavingList))
+	assert.True(t, containsValidatorWithPubKey(configA.leavingList, []byte("j8")))
+}
+
+func TestCompareTrieLeafOrder(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		a, b []byte
+		want int
+	}{
+		{name: "equal keys", a: []byte{0x12, 0x34}, b: []byte{0x12, 0x34}, want: 0},
+		{name: "last byte decides first", a: []byte{0xff, 0x01}, b: []byte{0x00, 0x02}, want: -1},
+		{name: "low nibble before high nibble", a: []byte{0xf1}, b: []byte{0x02}, want: -1},
+		{name: "high nibble breaks a low nibble tie", a: []byte{0x21}, b: []byte{0x11}, want: 1},
+		{name: "longer key sorts before its suffix", a: []byte{0x00, 0x34}, b: []byte{0x34}, want: -1},
+		{name: "empty key sorts last", a: []byte{}, b: []byte{0x00}, want: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.want, CompareTrieLeafOrder(tt.a, tt.b))
+			assert.Equal(t, -tt.want, CompareTrieLeafOrder(tt.b, tt.a))
+		})
+	}
 }
 
 func TestNodesCoordinator_IsInterfaceNil(t *testing.T) {
@@ -944,7 +1298,7 @@ func TestNodesCoordinator_LoadStateMultiEpochPrecedence(t *testing.T) {
 	require.Nil(t, err)
 
 	for ep := baseEpoch + 1; ep <= highestEpoch; ep++ {
-		err = coordinator.SetNodes(makeElected(ep, ep*10), []Validator{}, []Validator{}, ep)
+		err = coordinator.SetNodes(makeElected(ep, ep*10), []Validator{}, []Validator{}, []Validator{}, ep)
 		require.Nil(t, err)
 	}
 
@@ -1056,4 +1410,560 @@ func TestNodesCoordinator_ConstructorSavesStateOnGenesisStart(t *testing.T) {
 	validator, err := coordinator2.GetValidatorWithPublicKey(elected[0].PubKey())
 	require.Nil(t, err)
 	require.Equal(t, elected[0].PubKey(), validator.PubKey())
+}
+
+type fixedIndexesSelector struct {
+	indexes []uint32
+}
+
+func (s *fixedIndexesSelector) Select(_ []byte, _ uint32) ([]uint32, error) {
+	return s.indexes, nil
+}
+
+func (s *fixedIndexesSelector) IsInterfaceNil() bool {
+	return s == nil
+}
+
+func TestSelectValidators_SelectedIndexEqualToElectedListLenShouldErr(t *testing.T) {
+	t.Parallel()
+
+	electedList := createDummyNodesList(3, "elected")
+	// an index equal to len(electedList) is out of range and must be rejected instead of indexed
+	selector := &fixedIndexesSelector{indexes: []uint32{0, 1, uint32(len(electedList))}}
+
+	selected, err := selectValidators(selector, []byte("randomness"), 3, electedList, 0)
+
+	require.Equal(t, ErrSmallElectedListSize, err)
+	require.Nil(t, selected)
+}
+
+func TestNodesCoordinator_SetNodesStoresLeavingListAndGetterReturnsIt(t *testing.T) {
+	t.Parallel()
+
+	arguments := createArguments()
+	ihgs, err := NewNodesCoordinator(arguments)
+	require.Nil(t, err)
+
+	// build the leaving validators with owner addresses distinct from the
+	// pubkeys (the validator mock drops its owner argument), so the ownerKey
+	// leg below asserts real owner correspondence instead of comparing nils
+	leaving0, err := NewValidator([]byte("owner-leaving-0"), []byte("pk-leaving-0"), DefaultSelectionChances, 0)
+	require.Nil(t, err)
+	leaving1, err := NewValidator([]byte("owner-leaving-1"), []byte("pk-leaving-1"), DefaultSelectionChances, 1)
+	require.Nil(t, err)
+	leaving := []Validator{leaving0, leaving1}
+	epoch := uint32(7)
+	err = ihgs.SetNodes(createDummyNodesList(4, "elected"), createDummyNodesList(1, "eligible"), []Validator{}, leaving, epoch)
+	require.Nil(t, err)
+
+	keys, err := ihgs.GetAllLeavingValidatorsKeys(epoch, false)
+	require.Nil(t, err)
+	require.Equal(t, 2, len(keys))
+	for _, v := range leaving {
+		assert.True(t, containsByteSlice(keys, v.PubKey()))
+	}
+
+	ownerKeys, err := ihgs.GetAllLeavingValidatorsKeys(epoch, true)
+	require.Nil(t, err)
+	require.Equal(t, 2, len(ownerKeys))
+	for _, v := range leaving {
+		assert.True(t, containsByteSlice(ownerKeys, v.OwnerAddress()))
+	}
+
+	_, err = ihgs.GetAllLeavingValidatorsKeys(999, false)
+	require.True(t, errors.Is(err, ErrEpochNodesConfigDoesNotExist))
+}
+
+func TestNodesCoordinator_SaveLoadStateRoundTripsLeavingList(t *testing.T) {
+	t.Parallel()
+
+	bootStorer := mock.NewStorerMock()
+	args := createArguments()
+	args.BootStorer = bootStorer
+	coordinator, err := NewNodesCoordinator(args)
+	require.Nil(t, err)
+
+	leaving := createDummyNodesList(2, "leavingRT")
+	err = coordinator.SetNodes(createDummyNodesList(4, "electedRT"), createDummyNodesList(1, "eligibleRT"), []Validator{}, leaving, 0)
+	require.Nil(t, err)
+
+	savedKey := []byte("leaving-roundtrip-key")
+	require.Nil(t, coordinator.saveState(savedKey))
+
+	argsLoad := createArguments()
+	argsLoad.BootStorer = bootStorer
+	coordinatorLoad, err := NewNodesCoordinator(argsLoad)
+	require.Nil(t, err)
+
+	require.Nil(t, coordinatorLoad.LoadState(savedKey))
+
+	keys, err := coordinatorLoad.GetAllLeavingValidatorsKeys(0, false)
+	require.Nil(t, err)
+	require.Equal(t, 2, len(keys))
+	for _, v := range leaving {
+		assert.True(t, containsByteSlice(keys, v.PubKey()))
+	}
+}
+
+func TestNodesCoordinator_LoadStateWithoutLeavingFieldIsNilSafe(t *testing.T) {
+	t.Parallel()
+
+	// registry JSON written by binaries that predate leaving-list persistence
+	// has no leavingValidators field at all
+	type legacyEpochValidators struct {
+		ElectedValidators  []*SerializableValidator `json:"electedValidators"`
+		EligibleValidators []*SerializableValidator `json:"eligibleValidators"`
+		WaitingValidators  []*SerializableValidator `json:"waitingValidators"`
+	}
+	type legacyRegistry struct {
+		EpochsConfig map[string]*legacyEpochValidators `json:"epochConfigs"`
+		CurrentEpoch uint32                            `json:"currentEpoch"`
+	}
+
+	elected := createDummyNodesList(4, "legacyElected")
+	legacy := &legacyRegistry{
+		CurrentEpoch: 3,
+		EpochsConfig: map[string]*legacyEpochValidators{
+			"3": {
+				ElectedValidators:  ValidatorArrayToSerializableValidatorArray(elected),
+				EligibleValidators: ValidatorArrayToSerializableValidatorArray(createDummyNodesList(1, "legacyEligible")),
+				WaitingValidators:  ValidatorArrayToSerializableValidatorArray([]Validator{}),
+			},
+		},
+	}
+	raw, err := json.Marshal(legacy)
+	require.Nil(t, err)
+
+	bootStorer := mock.NewStorerMock()
+	savedKey := []byte("legacy-registry-key")
+	ncInternalKey := append([]byte(core.NodesCoordinatorRegistryKeyPrefix), savedKey...)
+	require.Nil(t, bootStorer.Put(ncInternalKey, raw))
+
+	args := createArguments()
+	args.BootStorer = bootStorer
+	coordinator, err := NewNodesCoordinator(args)
+	require.Nil(t, err)
+
+	require.Nil(t, coordinator.LoadState(savedKey))
+
+	keys, err := coordinator.GetAllLeavingValidatorsKeys(3, false)
+	require.Nil(t, err)
+	require.Empty(t, keys)
+
+	electedKeys, err := coordinator.GetAllElectedValidatorsKeys(3, false)
+	require.Nil(t, err)
+	require.Equal(t, 4, len(electedKeys))
+}
+
+func TestNodesCoordinator_LoadStateWithMalformedLeavingValidatorFails(t *testing.T) {
+	t.Parallel()
+
+	// a leaving validator with a nil pubkey must fail the restore instead of
+	// being silently dropped
+	registry := &NodesCoordinatorRegistry{
+		CurrentEpoch: 2,
+		EpochsConfig: map[string]*EpochValidators{
+			"2": {
+				ElectedValidators:  ValidatorArrayToSerializableValidatorArray(createDummyNodesList(4, "malformedElected")),
+				EligibleValidators: ValidatorArrayToSerializableValidatorArray(createDummyNodesList(1, "malformedEligible")),
+				WaitingValidators:  ValidatorArrayToSerializableValidatorArray([]Validator{}),
+				LeavingValidators: []*SerializableValidator{
+					{OwnerAddress: []byte("owner"), PubKey: nil, Index: 1},
+				},
+			},
+		},
+	}
+	raw, err := json.Marshal(registry)
+	require.Nil(t, err)
+
+	bootStorer := mock.NewStorerMock()
+	savedKey := []byte("malformed-leaving-key")
+	ncInternalKey := append([]byte(core.NodesCoordinatorRegistryKeyPrefix), savedKey...)
+	require.Nil(t, bootStorer.Put(ncInternalKey, raw))
+
+	args := createArguments()
+	args.BootStorer = bootStorer
+	coordinator, err := NewNodesCoordinator(args)
+	require.Nil(t, err)
+
+	err = coordinator.LoadState(savedKey)
+	require.ErrorIs(t, err, ErrNilPubKey)
+}
+
+func TestNodesCoordinator_LoadStateWithNullEpochEntryFails(t *testing.T) {
+	t.Parallel()
+
+	// EpochsConfig is a map of pointers, so a stored `"5": null` unmarshals
+	// to a nil *EpochValidators beside an otherwise valid epoch.
+	registry := &NodesCoordinatorRegistry{
+		CurrentEpoch: 2,
+		EpochsConfig: map[string]*EpochValidators{
+			"2": {
+				ElectedValidators:  ValidatorArrayToSerializableValidatorArray(createDummyNodesList(4, "nullEpochElected")),
+				EligibleValidators: ValidatorArrayToSerializableValidatorArray(createDummyNodesList(1, "nullEpochEligible")),
+				WaitingValidators:  ValidatorArrayToSerializableValidatorArray([]Validator{}),
+			},
+			"5": nil,
+		},
+	}
+	raw, err := json.Marshal(registry)
+	require.Nil(t, err)
+	require.Contains(t, string(raw), `"5":null`)
+
+	bootStorer := mock.NewStorerMock()
+	savedKey := []byte("null-epoch-entry-key")
+	ncInternalKey := append([]byte(core.NodesCoordinatorRegistryKeyPrefix), savedKey...)
+	require.Nil(t, bootStorer.Put(ncInternalKey, raw))
+
+	args := createArguments()
+	args.BootStorer = bootStorer
+	coordinator, err := NewNodesCoordinator(args)
+	require.Nil(t, err)
+
+	err = coordinator.LoadState(savedKey)
+	require.EqualError(t, err, "nil registry epoch validators")
+
+	_, err = coordinator.GetAllElectedValidatorsKeys(2, false)
+	require.ErrorIs(t, err, ErrEpochNodesConfigDoesNotExist)
+}
+
+func TestNodesCoordinator_EligibleAndWaitingGettersReturnTheirOwnLists(t *testing.T) {
+	t.Parallel()
+
+	ihgs, err := NewNodesCoordinator(createArguments())
+	require.Nil(t, err)
+
+	eligible := createDummyNodesList(2, "eligibleOwn")
+	waiting := createDummyNodesList(3, "waitingOwn")
+	epoch := uint32(4)
+	err = ihgs.SetNodes(createDummyNodesList(4, "electedOwn"), eligible, waiting, []Validator{}, epoch)
+	require.Nil(t, err)
+
+	eligibleKeys, err := ihgs.GetAllEligibleValidatorsKeys(epoch, false)
+	require.Nil(t, err)
+	require.Equal(t, len(eligible), len(eligibleKeys))
+	for _, v := range eligible {
+		assert.True(t, containsByteSlice(eligibleKeys, v.PubKey()))
+	}
+	for _, v := range waiting {
+		assert.False(t, containsByteSlice(eligibleKeys, v.PubKey()))
+	}
+
+	waitingKeys, err := ihgs.GetAllWaitingValidatorsKeys(epoch, false)
+	require.Nil(t, err)
+	require.Equal(t, len(waiting), len(waitingKeys))
+	for _, v := range waiting {
+		assert.True(t, containsByteSlice(waitingKeys, v.PubKey()))
+	}
+	for _, v := range eligible {
+		assert.False(t, containsByteSlice(waitingKeys, v.PubKey()))
+	}
+}
+
+func TestNodesCoordinator_ElectionLimitsDelegatesToShuffler(t *testing.T) {
+	t.Parallel()
+
+	arguments := createArguments()
+	nodeShuffler, err := NewHashValidatorsShuffler(&NodesShufflerArgs{
+		Nodes: 21,
+		MaxNodesEnableConfig: []config.MaxNodesChangeConfig{
+			{EpochEnable: 0, NodesToShuffle: 4},
+			{EpochEnable: 256, NodesToShuffle: 6},
+		},
+		ForkController: &forkControllerStub{},
+	})
+	require.Nil(t, err)
+	arguments.Shuffler = nodeShuffler
+	ihgs, err := NewNodesCoordinator(arguments)
+	require.Nil(t, err)
+
+	for epoch, expectedNodesToShuffle := range map[uint32]uint32{0: 4, 255: 4, 256: 6, 6000: 6} {
+		minNodes, nodesToShuffle := ihgs.ElectionLimits(epoch)
+		assert.Equal(t, uint32(21), minNodes, "epoch %d", epoch)
+		assert.Equal(t, expectedNodesToShuffle, nodesToShuffle, "epoch %d", epoch)
+	}
+}
+
+func TestNodesCoordinator_EpochStartPrepareStoresLeavingList(t *testing.T) {
+	t.Parallel()
+
+	arguments := createArguments() // ConsensusGroupSize = 4
+	// the shuffler requires elected+eligible >= Nodes; match it to the
+	// validator set below (4 elected + 2 eligible)
+	nodeShuffler, err := NewHashValidatorsShuffler(&NodesShufflerArgs{
+		Nodes:                6,
+		MaxNodesEnableConfig: nil,
+		ForkController:       &forkControllerStub{},
+	})
+	require.Nil(t, err)
+	arguments.Shuffler = nodeShuffler
+	ihgs, err := NewNodesCoordinator(arguments)
+	require.Nil(t, err)
+
+	epoch := uint32(1)
+	validatorsInfo := []*state.ValidatorInfo{
+		{OwnerAddress: []byte("pk0"), PublicKey: []byte("pk0"), List: string(core.ElectedList), Index: 1},
+		{OwnerAddress: []byte("pk1"), PublicKey: []byte("pk1"), List: string(core.ElectedList), Index: 2},
+		{OwnerAddress: []byte("pk2"), PublicKey: []byte("pk2"), List: string(core.ElectedList), Index: 3},
+		{OwnerAddress: []byte("pk3"), PublicKey: []byte("pk3"), List: string(core.ElectedList), Index: 4},
+		{OwnerAddress: []byte("pk4"), PublicKey: []byte("pk4"), List: string(core.EligibleList), Index: 5},
+		{OwnerAddress: []byte("pk5"), PublicKey: []byte("pk5"), List: string(core.EligibleList), Index: 6},
+		{OwnerAddress: []byte("jailed0"), PublicKey: []byte("jailed0"), List: string(core.JailedList), Index: 7},
+	}
+	require.Nil(t, ihgs.SetEpochValidatorsInfo(epoch, validatorsInfo))
+
+	epochStartBlock := &block.Block{
+		Header: &block.BlockHeader{
+			Nonce:        10,
+			PrevRandSeed: []byte("rand seed"),
+			IsEpochStart: true,
+			Epoch:        epoch,
+		},
+	}
+
+	ihgs.EpochStartPrepare(epochStartBlock)
+
+	// the computed leaving list must be stored on the epoch config, not discarded
+	keys, err := ihgs.GetAllLeavingValidatorsKeys(epoch, false)
+	require.Nil(t, err)
+	require.Equal(t, 1, len(keys))
+	assert.Equal(t, []byte("jailed0"), keys[0])
+}
+
+func createEpochStartNodesCoordinator(t *testing.T) *indexHashedNodesCoordinatorWithRater {
+	arguments := createArguments()
+	arguments.ConsensusGroupSize = 21
+	arguments.Shuffler = createShufflerWithNodesToShuffle(t, 21, 4)
+	arguments.ElectedNodes = createDummyNodesList(21, "elected")
+	arguments.EligibleNodes = createDummyNodesList(0, "eligible")
+
+	ihgs, err := NewNodesCoordinator(arguments)
+	require.Nil(t, err)
+
+	return ihgs
+}
+
+func appendEpochValidatorsInfo(validatorsInfo []*state.ValidatorInfo, list core.PeerType, count int) []*state.ValidatorInfo {
+	hasher := sha256.Sha256{}
+	for i := 0; i < count; i++ {
+		validatorsInfo = append(validatorsInfo, &state.ValidatorInfo{
+			OwnerAddress: hasher.Compute(fmt.Sprintf("owner%s_%d", list, i)),
+			PublicKey:    hasher.Compute(fmt.Sprintf("pk%s_%d", list, i)),
+			List:         string(list),
+			Index:        1,
+		})
+	}
+
+	return validatorsInfo
+}
+
+func epochValidatorsInfoPubKeys(validatorsInfo []*state.ValidatorInfo, list core.PeerType) []string {
+	pubKeys := make([]string, 0)
+	for _, vi := range validatorsInfo {
+		if vi.List == string(list) {
+			pubKeys = append(pubKeys, string(vi.PublicKey))
+		}
+	}
+
+	return pubKeys
+}
+
+func prepareEpochStart(ihgs *indexHashedNodesCoordinatorWithRater, epoch uint32) {
+	ihgs.EpochStartPrepare(&block.Block{
+		Header: &block.BlockHeader{
+			PrevRandSeed: []byte("rand"),
+			IsEpochStart: true,
+			Epoch:        epoch,
+		},
+	})
+}
+
+func requireEpochNodesConfigWithConsensus(t *testing.T, ihgs *indexHashedNodesCoordinatorWithRater, epoch uint32) *epochNodesConfig {
+	ihgs.mutNodesConfig.RLock()
+	nodesConfig, ok := ihgs.nodesConfig[epoch]
+	ihgs.mutNodesConfig.RUnlock()
+	require.True(t, ok)
+	require.Equal(t, 21, len(nodesConfig.electedList))
+
+	consensusGroup, err := ihgs.ComputeConsensusGroup([]byte("rand"), 1, epoch)
+	require.Nil(t, err)
+	require.Equal(t, ihgs.ConsensusGroupSize(), len(consensusGroup))
+
+	return nodesConfig
+}
+
+func requireNoEpochNodesConfig(t *testing.T, ihgs *indexHashedNodesCoordinatorWithRater, epoch uint32) {
+	ihgs.mutNodesConfig.RLock()
+	_, ok := ihgs.nodesConfig[epoch]
+	ihgs.mutNodesConfig.RUnlock()
+	require.False(t, ok)
+
+	consensusGroup, err := ihgs.ComputeConsensusGroup([]byte("rand"), 1, epoch)
+	require.Nil(t, consensusGroup)
+	require.True(t, errors.Is(err, ErrEpochNodesConfigDoesNotExist))
+}
+
+func TestNodesCoordinator_EpochStart_FewElectedWithManyEligible(t *testing.T) {
+	t.Parallel()
+
+	for _, numElected := range []int{0, 1, 2, 3} {
+		ihgs := createEpochStartNodesCoordinator(t)
+
+		validatorsInfo := make([]*state.ValidatorInfo, 0)
+		validatorsInfo = appendEpochValidatorsInfo(validatorsInfo, core.ElectedList, numElected)
+		validatorsInfo = appendEpochValidatorsInfo(validatorsInfo, core.EligibleList, 30)
+		require.Nil(t, ihgs.SetEpochValidatorsInfo(1, validatorsInfo))
+
+		require.NotPanics(t, func() {
+			prepareEpochStart(ihgs, 1)
+		})
+
+		nodesConfig := requireEpochNodesConfigWithConsensus(t, ihgs, 1)
+		assert.Equal(t, numElected+30, len(nodesConfig.electedList)+len(nodesConfig.eligibleList))
+
+		electedKeys := countPubKeys(nodesConfig.electedList)
+		for _, pk := range epochValidatorsInfoPubKeys(validatorsInfo, core.ElectedList) {
+			assert.Equal(t, 1, electedKeys[pk])
+		}
+	}
+}
+
+func TestNodesCoordinator_EpochStart_InactiveValidatorsNeverFillElected(t *testing.T) {
+	t.Parallel()
+
+	ihgs := createEpochStartNodesCoordinator(t)
+
+	validatorsInfo := make([]*state.ValidatorInfo, 0)
+	validatorsInfo = appendEpochValidatorsInfo(validatorsInfo, core.ElectedList, 20)
+	validatorsInfo = appendEpochValidatorsInfo(validatorsInfo, core.InactiveList, 5)
+	require.Nil(t, ihgs.SetEpochValidatorsInfo(1, validatorsInfo))
+
+	prepareEpochStart(ihgs, 1)
+
+	requireNoEpochNodesConfig(t, ihgs, 1)
+}
+
+func TestNodesCoordinator_EpochStart_NoElectedOrEligibleFilledFromJailed(t *testing.T) {
+	t.Parallel()
+
+	ihgs := createEpochStartNodesCoordinator(t)
+
+	validatorsInfo := make([]*state.ValidatorInfo, 0)
+	validatorsInfo = appendEpochValidatorsInfo(validatorsInfo, core.JailedList, 25)
+	require.Nil(t, ihgs.SetEpochValidatorsInfo(1, validatorsInfo))
+
+	prepareEpochStart(ihgs, 1)
+
+	nodesConfig := requireEpochNodesConfigWithConsensus(t, ihgs, 1)
+	require.Equal(t, 4, len(nodesConfig.leavingList))
+
+	leavingKeys, err := ihgs.GetAllLeavingValidatorsKeys(1, false)
+	require.Nil(t, err)
+	require.Equal(t, 4, len(leavingKeys))
+
+	resultKeys := countPubKeys(nodesConfig.electedList, nodesConfig.eligibleList)
+	for _, pk := range leavingKeys {
+		assert.Equal(t, 0, resultKeys[string(pk)])
+	}
+
+	allKeys := countPubKeys(nodesConfig.electedList, nodesConfig.eligibleList, nodesConfig.leavingList)
+	for _, pk := range epochValidatorsInfoPubKeys(validatorsInfo, core.JailedList) {
+		assert.Equal(t, 1, allKeys[pk])
+	}
+}
+
+func TestNodesCoordinator_EpochStart_NoElectedOrEligibleAndTooFewJailedLeavesNoConfig(t *testing.T) {
+	t.Parallel()
+
+	ihgs := createEpochStartNodesCoordinator(t)
+
+	validatorsInfo := make([]*state.ValidatorInfo, 0)
+	validatorsInfo = appendEpochValidatorsInfo(validatorsInfo, core.JailedList, 20)
+	require.Nil(t, ihgs.SetEpochValidatorsInfo(1, validatorsInfo))
+
+	prepareEpochStart(ihgs, 1)
+
+	requireNoEpochNodesConfig(t, ihgs, 1)
+}
+
+func TestNodesCoordinator_EpochStart_WaitingValidatorsNeverFillElected(t *testing.T) {
+	t.Parallel()
+
+	ihgs := createEpochStartNodesCoordinator(t)
+
+	validatorsInfo := make([]*state.ValidatorInfo, 0)
+	validatorsInfo = appendEpochValidatorsInfo(validatorsInfo, core.ElectedList, 20)
+	validatorsInfo = appendEpochValidatorsInfo(validatorsInfo, core.WaitingList, 2)
+	require.Nil(t, ihgs.SetEpochValidatorsInfo(1, validatorsInfo))
+
+	prepareEpochStart(ihgs, 1)
+
+	requireNoEpochNodesConfig(t, ihgs, 1)
+}
+
+func TestNodesCoordinator_EpochStart_ElectedBelowNodesFilledFromJailed(t *testing.T) {
+	t.Parallel()
+
+	ihgs := createEpochStartNodesCoordinator(t)
+
+	validatorsInfo := make([]*state.ValidatorInfo, 0)
+	validatorsInfo = appendEpochValidatorsInfo(validatorsInfo, core.ElectedList, 20)
+	validatorsInfo = appendEpochValidatorsInfo(validatorsInfo, core.JailedList, 1)
+	validatorsInfo = appendEpochValidatorsInfo(validatorsInfo, core.WaitingList, 2)
+	require.Nil(t, ihgs.SetEpochValidatorsInfo(1, validatorsInfo))
+
+	prepareEpochStart(ihgs, 1)
+
+	nodesConfig := requireEpochNodesConfigWithConsensus(t, ihgs, 1)
+
+	electedKeys := countPubKeys(nodesConfig.electedList)
+	for _, pk := range epochValidatorsInfoPubKeys(validatorsInfo, core.JailedList) {
+		assert.Equal(t, 1, electedKeys[pk])
+	}
+
+	resultKeys := countPubKeys(nodesConfig.electedList, nodesConfig.eligibleList)
+	waitingKeys := countPubKeys(nodesConfig.waitingList)
+	for _, pk := range epochValidatorsInfoPubKeys(validatorsInfo, core.WaitingList) {
+		assert.Equal(t, 0, resultKeys[pk])
+		assert.Equal(t, 1, waitingKeys[pk])
+	}
+}
+
+func TestNodesCoordinator_EpochStart_EnoughValidatorsKeepsWaitingAndJailedOut(t *testing.T) {
+	t.Parallel()
+
+	ihgs := createEpochStartNodesCoordinator(t)
+
+	validatorsInfo := make([]*state.ValidatorInfo, 0)
+	validatorsInfo = appendEpochValidatorsInfo(validatorsInfo, core.ElectedList, 21)
+	validatorsInfo = appendEpochValidatorsInfo(validatorsInfo, core.EligibleList, 5)
+	validatorsInfo = appendEpochValidatorsInfo(validatorsInfo, core.WaitingList, 3)
+	validatorsInfo = appendEpochValidatorsInfo(validatorsInfo, core.JailedList, 2)
+	require.Nil(t, ihgs.SetEpochValidatorsInfo(1, validatorsInfo))
+
+	prepareEpochStart(ihgs, 1)
+
+	nodesConfig := requireEpochNodesConfigWithConsensus(t, ihgs, 1)
+	require.Equal(t, 5, len(nodesConfig.eligibleList))
+
+	expectedWaiting := epochValidatorsInfoPubKeys(validatorsInfo, core.WaitingList)
+	sort.Strings(expectedWaiting)
+	actualWaiting := make([]string, 0, len(nodesConfig.waitingList))
+	for _, v := range nodesConfig.waitingList {
+		actualWaiting = append(actualWaiting, string(v.PubKey()))
+	}
+	assert.Equal(t, expectedWaiting, actualWaiting)
+
+	resultKeys := countPubKeys(nodesConfig.electedList, nodesConfig.eligibleList)
+	for _, pk := range epochValidatorsInfoPubKeys(validatorsInfo, core.JailedList) {
+		assert.Equal(t, 0, resultKeys[pk])
+	}
+
+	previouslyElectedNowEligible := 0
+	eligibleKeys := countPubKeys(nodesConfig.eligibleList)
+	for _, pk := range epochValidatorsInfoPubKeys(validatorsInfo, core.ElectedList) {
+		assert.Equal(t, 1, resultKeys[pk])
+		previouslyElectedNowEligible += eligibleKeys[pk]
+	}
+	assert.Equal(t, 4, previouslyElectedNowEligible)
 }

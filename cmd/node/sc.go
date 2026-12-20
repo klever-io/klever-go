@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/klever-io/klever-go/config"
 	"github.com/klever-io/klever-go/core"
@@ -198,6 +199,10 @@ func createScQueryElement(
 
 	maxGasForVmQueries := args.generalConfig.VirtualMachine.GasConfig.MetaMaxGasPerVmQuery
 
+	// each query element's VM container gets its own change lock, shared by its VM factory
+	// and query service: the live one is write-locked by block processing on every block
+	queryVMChangeLocker := &sync.RWMutex{}
+
 	blockChainHookImpl, errBlockChainHook := hooks.NewBlockChainHookImpl(argsHook)
 	if errBlockChainHook != nil {
 		return nil, errBlockChainHook
@@ -211,13 +216,14 @@ func createScQueryElement(
 	argsNewVMFactory := chain.ArgVMContainerFactory{
 		BlockChainHook:     blockChainHookImpl,
 		BuiltInFunctions:   argsHook.BuiltInFunctions,
-		Config:             args.generalConfig.VirtualMachine.Execution,
+		Config:             args.generalConfig.VirtualMachine.Querying.VirtualMachineConfig,
 		EpochNotifier:      args.epochNotifier,
 		ForkController:     args.forkController,
-		WasmVMChangeLocker: args.coreComponents.WasmVMChangeLocker,
+		WasmVMChangeLocker: queryVMChangeLocker,
 		KDATransferParser:  kdaTransferParser,
 		Hasher:             args.coreComponents.Hasher,
 		GasSchedule:        args.gasScheduleNotifier,
+		EnableEpochs:       args.generalConfig.EnableEpochs,
 	}
 
 	vmFactory, err = chain.NewVMContainerFactory(argsNewVMFactory)
@@ -235,9 +241,10 @@ func createScQueryElement(
 		EconomicsFee:             args.economicsData,
 		BlockChainHook:           vmFactory.BlockChainHookImpl(),
 		BlockChain:               args.dataComponents.Blkc,
-		WasmVMChangeLocker:       args.coreComponents.WasmVMChangeLocker,
+		WasmVMChangeLocker:       queryVMChangeLocker,
 		AllowExternalQueriesChan: args.allowVMQueriesChan,
 		MaxGasLimitPerQuery:      maxGasForVmQueries,
+		MaxQueryWait:             time.Duration(args.generalConfig.VirtualMachine.Querying.MaxQueryWaitInMilliseconds) * time.Millisecond,
 		GetNodeState:             args.getNodeState,
 	}
 

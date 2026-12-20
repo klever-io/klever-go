@@ -30,18 +30,20 @@ func (n *Node) GetTransaction(txHash string, withResults bool) (*api.Transaction
 		return nil, err
 	}
 
-	tx, err := n.optionallyGetTransactionFromPool(hash)
-	if err != nil {
-		return nil, err
-	}
+	// Committed storage first: a committed tx may still be pooled until
+	// removeTxsFromPools runs, and only a storage hit reports on-chain.
+	stx, errStorage := n.getTransactionFromStorage(hash)
+	if errStorage != nil {
+		tx, err := n.optionallyGetTransactionFromPool(hash)
+		if err != nil {
+			return nil, err
+		}
 
-	if tx != nil {
-		return n.prepareNormalTx(tx)
-	}
+		if tx == nil {
+			return nil, errStorage
+		}
 
-	stx, err := n.getTransactionFromStorage(hash)
-	if err != nil {
-		return nil, err
+		return n.prepareNormalTx(tx, api.TRANSACTION_STATUS_PENDING)
 	}
 
 	if withResults && stx.ResultCode != transaction.Transaction_AccountError {
@@ -76,9 +78,8 @@ func (n *Node) TXPool(sender string, page int, pageSize int) ([]*api.Transaction
 		data, total = txsPool.GetPaginated("0", page, pageSize)
 	}
 
-	txs := make([]*api.Transaction, len(data))
-	var err error
-	for i, txObj := range data {
+	txs := make([]*api.Transaction, 0, len(data))
+	for _, txObj := range data {
 		if txObj == nil {
 			continue
 		}
@@ -86,10 +87,11 @@ func (n *Node) TXPool(sender string, page int, pageSize int) ([]*api.Transaction
 		if !ok || tx == nil {
 			continue
 		}
-		txs[i], err = n.prepareNormalTx(tx)
+		apiTx, err := n.prepareNormalTx(tx, api.TRANSACTION_STATUS_PENDING)
 		if err != nil {
 			continue
 		}
+		txs = append(txs, apiTx)
 	}
 
 	return txs, total, nil
@@ -312,6 +314,12 @@ func (n *Node) EstimateTransactionFees(tx *transaction.Transaction) (*transactio
 	if txRawData == nil {
 		return nil, common.ErrNilRawTransaction
 	}
+	// a nil contract would be dereferenced while computing the fees
+	for _, contract := range txRawData.Contract {
+		if contract == nil {
+			return nil, common.ErrInvalidContract
+		}
+	}
 
 	sender := n.addressPubkeyConverter.Encode(tx.GetSender())
 
@@ -348,13 +356,19 @@ func (n *Node) DecodeTransaction(tx *transaction.Transaction) (*indexerData.Tran
 	if tx.GetRawData() == nil {
 		return nil, common.ErrNilRawTransaction
 	}
+	if len(tx.RawData.Contract) > core.MaxLengthOfContracts {
+		return nil, common.ErrInvalidContract
+	}
 	for _, contract := range tx.RawData.Contract {
 		if contract == nil {
 			return nil, common.ErrInvalidContract
 		}
 	}
 
-	cp, err := indexer.NewCommonProcessor(n.addressPubkeyConverter, n.validatorPubkeyConverter)
+	// the body is caller-controlled, so wrong-size addresses must not reach the
+	// converter's per-call warning and stack trace
+	addressConverter := &quietPubkeyConverter{PubkeyConverter: n.addressPubkeyConverter}
+	cp, err := indexer.NewCommonProcessor(addressConverter, n.validatorPubkeyConverter)
 	if err != nil {
 		return nil, err
 	}
@@ -365,7 +379,7 @@ func (n *Node) DecodeTransaction(tx *transaction.Transaction) (*indexerData.Tran
 	}
 
 	decodedTX := &indexerData.Transaction{
-		Sender:       n.addressPubkeyConverter.Encode(tx.RawData.Sender),
+		Sender:       addressConverter.Encode(tx.RawData.Sender),
 		Nonce:        tx.RawData.Nonce,
 		PermissionID: tx.RawData.PermissionID,
 		Data:         parsedData,
@@ -391,16 +405,35 @@ func (n *Node) DecodeTransaction(tx *transaction.Transaction) (*indexerData.Tran
 	return decodedTX, nil
 }
 
+// quietPubkeyConverter returns an empty string for wrong-size input instead of
+// letting the wrapped converter log it
+type quietPubkeyConverter struct {
+	core.PubkeyConverter
+}
+
+// Encode -
+func (q *quietPubkeyConverter) Encode(pkBytes []byte) string {
+	if len(pkBytes) != q.Len() {
+		return ""
+	}
+	return q.PubkeyConverter.Encode(pkBytes)
+}
+
+// IsInterfaceNil -
+func (q *quietPubkeyConverter) IsInterfaceNil() bool {
+	return q == nil || check.IfNil(q.PubkeyConverter)
+}
+
 func (n *Node) unmarshalTransaction(txBytes []byte) (*api.Transaction, error) {
 	var tx transaction.Transaction
 	err := n.internalMarshalizer.Unmarshal(&tx, txBytes)
 	if err != nil {
 		return nil, err
 	}
-	return n.prepareNormalTx(&tx)
+	return n.prepareNormalTx(&tx, api.TRANSACTION_STATUS_ON_CHAIN)
 }
 
-func (n *Node) prepareNormalTx(tx *transaction.Transaction) (*api.Transaction, error) {
+func (n *Node) prepareNormalTx(tx *transaction.Transaction, status string) (*api.Transaction, error) {
 
 	hash, err := tools.CalculateHash(n.internalMarshalizer, n.hasher, tx.RawData)
 	if err != nil {
@@ -410,11 +443,6 @@ func (n *Node) prepareNormalTx(tx *transaction.Transaction) (*api.Transaction, e
 	signature := make([]string, 0)
 	for _, s := range tx.Signature {
 		signature = append(signature, hex.EncodeToString(s))
-	}
-
-	status := api.TRANSACTION_STATUS_PENDING
-	if tx.Block > 0 {
-		status = api.TRANSACTION_STATUS_ON_CHAIN
 	}
 
 	return &api.Transaction{

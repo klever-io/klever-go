@@ -1,6 +1,7 @@
 package facade
 
 import (
+	"context"
 	"encoding/json"
 
 	"github.com/klever-io/klever-go/config"
@@ -73,6 +74,9 @@ type NodeHandler interface {
 	// GetAvailableClaim returns the rewards available for a specific asset in an account
 	GetAvailableClaim(address string, assetId string) (int64, map[string]int64, int64, error)
 
+	// GetAvailableClaimList returns the rewards available for each of the given assets in an account
+	GetAvailableClaimList(ctx context.Context, address string, assetIds []string) (map[string]*models.AvailableClaimResponse, map[string]error, error)
+
 	// GetAsset returns an assetResponse containing information
 	//  about the asset correlated with provided assetID
 	GetAsset(assetID string) (*kapps.KDAData, error)
@@ -116,6 +120,7 @@ type NodeHandler interface {
 
 	GetBlockByHash(hash string, withTxs bool) (*api.Block, error)
 	GetBlockByNonce(nonce uint64, withTxs bool) (*api.Block, error)
+	GetEpochStartCheckpoint(epoch uint32) (*api.EpochStartCheckpoint, error)
 
 	SetRedundancy(level int64) error
 	GetRedundancy() int64

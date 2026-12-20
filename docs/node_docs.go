@@ -180,6 +180,12 @@ const docTemplatenode = `{
                         "schema": {
                             "$ref": "#/definitions/shared.GenericAPIResponse"
                         }
+                    },
+                    "503": {
+                        "description": "request timed out",
+                        "schema": {
+                            "$ref": "#/definitions/shared.GenericAPIResponse"
+                        }
                     }
                 }
             }
@@ -599,6 +605,63 @@ const docTemplatenode = `{
                                             "properties": {
                                                 "block": {
                                                     "$ref": "#/definitions/api.Block"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "some error",
+                        "schema": {
+                            "$ref": "#/definitions/shared.GenericAPIResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "internal error",
+                        "schema": {
+                            "$ref": "#/definitions/shared.GenericAPIResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/block/epoch-start/{epoch}": {
+            "get": {
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Block"
+                ],
+                "summary": "returns the header hashes of an epoch start block and of the previous one, for --start-in-epoch-checkpoint",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "epoch",
+                        "name": "epoch",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "ok",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/shared.GenericAPIResponse"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "type": "object",
+                                            "properties": {
+                                                "epochStart": {
+                                                    "$ref": "#/definitions/api.EpochStartCheckpoint"
                                                 }
                                             }
                                         }
@@ -1271,6 +1334,12 @@ const docTemplatenode = `{
                             "$ref": "#/definitions/shared.GenericAPIResponse"
                         }
                     },
+                    "429": {
+                        "description": "too many historical proofs in flight",
+                        "schema": {
+                            "$ref": "#/definitions/shared.GenericAPIResponse"
+                        }
+                    },
                     "500": {
                         "description": "internal error",
                         "schema": {
@@ -1330,6 +1399,12 @@ const docTemplatenode = `{
                             "$ref": "#/definitions/shared.GenericAPIResponse"
                         }
                     },
+                    "429": {
+                        "description": "too many historical proofs in flight",
+                        "schema": {
+                            "$ref": "#/definitions/shared.GenericAPIResponse"
+                        }
+                    },
                     "500": {
                         "description": "internal error",
                         "schema": {
@@ -1383,6 +1458,12 @@ const docTemplatenode = `{
                     },
                     "400": {
                         "description": "bad request or unavailable root",
+                        "schema": {
+                            "$ref": "#/definitions/shared.GenericAPIResponse"
+                        }
+                    },
+                    "429": {
+                        "description": "too many historical proofs in flight",
                         "schema": {
                             "$ref": "#/definitions/shared.GenericAPIResponse"
                         }
@@ -2187,6 +2268,26 @@ const docTemplatenode = `{
                 }
             }
         },
+        "api.EpochStartCheckpoint": {
+            "type": "object",
+            "properties": {
+                "checkpoint": {
+                    "type": "string"
+                },
+                "epoch": {
+                    "type": "integer"
+                },
+                "hash": {
+                    "type": "string"
+                },
+                "nonce": {
+                    "type": "integer"
+                },
+                "prevHash": {
+                    "type": "string"
+                }
+            }
+        },
         "api.Events": {
             "type": "object",
             "properties": {
@@ -2521,6 +2622,12 @@ const docTemplatenode = `{
                 "fixAuditChangesV5": {
                     "type": "integer"
                 },
+                "fixAuditChangesV6": {
+                    "type": "integer"
+                },
+                "fixAuditChangesV7": {
+                    "type": "integer"
+                },
                 "fixDelegationSameEpoch": {
                     "type": "integer"
                 },
@@ -2658,13 +2765,15 @@ const docTemplatenode = `{
                     "type": "string"
                 },
                 "timestamp": {
-                    "$ref": "#/definitions/time.Duration"
+                    "type": "integer",
+                    "format": "int64"
                 },
                 "unfrozenBalance": {
                     "type": "integer"
                 },
                 "updatedAt": {
-                    "$ref": "#/definitions/time.Duration"
+                    "type": "integer",
+                    "format": "int64"
                 }
             }
         },
@@ -2724,7 +2833,8 @@ const docTemplatenode = `{
                     }
                 },
                 "timestamp": {
-                    "$ref": "#/definitions/time.Duration"
+                    "type": "integer",
+                    "format": "int64"
                 }
             }
         },
@@ -2892,7 +3002,8 @@ const docTemplatenode = `{
                     "type": "string"
                 },
                 "timestamp": {
-                    "$ref": "#/definitions/time.Duration"
+                    "type": "integer",
+                    "format": "int64"
                 },
                 "version": {
                     "type": "integer"
@@ -3773,30 +3884,6 @@ const docTemplatenode = `{
                     "type": "string"
                 }
             }
-        },
-        "time.Duration": {
-            "type": "integer",
-            "format": "int64",
-            "enum": [
-                -9223372036854775808,
-                9223372036854775807,
-                1,
-                1000,
-                1000000,
-                1000000000,
-                60000000000,
-                3600000000000
-            ],
-            "x-enum-varnames": [
-                "minDuration",
-                "maxDuration",
-                "Nanosecond",
-                "Microsecond",
-                "Millisecond",
-                "Second",
-                "Minute",
-                "Hour"
-            ]
         },
         "transaction.BroadcastTXRequest": {
             "type": "object",

@@ -7,7 +7,6 @@ import (
 	builtinMath "math"
 
 	logger "github.com/klever-io/klever-go-logger"
-	"github.com/klever-io/klever-go/kvm/config"
 	"github.com/klever-io/klever-go/kvm/executor"
 	"github.com/klever-io/klever-go/kvm/vmhost"
 	"github.com/klever-io/klever-go/kvm/wasmbytes"
@@ -212,20 +211,15 @@ func (context *runtimeContext) startWasmerInstance(contract []byte, gasLimit uin
 // They must stay identical: the same contract has to compile the same way whether it
 // comes from bytecode or from the compiled-code cache, or the two paths could meter
 // the same call differently.
+//
+// KLC-3001: the body lives in BuildCompilationOptions so the compiled-code warmer
+// builds byte-for-byte the same options from the same gas schedule and fork flags.
 func (context *runtimeContext) compilationOptions(gasLimit uint64) executor.CompilationOptions {
-	gasSchedule := context.host.Metering().GasSchedule()
-
-	return executor.CompilationOptions{
-		GasLimit:                gasLimit,
-		UnmeteredLocals:         uint64(gasSchedule.WASMOpcodeCost.LocalsUnmetered),
-		MaxMemoryGrow:           uint64(gasSchedule.WASMOpcodeCost.MaxMemoryGrow),
-		MaxMemoryGrowDelta:      uint64(gasSchedule.WASMOpcodeCost.MaxMemoryGrowDelta),
-		MaxDeclaredTableSize:    context.effectiveMaxDeclaredTableSize(gasSchedule),
-		TableInitPerElementCost: context.effectiveTableInitPerElementCost(gasSchedule),
-		OpcodeTrace:             false,
-		Metering:                true,
-		RuntimeBreakpoints:      true,
-	}
+	return BuildCompilationOptions(
+		context.host.Metering().GasSchedule(),
+		context.isTableCheckActive(),
+		gasLimit,
+	)
 }
 
 func (context *runtimeContext) makeInstanceFromCompiledCode(gasLimit uint64, newCode bool) (bool, error) {
@@ -253,6 +247,23 @@ func (context *runtimeContext) makeInstanceFromCompiledCode(gasLimit uint64, new
 		newInstance.Clean()
 		return false, err
 	}
+
+	// KLC-3001: a cached module may have been compiled before the declared-table cap applied,
+	// by the block path before FixAuditChangesV4 or by the compiled-code warmer before the first
+	// CheckEpoch after a start. The executor checks the cap again on restore; this check makes
+	// the restore path independent of that, as the warm path is. On a failure the fresh instance
+	// is dropped and the call falls through to instantiation from bytecode, which rejects the
+	// module the same way on every node (see useWarmInstanceIfExists for why the error itself
+	// is not returned).
+	err = context.verifyTableDeclarationIfActive()
+	if err != nil {
+		context.iTracker.ForceCleanInstance(true)
+		// cleaning unsets the code hash: put it back, so the bytecode compile runs keyed on the
+		// contract, exactly as a call that never found the compiled module
+		context.iTracker.SetCodeHash(codeHash)
+		logRuntime.Trace("compiled code rejected, falling through to instantiation", "error", err)
+		return false, nil
+	}
 	context.verifyCode = false
 
 	context.saveWarmInstance()
@@ -270,42 +281,6 @@ func (context *runtimeContext) makeInstanceFromCompiledCode(gasLimit uint64, new
 func (context *runtimeContext) isTableCheckActive() bool {
 	forkController := context.host.ForkController()
 	return !check.IfNil(forkController) && forkController.FixAuditChangesV4()
-}
-
-// effectiveMaxDeclaredTableSize returns the table-maximum cap to pass to the
-// executor for this instantiation. The executor has no fork-epoch awareness
-// of its own (see KLC-2526 / KLR-19): it always enforces whatever value it is
-// given, on every instantiation, which is what makes it safe to call
-// unconditionally without risking a consensus split during rollout - nodes
-// on the old binary never see this parameter at all, and nodes on the new
-// binary only start passing the real cap once FixAuditChangesV4 is reached
-// network-wide. Before that, math.MaxUint64 disables the check entirely.
-func (context *runtimeContext) effectiveMaxDeclaredTableSize(gasSchedule *config.GasCost) uint64 {
-	if !context.isTableCheckActive() {
-		return builtinMath.MaxUint64
-	}
-	return uint64(gasSchedule.WASMOpcodeCost.MaxDeclaredTableSize)
-}
-
-// isTableInitPerElementChargeActive reports whether table.init is priced by the
-// number of elements it copies. This activates one fork later than the declared
-// table cap above: that cap already shipped with FixAuditChangesV4, while
-// repricing an opcode changes the gas of transactions that already executed, so
-// it cannot share an epoch that is already in the past.
-func (context *runtimeContext) isTableInitPerElementChargeActive() bool {
-	forkController := context.host.ForkController()
-	return !check.IfNil(forkController) && forkController.FixAuditChangesV5()
-}
-
-// effectiveTableInitPerElementCost returns the per-element table.init price to
-// hand the executor for this instantiation. 0 means "charge the flat opcode cost
-// only", which is exactly the pre-fork behaviour, so the executor stays
-// unconditional and fork-unaware just as it does for the table cap.
-func (context *runtimeContext) effectiveTableInitPerElementCost(gasSchedule *config.GasCost) uint64 {
-	if !context.isTableInitPerElementChargeActive() {
-		return 0
-	}
-	return uint64(gasSchedule.WASMOpcodeCost.TableInitPerElement)
 }
 
 // verifyTableDeclarationIfActive runs the declared-table-size check against the
@@ -502,7 +477,7 @@ func (context *runtimeContext) SetMaxInstanceStackSize(maxInstances uint64) {
 // from the provided ContractCallInput.
 func (context *runtimeContext) InitStateFromContractCallInput(input *vmcommon.ContractCallInput) {
 	context.SetVMInput(input)
-	context.codeAddress = input.RecipientAddr
+	context.codeAddress = bytes.Clone(input.RecipientAddr)
 	context.callFunction = input.Function
 
 	logRuntime.Trace("init state from call input",
@@ -622,7 +597,7 @@ func (context *runtimeContext) SetVMInput(vmInput *vmcommon.ContractCallInput) {
 
 	context.vmInput = &vmcommon.ContractCallInput{
 		VMInput:       internalVMInput,
-		RecipientAddr: vmInput.RecipientAddr,
+		RecipientAddr: bytes.Clone(vmInput.RecipientAddr),
 		Function:      vmInput.Function,
 	}
 
@@ -676,7 +651,7 @@ func (context *runtimeContext) GetContextAddress() []byte {
 
 // SetCodeAddress sets the given address as the scAddress for the current context.
 func (context *runtimeContext) SetCodeAddress(scAddress []byte) {
-	context.codeAddress = scAddress
+	context.codeAddress = bytes.Clone(scAddress)
 }
 
 // GetCurrentTxHash returns the hash of the current transaction, as specified by the current VMInput.
@@ -760,8 +735,23 @@ func (context *runtimeContext) SignalUserError(message string) {
 // SetRuntimeBreakpointValue sets the specified runtime breakpoint in Wasmer,
 // immediately stopping the contract execution.
 func (context *runtimeContext) SetRuntimeBreakpointValue(value vmhost.BreakpointValue) {
-	context.iTracker.Instance().SetBreakpointValue(uint64(value))
+	context.iTracker.SetActiveBreakpointValue(value)
 	logRuntime.Trace("runtime breakpoint set", "breakpoint", value)
+}
+
+// RequestTimeoutInterruption stops the running contract, including nested
+// executions started afterwards, at BreakpointExecutionFailed. Unlike
+// FailExecution it touches neither the output nor the runtime errors, so it is
+// safe to call from the timeout goroutine while the execution goroutine runs;
+// the timeout result is published by the host after the execution is joined.
+func (context *runtimeContext) RequestTimeoutInterruption() {
+	context.iTracker.RequestInterruption(vmhost.BreakpointExecutionFailed)
+	logRuntime.Trace("timeout interruption requested")
+}
+
+// ClearTimeoutInterruption drops a pending timeout interruption request.
+func (context *runtimeContext) ClearTimeoutInterruption() {
+	context.iTracker.ClearInterruption()
 }
 
 // GetRuntimeBreakpointValue retrieves the value of the breakpoint that has

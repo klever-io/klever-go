@@ -29,6 +29,14 @@ func (ut UnitType) String() string {
 		return "BootstrapUnit"
 	case StatusMetricsUnit:
 		return "StatusMetricsUnit"
+	case TxLogsUnit:
+		return "TxLogsUnit"
+	case EpochByHashUnit:
+		return "EpochByHashUnit"
+	case BlockHashByTxHashUnit:
+		return "BlockHashByTxHashUnit"
+	case BlocksMetadataUnit:
+		return "BlocksMetadataUnit"
 	}
 
 	return fmt.Sprintf("unknown type %d", ut)
@@ -53,6 +61,8 @@ const (
 	EpochByHashUnit UnitType = 7
 	// BlockHashByTxHashUnit is the blocks hash by tx hash storage unit identifier
 	BlockHashByTxHashUnit UnitType = 8
+	// BlocksMetadataUnit is the blocks metadata storage unit identifier
+	BlocksMetadataUnit UnitType = 9
 )
 
 // HeadersPool defines what a headers pool structure can perform
@@ -216,7 +226,7 @@ type IntRandomizer interface {
 // ResolverThrottler can monitor the number of the currently running resolver go routines
 type ResolverThrottler interface {
 	CanProcess() bool
-	StartProcessing()
+	TryStartProcessing() bool
 	EndProcessing()
 	IsInterfaceNil() bool
 }
@@ -306,6 +316,7 @@ type WhiteListHandler interface {
 type RequestedItemsHandler interface {
 	Add(key string) error
 	Has(key string) bool
+	Remove(key string)
 	Sweep()
 	ResetAll()
 	IsInterfaceNil() bool

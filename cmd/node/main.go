@@ -101,8 +101,8 @@ VERSION:
 			"`0, 10230, 15670` or range of ports such as `5000-10000`",
 		Value: "0",
 	}
-	// profileMode defines a flag for profiling the binary
-	// If enabled, it will open the pprof routes over the default gin rest webserver.
+	// profileMode defines a flag for profiling the binary.
+	// The routes are registered only when this flag is set and debug /pprof is open in api.yaml.
 	// There are several routes that will be available for profiling (profiling can be analyzed with: go tool pprof):
 	//  /debug/pprof/ (can be accessed in the browser, will list the available options)
 	//  /debug/pprof/goroutine
@@ -115,8 +115,8 @@ VERSION:
 	// Usage: go tool pprof http(s)://ip.of.the.server/debug/pprof/xxxxx
 	profileMode = cli.BoolFlag{
 		Name: "profile-mode",
-		Usage: "Boolean option for enabling the profiling mode. If set, the /debug/pprof routes will be available " +
-			"on the node for profiling the application.",
+		Usage: "Boolean option for enabling the profiling mode. The /debug/pprof routes are registered " +
+			"only when debug /pprof is open in api.yaml. secured:true on that route adds Basic Auth.",
 	}
 	// useHealthService is used to enable the health service
 	useHealthService = cli.BoolFlag{
@@ -150,11 +150,15 @@ VERSION:
 		Value: facade.DefaultRestInterface,
 	}
 
-	// p2pSeed defines a flag to be used as a seed when generating P2P credentials. Useful for seed nodes.
-	p2pSeed = cli.StringFlag{
-		Name:  "p2p-seed",
-		Usage: "P2P seed will be used when generating credentials for p2p component. Can be any string.",
-		Value: "",
+	// p2pKeyPemFile defines a flag for the path to the p2p identity key
+	p2pKeyPemFile = cli.StringFlag{
+		Name: "p2p-key-pem-file",
+		Usage: "The `filepath` for the PEM file which contains the p2p identity key. " +
+			"If the file does not exist, a new random key is used for this run only and is not saved. " +
+			"Create the file with `keygenerator --key-type p2p` only when a stable peer ID is needed; " +
+			"every machine, including redundancy backups, must use its own key file. " +
+			"A backup (redundancy level > 0) ignores the default path and loads a key file only when this flag is set.",
+		Value: "./config/node/p2pKey.pem",
 	}
 
 	// restAPIDebug defines a flag for starting the rest API engine in debug mode
@@ -302,6 +306,14 @@ VERSION:
 			"Should be enabled if data is not available in local disk.",
 	}
 
+	// startInEpochCheckpoint pins the epoch start blocks a start in epoch bootstrap accepts
+	startInEpochCheckpoint = cli.StringFlag{
+		Name: "start-in-epoch-checkpoint",
+		Usage: "Starts in epoch like --start-in-epoch, but accepts the epoch start block of the given epoch and the one " +
+			"before it only when their header hashes match. Format <epoch>:<hash>:<prevHash>, hex hashes, as returned by " +
+			"/block/epoch-start/{epoch} on trusted nodes. Start before epoch <epoch>+2 begins, when peers drop that state.",
+	}
+
 	syncUntil = cli.Uint64Flag{
 		Name:  "sync-until",
 		Usage: "This flag specifies to run until stopping the node. If 0 the node runs normally. for backtest reasons only",
@@ -370,7 +382,7 @@ func main() {
 		nodeDisplayName,
 		identityFlagName,
 		restAPIInterface,
-		p2pSeed,
+		p2pKeyPemFile,
 		restAPIDebug,
 		disableAnsiColor,
 		bootstrapSlotIndex,
@@ -383,6 +395,7 @@ func main() {
 		keepOldEpochsData,
 		redundancyLevel,
 		startInEpoch,
+		startInEpochCheckpoint,
 		swaggerUrl,
 		importDbDirectory,
 		importDbNoSigCheck,

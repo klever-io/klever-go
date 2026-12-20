@@ -66,7 +66,7 @@ func (adb *PeerAccountsDB) SnapshotState(rootHash []byte, _ context.Context) {
 	trieStorageManager.TakeSnapshot(rootHash)
 	trieStorageManager.ExitPruningBufferingMode()
 
-	adb.increaseNumCheckpoints()
+	adb.recordCheckpoint(trieStorageManager)
 }
 
 // SetStateCheckpoint triggers the checkpointing process of the state trie
@@ -78,7 +78,16 @@ func (adb *PeerAccountsDB) SetStateCheckpoint(rootHash []byte, _ context.Context
 	trieStorageManager.SetCheckpoint(rootHash)
 	trieStorageManager.ExitPruningBufferingMode()
 
-	adb.increaseNumCheckpoints()
+	adb.recordCheckpoint(trieStorageManager)
+}
+
+func (adb *PeerAccountsDB) recordCheckpoint(trieStorageManager data.StorageManager) {
+	if adb.processingMode == core.ImportDb {
+		adb.increaseNumCheckpoints(trieStorageManager)
+		return
+	}
+
+	go adb.increaseNumCheckpoints(trieStorageManager)
 }
 
 // RecreateAllTries recreates all the tries from the accounts DB

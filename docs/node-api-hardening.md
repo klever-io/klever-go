@@ -52,7 +52,8 @@ page you visit can issue cross-origin requests to `localhost:8080` and reach the
 ### Per-endpoint guidance
 
 Most routes are configured in `config/node/api.yaml` (`config/seednode/api.yaml` for the seednode);
-the exceptions are `/debug/pprof/*` and `/swagger/*`, both covered below. For the configured ones,
+`/swagger/*` is the exception, covered below. `/debug/pprof/*` is configured there too and also
+requires `--profile-mode`. For the configured ones,
 two flags govern each route, and they do **not** mean what their names suggest when combined:
 
 - `open` controls whether the route is **registered at all**.
@@ -81,12 +82,18 @@ binary does not rewrite an existing `api.yaml`: a node configured before these d
 serving them unauthenticated, and logs a warning at startup for each one (`network/api/api.go`).
 Add `secured: true`, or set `open: false`, on each of them.
 
-**`/debug/pprof/*`** — registered only when the node runs with `--profile-mode`, and **not governed
-by `api.yaml`**: the routes are attached directly to the gin engine outside the normal route-group
-registration (`network/api/api.go`), so they have no `open`/`secured` flag and no Basic Auth. The
-flag is the only control. `/debug/pprof/heap` and `/debug/pprof/goroutine` dump process memory and
-full goroutine stacks to any caller that can reach the port. Never run with `--profile-mode` on an
-exposed node; if you must profile, keep the API bound to `localhost` and tunnel to it.
+**`/debug/pprof/*`** — registered only when the node runs with `--profile-mode` and `debug` `/pprof`
+is `open: true` in `api.yaml`. The shipped file has `open: false` and `secured: true`, so the routes
+stay off until an operator opens them. `secured: true` adds Basic Auth. The auth handler is shared
+across routes, so any credential in `api.yaml` — including one handed to a monitor for
+`/node/heartbeatstatus` — can also pull heap and goroutine profiles once `/pprof` is open; keep it
+`open: false` except while profiling. Heap and goroutine profiles return sampled allocation stacks
+and goroutine stacks. `/debug/pprof/cmdline` is not served: the command line can carry
+`--ws-conn-api-key` or `--bugsnag-key`. A `seconds` value above 60 is refused. An `api.yaml` from
+before the `debug` package does not register the routes; with `--profile-mode` set, the node logs a
+warning (`network/api/api.go`). Loopback is not a safeguard on its own: the API serves
+`cors.Default()` (all origins), so a page the operator has open can read these profiles over
+`Access-Control-Allow-Origin: *`. Prefer `secured: true` whenever `/pprof` is open, even on loopback.
 
 **`/swagger/*`** — registered unconditionally when the API starts (`network/api/api.go`), before the
 `api.yaml` routes: no `open`/`secured` flag, no Basic Auth, and unlike `/debug/pprof/*` not even a
@@ -210,15 +217,26 @@ restricting the port to the proxy host.
 | `webSocketConnectionsPerIP` | per-source-IP cap for `/subscribe` | unlimited |
 | `webSocketMaxAddressesPerSubscribe` | addresses accepted in one subscribe call | use the built-in default |
 | `webSocketMaxAddressesPerClient` | total addresses one connection may watch | use the built-in default |
+| `webSocketMaxAddressesPerIP` | total addresses all connections from one source IP may watch (raise toward the total behind a proxy) | use the built-in default |
+| `webSocketMaxAddressesPerIPv6Prefix48` | total addresses all IPv6 sources inside one `/48` may watch (default 400,000, capped at the total) | use the built-in default |
+| `webSocketMaxTotalAddresses` | total addresses all `/subscribe` connections on the node may watch; never raised, every other address cap above it is lowered to it (logged at startup). Current usage is exported as `klv_ws_subscribed_addresses`, sampled every second | use the built-in default |
+| `webSocketSubscribeRatePerSec` | subscribe/unsubscribe frames one connection may send per second (default 10) | use the built-in default |
+| `webSocketSubscribeBurst` | subscribe/unsubscribe frames one connection may send at once (default 20, raised to at least the rate) | use the built-in default |
 | `logWebSocketConnections` | node-wide cap on live `/log` connections | use the built-in default |
 | `logWebSocketConnectionsPerIP` | per-source-IP cap for `/log` | unlimited |
 | `logWebSocketAllowedOrigins` | browser origins allowed to open `/log` | block every browser origin |
 
+> **Upgrade note — proxied nodes.** Behind a reverse proxy every client shares the proxy's IP, so the
+> per-IP address budget (`webSocketMaxAddressesPerIP`, default 100,000) is effectively node-wide: one
+> client can fill it for everyone. Raise it up to `webSocketMaxTotalAddresses`, including on nodes
+> upgraded with an older `config.yaml`. The budget keys IPv6 sources by `/56`, not `/64`, and caps
+> each `/48` separately.
+
 Note the split in the last column. `webSocketConnections`, `webSocketConnectionsPerIP` and
-`logWebSocketConnectionsPerIP` treat `0` as unlimited. The two address caps and
-`logWebSocketConnections` fall back to their built-in defaults on `0` (the fields are unsigned, so
-there is no negative to reject), so they **cannot be disabled** — to lift them, set an explicit
-high value rather than `0`.
+`logWebSocketConnectionsPerIP` treat `0` as unlimited. The address caps and budgets, the subscribe
+rate limit and `logWebSocketConnections` fall back to their built-in defaults on `0` (the fields are
+unsigned, so there is no negative to reject), so they **cannot be disabled** — to lift them, set an
+explicit high value rather than `0`.
 
 `logWebSocketConnections` is in the second group on purpose. Before the `/log` cap existed,
 streaming ran on the request goroutine and so held a `simultaneousRequests` slot for the whole
@@ -228,6 +246,19 @@ slot is released at the upgrade, so treating `0` as unlimited would leave a node
 `config.yaml` predating the key *weaker* than before. It falls back to 32 instead, and the node
 logs a warning at startup when that happens. The per-IP cap keeps `0` = unlimited because behind a
 proxy it has to be disableable; the node-wide cap still bounds the route when it is off.
+
+A subscribe or unsubscribe frame over its connection's rate is not applied and gets the reply
+`subscribe rate limit exceeded`; `get_transaction` and `get_block` are not counted.
+
+**Public deployments.** On a node that serves `/subscribe` to the internet, also set `GOMEMLIMIT`
+(a soft heap limit, e.g. 80% of the memory given to the node) and add `secured: true` to
+`/subscribe` unless it is meant to be a public feed. Both are a last line of defence, not the fix:
+size the limits above first.
+
+The node-wide address budget is still a lockout surface: once it is full, every address-scoped
+subscribe is refused. With the defaults, five IPv6 `/48`s or 20 IPv4 sources fill it. On a public
+node, size `webSocketMaxTotalAddresses` to the memory you can give `/subscribe`, and rely on
+`GOMEMLIMIT` and/or `secured: true` rather than on the per-source budgets.
 
 The `/log` caps are deliberately far smaller than `/subscribe`'s (32/8 versus 4096/1024). Every
 live `/log` connection registers a process-global log observer, so each log line is formatted and
@@ -246,7 +277,9 @@ them together. Raise them, or set them to `0` to disable, for proxied deployment
 per-client limits at the proxy instead. `logWebSocketConnectionsPerIP` is the one that bites first:
 at its default of 8, a proxied deployment reaches the per-IP limit long before the node-wide 32.
 
-Per-IP caps (and the `sameSourceRequests` throttler) bucket IPv6 sources by their `/64` prefix.
+Per-IP caps (and the `sameSourceRequests` throttler) bucket IPv6 sources by their `/64` prefix,
+except the per-IP address budget, which counts one `/56` as one source. A `/48` spans 256 of those,
+so it has its own tier (`webSocketMaxAddressesPerIPv6Prefix48`); neither stops the node-wide lockout above.
 Keying on the full `/128` would let anyone holding a routed `/64` pick a fresh source address per
 connection and walk past every per-IP limit. `/64` is a reduction, not an identity: it is the
 smallest prefix ISPs delegate, but `/56` and `/48` are common, so one customer can still hold 256
@@ -260,6 +293,33 @@ Note that neither HTTP throttler bounds live WebSocket connections. `simultaneou
 releases its slot at the HTTP-to-WebSocket upgrade, and `sameSourceRequests` counts requests per
 source until its periodic reset, so a long-lived socket costs it exactly one request. The
 `webSocket*` and `logWebSocket*` settings are what do.
+
+**Per-endpoint throttlers.** `antiflood.webServer.endpointsThrottlers` caps simultaneous requests
+on a single route; a request over the cap gets `429` with code `system_busy`. A request takes its
+slot only after its body has been read, so a client sending a body slowly holds no slot. The
+repository config caps `/transaction/send` (2), `/transaction/simulate` (1), `/transaction/:hash`
+(10, the `GET /transaction/:txhash` route) and each of `/vm/hex`, `/vm/string`, `/vm/int` and
+`/vm/query` (10). The `endpoint` value must match the route's throttler name exactly.
+
+These caps are enforced from KLC-2941 on; before it a misspelled yaml tag made every entry a no-op.
+What a node enforces comes from the config package it runs. Packages published before that
+release list only `/transaction/:hash` and `/transaction/send`, so a node that upgrades the binary
+without refreshing the package enforces those two and leaves the `/vm/*` and
+`/transaction/simulate` routes uncapped. Refresh the package with the release. Raise a cap if
+legitimate traffic hits it.
+
+**VM queries wait a bounded time.** Each query VM runs one query at a time. A query that finds it
+busy waits at most `virtualMachine.querying.maxQueryWaitInMilliseconds` (`1000` in the repository
+config; unset or `0` means 1 second) and is then refused with `429 system_busy`. A query that gets
+the VM in time runs once, within the query execution timeout
+(`virtualMachine.querying.timeOutForSCExecutionInMilliseconds`), so a client waits at most about
+the sum of the two. With `numConcurrentVMs` above 1, each query goes to the next VM round-robin
+before it waits, so it can be refused while another VM is idle.
+
+The same setting bounds the wait for the transaction simulator. The node runs one simulation at a
+time, and it simulates every smart contract transaction it builds or prices: `/transaction/send`,
+`/transaction/simulate` and `/transaction/estimate-fee`. A request that waits longer for the
+simulator gets `429 system_busy` from any of the three.
 
 ### WebSocket origin policy
 
@@ -308,7 +368,7 @@ disabled unless you are actively tailing it.
 - [ ] `/node/debug`, `/node/peerinfo`, `/node/p2pstatus` and `/node/heartbeatstatus` secured or
       disabled — shipped secured, but an `api.yaml` from before the upgrade is not rewritten
 - [ ] Seednode `/peers` disabled or secured unless network topology is meant to be public
-- [ ] `--profile-mode` off, or API localhost-only — `/debug/pprof` is unauthenticated
+- [ ] `--profile-mode` off, or `debug` `/pprof` left `open: false`, unless you are profiling. If it is open, keep `secured: true` — loopback is not enough on its own, since a page the operator has open can reach it through `cors.Default()`
 - [ ] `/swagger` blocked at the proxy if you do not want the API surface enumerated
 - [ ] `webSocketConnectionsPerIP` and `logWebSocketConnectionsPerIP` adjusted if behind a proxy
 - [ ] `logWebSocketConnections` sized for the deployment — `0` falls back to the built-in 32

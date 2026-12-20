@@ -244,6 +244,12 @@ var ErrNilWasmChangeLocker = errors.New("nil wasm change locker")
 // ErrEmptyGasSchedule signals that the gas schedule is empty
 var ErrEmptyGasSchedule = errors.New("empty gas schedule")
 
+// ErrInvalidGasSchedule signals that a gas schedule handler cannot apply a scheduled gas schedule
+var ErrInvalidGasSchedule = errors.New("invalid gas schedule")
+
+// ErrDuplicateGasScheduleEpoch signals that two gas schedules are configured for the same start epoch
+var ErrDuplicateGasScheduleEpoch = errors.New("duplicate gas schedule start epoch")
+
 // ErrNilPathManager signals that a nil path manager has been provided
 var ErrNilPathManager = errors.New("nil path manager")
 
@@ -316,6 +322,9 @@ var ErrValidatorMaxDelegatorsReached = errors.New("validator has reached maximum
 // ErrProposalMaxVotersReached signals that the proposal has reached the maximum number of voters
 var ErrProposalMaxVotersReached = errors.New("proposal has reached maximum number of voters")
 
+// ErrProposalVoteBelowMinimum signals that a vote amount is below the minimum to vote on a proposal
+var ErrProposalVoteBelowMinimum = errors.New("vote amount is below the minimum to vote on a proposal")
+
 // ErrNilAddress defines the error when trying to work with a nil address
 var ErrNilAddress = errors.New("nil address")
 
@@ -379,6 +388,18 @@ var ErrEmptyStateTrieRootHash = errors.New("empty state trie root hash provided 
 // ErrTrieRootHashMismatch signals that the locally synced trie root hash does not match the root hash
 // advertised by the epoch start header.
 var ErrTrieRootHashMismatch = errors.New("synced trie root hash does not match the epoch start header root hash")
+
+// ErrEpochStartCheckpointMismatch signals that an epoch start block the peers agreed on does not have
+// the header hash of the operator supplied start in epoch checkpoint.
+var ErrEpochStartCheckpointMismatch = errors.New("epoch start block does not match the start in epoch checkpoint")
+
+// ErrInvalidEpochStartCheckpoint signals a malformed --start-in-epoch-checkpoint value.
+var ErrInvalidEpochStartCheckpoint = errors.New("invalid start in epoch checkpoint, want <epoch>:<hash>:<prevHash>")
+
+// ErrEpochStartCheckpointWithoutStartInEpoch signals a --start-in-epoch-checkpoint given to a node
+// that does not start in epoch, as import-db from epoch 0 does, so the checkpoint would never be checked.
+var ErrEpochStartCheckpointWithoutStartInEpoch = errors.New("start in epoch checkpoint given, but start in epoch is off " +
+	"(import-db from epoch 0 always loads from local storage)")
 
 // ErrMissingSyncedTrieAfterSync signals that the expected main trie is absent from the synced tries
 // after an account state sync.
@@ -845,6 +866,13 @@ var ErrNilKAppValidator = errors.New("validator kapp is nil")
 // ErrBLSKeyRevoked signals that BLS key has been revoked
 var ErrBLSKeyRevoked = errors.New("blsKey revoked")
 
+// ErrInvalidBLSKeyProof signals that the BLS key proof of possession is missing or
+// does not verify for the given owner and BLS public key
+var ErrInvalidBLSKeyProof = errors.New("invalid bls key proof of possession")
+
+// ErrValidatorOwnerNotSender signals a validator registration sent by an account other than its owner
+var ErrValidatorOwnerNotSender = errors.New("validator owner is not the sender")
+
 // ErrDupSignature signals that a transaction was signed twice by the same address
 var ErrDupSignature = errors.New("duplicated signature")
 
@@ -860,8 +888,14 @@ var ErrGenesisNodeWithoutOwner = errors.New("initial nodes must refer to a valid
 // ErrMaxSupplyExceeded signals that KDA max supply has been exceeded
 var ErrMaxSupplyExceeded = errors.New("max supply exceeded")
 
+// ErrAPRAboveMaximum signals that the staking APR is above core.MaxStakingAPR
+var ErrAPRAboveMaximum = errors.New("apr above maximum")
+
 // ErrMaxBucketsExceeded max buckets exceeded for the asset
 var ErrMaxBucketsExceeded = errors.New("max bucket exceeded")
+
+// ErrBucketAlreadyDelegated signals a freeze that would merge into a bucket with an active delegation
+var ErrBucketAlreadyDelegated = errors.New("bucket already delegated")
 
 // ErrITONotActive signals that ITO is not active
 var ErrITONotActive = errors.New("ito not active")
@@ -901,6 +935,9 @@ var ErrKappIteratorExceed = errors.New("kapp iterator exceed limit")
 
 // ErrNilTxSimulatorProcessor signals that a nil transaction simulator processor has been provided
 var ErrNilTxSimulatorProcessor = errors.New("nil transaction simulator processor")
+
+// ErrTxSimulatorBusy signals that a transaction simulation waited too long for the simulator and was refused
+var ErrTxSimulatorBusy = errors.New("transaction simulator is busy, try again later")
 
 // ErrNilTxLogsProcessor is the error returned when a transaction has no logs
 var ErrNilTxLogsProcessor = errors.New("nil transaction logs processor")

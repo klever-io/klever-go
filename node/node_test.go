@@ -1,6 +1,7 @@
 package node_test
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/klever-io/klever-go/common/mock"
 	"github.com/klever-io/klever-go/config"
+	consensusMock "github.com/klever-io/klever-go/core/consensus/mock"
 	"github.com/klever-io/klever-go/core/fork"
 	"github.com/klever-io/klever-go/core/kapp"
 	kappcontroller "github.com/klever-io/klever-go/core/kapp/kappController"
@@ -25,7 +27,9 @@ import (
 	"github.com/klever-io/klever-go/data/retriever"
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/data/transaction"
+	indexerData "github.com/klever-io/klever-go/indexer/data"
 	"github.com/klever-io/klever-go/kapps"
+	"github.com/klever-io/klever-go/kvm/mock/stub"
 	"github.com/klever-io/klever-go/node"
 	"github.com/klever-io/klever-go/storage"
 	"github.com/klever-io/klever-go/tools/marshal"
@@ -463,6 +467,18 @@ func TestWithConsensusMonitoring(t *testing.T) {
 	})
 }
 
+func TestWithStartEpoch(t *testing.T) {
+	t.Parallel()
+
+	n, err := createNode(t)
+	require.NoError(t, err)
+	assert.Equal(t, uint32(0), n.GetStartEpoch())
+
+	err = n.ApplyOptions(node.WithStartEpoch(7))
+	require.NoError(t, err)
+	assert.Equal(t, uint32(7), n.GetStartEpoch())
+}
+
 func TestCreateTransaction_ShouldWork(t *testing.T) {
 	t.Parallel()
 
@@ -599,6 +615,49 @@ func TestSendBulkTransactions_ShouldWork(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestSendBulkTransactions_NilTransactionShouldError(t *testing.T) {
+	t.Parallel()
+
+	n, err := createNode(t)
+	require.NoError(t, err)
+
+	transferContract, _ := json.Marshal(struct {
+		Receiver string
+		Amount   int64
+		Asset    string
+	}{
+		Receiver: createDummyHexAddress(64),
+		Amount:   10,
+		Asset:    "token",
+	})
+
+	baseInfo := &transaction.TXBaseInfo{
+		Sender:    createDummyHexAddress(64),
+		Nonce:     uint64(0),
+		DataField: [][]byte{[]byte("data")},
+	}
+
+	tx, _, err := n.CreateTransaction(0, baseInfo, []json.RawMessage{transferContract}, false)
+	require.NoError(t, err)
+
+	tx.AddSignature(sigOk)
+
+	t.Run("only a nil entry", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := n.SendBulkTransactions([]*transaction.Transaction{nil})
+		require.ErrorIs(t, err, common.ErrNilTransaction)
+	})
+
+	t.Run("nil entry after a valid one", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := n.SendBulkTransactions([]*transaction.Transaction{tx, nil})
+		require.ErrorIs(t, err, common.ErrNilTransaction)
+		require.ErrorContains(t, err, "invalid transaction 1")
+	})
+}
+
 func TestEstimateTransactionsFees(t *testing.T) {
 	kAppFee := int64(1e6)
 	bandwidthFee := int64(1e6)
@@ -652,6 +711,32 @@ func TestEstimateTransactionsFees(t *testing.T) {
 		cost, err := n.EstimateTransactionFees(tx)
 		assert.Nil(t, cost)
 		assert.NotNil(t, err)
+	})
+
+	t.Run("should fail with nil contract", func(t *testing.T) {
+		t.Parallel()
+
+		feeHandlerCalled := false
+		feeHandler := &mock.FeeHandlerStub{
+			ComputeTransactionCostCalled: func(tx process.TransactionWithFeeHandler) (*transaction.CostResponse, error) {
+				feeHandlerCalled = true
+				return &transaction.CostResponse{}, nil
+			},
+		}
+		nodeWithFeeHandler, err := createNodeWithFeeHandler(t, feeHandler)
+		require.Nil(t, err)
+
+		tx := &transaction.Transaction{
+			RawData: &transaction.Transaction_Raw{
+				Sender:   validAddress,
+				Contract: []*transaction.TXContract{nil},
+			},
+		}
+
+		cost, err := nodeWithFeeHandler.EstimateTransactionFees(tx)
+		assert.Nil(t, cost)
+		assert.Equal(t, common.ErrInvalidContract, err)
+		assert.False(t, feeHandlerCalled)
 	})
 
 	t.Run("should work transaction with transfer contract", func(t *testing.T) {
@@ -854,6 +939,50 @@ func TestDecodeTransaction(t *testing.T) {
 		assert.Equal(t, common.ErrInvalidContract, err)
 	})
 
+	t.Run("should fail with too many contracts", func(t *testing.T) {
+		t.Parallel()
+
+		contracts := make([]*transaction.TXContract, core.MaxLengthOfContracts+1)
+		for i := range contracts {
+			contracts[i] = &transaction.TXContract{}
+		}
+		tx := &transaction.Transaction{
+			RawData: &transaction.Transaction_Raw{
+				Sender:   validAddress,
+				Contract: contracts,
+			},
+		}
+
+		decoded, err := n.DecodeTransaction(tx)
+		assert.Nil(t, decoded)
+		assert.Equal(t, common.ErrInvalidContract, err)
+	})
+
+	t.Run("should not reject the maximum number of contracts", func(t *testing.T) {
+		t.Parallel()
+
+		parameter, err := anypb.New(&transaction.CreateValidatorContract{})
+		require.NoError(t, err)
+		contracts := make([]*transaction.TXContract, core.MaxLengthOfContracts)
+		for i := range contracts {
+			contracts[i] = &transaction.TXContract{
+				Type:      transaction.TXContract_CreateValidatorContractType,
+				Parameter: parameter,
+			}
+		}
+		tx := &transaction.Transaction{
+			RawData: &transaction.Transaction_Raw{
+				Sender:   validAddress,
+				Contract: contracts,
+			},
+		}
+
+		decoded, err := n.DecodeTransaction(tx)
+		require.NoError(t, err)
+		require.NotNil(t, decoded)
+		assert.Len(t, decoded.Contracts, core.MaxLengthOfContracts)
+	})
+
 	t.Run("should work with empty validator contracts", func(t *testing.T) {
 		t.Parallel()
 
@@ -904,5 +1033,178 @@ func TestDecodeTransaction(t *testing.T) {
 		require.NotNil(t, decoded)
 		assert.Len(t, decoded.Contracts, 1)
 		assert.NotEmpty(t, decoded.Hash)
+	})
+}
+
+func TestDecodeTransaction_WrongSizeAddressesSkipConverter(t *testing.T) {
+	t.Parallel()
+
+	const addressLen = 32
+	encodedLens := make([]int, 0)
+	converter := &mock.PubkeyConverterStub{
+		LenCalled: func() int { return addressLen },
+		EncodeCalled: func(pkBytes []byte) string {
+			encodedLens = append(encodedLens, len(pkBytes))
+			return hex.EncodeToString(pkBytes)
+		},
+	}
+	n, err := node.NewNode(
+		node.WithAddressPubkeyConverter(converter),
+		node.WithValidatorPubkeyConverter(createMockPubkeyConverter()),
+		node.WithTxSignMarshalizer(getMarshalizer()),
+		node.WithTxSignHasher(getHasher()),
+	)
+	require.NoError(t, err)
+
+	validAddress := bytes.Repeat([]byte{1}, addressLen)
+	roles := []*transaction.RolesInfo{{Address: validAddress}}
+	for i := 0; i < 1000; i++ {
+		roles = append(roles, &transaction.RolesInfo{Address: []byte{byte(i)}})
+	}
+	parameter, err := anypb.New(&transaction.CreateAssetContract{
+		OwnerAddress: validAddress,
+		Roles:        roles,
+	})
+	require.NoError(t, err)
+	tx := &transaction.Transaction{
+		RawData: &transaction.Transaction_Raw{
+			Sender: []byte{1},
+			Contract: []*transaction.TXContract{
+				{Type: transaction.TXContract_CreateAssetContractType, Parameter: parameter},
+			},
+		},
+	}
+
+	decoded, err := n.DecodeTransaction(tx)
+	require.NoError(t, err)
+	require.NotNil(t, decoded)
+	assert.Empty(t, decoded.Sender)
+	for _, l := range encodedLens {
+		assert.Equal(t, addressLen, l)
+	}
+
+	parsed, ok := decoded.Contracts[0].Parameter.(indexerData.CreateAssetContract)
+	require.True(t, ok)
+	require.Len(t, parsed.Roles, len(roles))
+	assert.Equal(t, hex.EncodeToString(validAddress), parsed.Roles[0].Address)
+	assert.Empty(t, parsed.Roles[1].Address)
+}
+
+// the concurrent case lives in TestNode_PublishProposalController, which races
+// readers against the wiring path StartConsensus actually uses
+func TestNode_GetProposalParameters(t *testing.T) {
+	t.Parallel()
+
+	n, err := node.NewNode()
+	require.Nil(t, err)
+
+	// API requests are served from the moment the REST server starts, which is
+	// before StartConsensus wires the proposal controller in
+	params, err := n.GetProposalParameters()
+	require.Nil(t, params)
+	require.Equal(t, process.ErrProposalNotInitialized, err)
+
+	epochNotifier := &mock.EpochNotifierStub{}
+	forkController, _ := fork.NewForkController(config.EnableEpochs{}, epochNotifier)
+	proposalController, _ := kapps.NewProposalController(forkController)
+
+	require.Nil(t, node.WithProposalController(proposalController)(n))
+
+	params, err = n.GetProposalParameters()
+	require.Nil(t, err)
+	require.Equal(t, proposalController.GetActiveParameters(), params)
+}
+
+func TestNode_PublishProposalController(t *testing.T) {
+	t.Parallel()
+
+	newController := func() kapps.ActiveProposalController {
+		forkController, _ := fork.NewForkController(config.EnableEpochs{}, &mock.EpochNotifierStub{})
+		controller, err := kapps.NewProposalController(forkController)
+		require.Nil(t, err)
+
+		return controller
+	}
+
+	// createNodeWithConsumers wires a node with the four consumers
+	// publishProposalController fans out to, each recording what it received
+	createNodeWithConsumers := func(t *testing.T, kappErr error) (*node.Node, map[string]kapps.ActiveProposalController) {
+		got := make(map[string]kapps.ActiveProposalController)
+		record := func(name string) func(kapps.ActiveProposalController) error {
+			return func(controller kapps.ActiveProposalController) error {
+				got[name] = controller
+				return nil
+			}
+		}
+
+		n, err := node.NewNode(
+			node.WithTxFeeHandler(&mock.FeeHandlerStub{SetProposalControllerCalled: record("feeHandler")}),
+			node.WithBlockProcessor(&consensusMock.BlockProcessorMock{SetProposalControllerCalled: record("blockProcessor")}),
+			node.WithKAppController(&stub.KAppControllerStub{SetProposalControllerCalled: func(controller kapps.ActiveProposalController) error {
+				if kappErr != nil {
+					return kappErr
+				}
+
+				return record("kappController")(controller)
+			}}),
+			node.WithSimulatorKAppController(&stub.KAppControllerStub{SetProposalControllerCalled: record("kappControllerSimulator")}),
+		)
+		require.Nil(t, err)
+
+		return n, got
+	}
+
+	t.Run("every consumer receives the same controller", func(t *testing.T) {
+		t.Parallel()
+
+		n, got := createNodeWithConsumers(t, nil)
+		controller := newController()
+
+		require.Nil(t, n.PublishProposalController(controller))
+
+		require.Len(t, got, 4)
+		for name, received := range got {
+			assert.Same(t, controller, received, "consumer %s got a different controller", name)
+		}
+
+		params, err := n.GetProposalParameters()
+		require.Nil(t, err)
+		require.Equal(t, controller.GetActiveParameters(), params)
+	})
+
+	t.Run("a failing consumer aborts the wiring", func(t *testing.T) {
+		t.Parallel()
+
+		expectedErr := errors.New("kapp controller refused")
+		n, got := createNodeWithConsumers(t, expectedErr)
+
+		require.Equal(t, expectedErr, n.PublishProposalController(newController()))
+
+		// the setters after the failing one never ran
+		require.NotContains(t, got, "kappControllerSimulator")
+	})
+
+	t.Run("readers race against the wiring", func(t *testing.T) {
+		t.Parallel()
+
+		n, _ := createNodeWithConsumers(t, nil)
+		controller := newController()
+
+		// the REST API is already serving when StartConsensus publishes
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for i := 0; i < 1000; i++ {
+				params, err := n.GetProposalParameters()
+				if err == nil {
+					require.NotEmpty(t, params)
+					continue
+				}
+				require.Equal(t, process.ErrProposalNotInitialized, err)
+			}
+		}()
+
+		require.Nil(t, n.PublishProposalController(controller))
+		<-done
 	})
 }

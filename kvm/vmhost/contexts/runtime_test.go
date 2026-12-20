@@ -1160,6 +1160,10 @@ func TestRuntimeContext_WarmInstanceRefusedForTableMutatingModule(t *testing.T) 
 	}
 }
 
+// TestRuntimeContext_WarmInstanceReusedForTableReadingModule pins the guard's
+// classification only: table.get does not mutate a table, so
+// useWarmInstanceIfExists lets the warm instance through. The instance is a
+// mock; a real module with table.get no longer compiles (TestForbiddenOps_Tables).
 func TestRuntimeContext_WarmInstanceReusedForTableReadingModule(t *testing.T) {
 	host := InitializeVMAndWasmer()
 	runtimeCtx := makeDefaultRuntimeContext(t, host)
@@ -1176,23 +1180,37 @@ func TestRuntimeContext_WarmInstanceReusedForTableReadingModule(t *testing.T) {
 	require.True(t, runtimeCtx.iTracker.warmInstanceCache.Has(codeHash))
 }
 
+// A table-mutating module no longer compiles: no table instruction has a
+// metering price. The failed cold instantiation must not leave an instance
+// behind.
 func TestRuntimeContext_TableMutatingModuleLeavesNoLeakedInstance(t *testing.T) {
 	host := InitializeVMAndWasmer()
 	runtimeCtx := makeDefaultRuntimeContext(t, host)
 	defer runtimeCtx.ClearWarmInstanceCache()
 	runtimeCtx.SetMaxInstanceStackSize(1)
 
-	require.Nil(t, runtimeCtx.StartWasmerInstance(moduleMutatingTable(), 1000, false))
+	require.NotNil(t, runtimeCtx.StartWasmerInstance(moduleMutatingTable(), 1000, false))
 	runtimeCtx.EndExecution()
 
 	require.Nil(t, runtimeCtx.ValidateInstances())
 }
 
+// The two tests below seed a mock warm instance under the module's code hash.
+// Had the warm path handed it out, StartWasmerInstance would succeed with it.
+// Instead the guard must refuse and evict it, and the cold path then fails to
+// compile the module. The guard stays as defense in depth behind the
+// executor's rejection of table instructions.
 func TestRuntimeContext_StartWasmerInstanceRefusesTableMutatingModuleBeforeAuditV4(t *testing.T) {
 	host := InitializeVMAndWasmer()
 	forkController := commonMock.NewForkControllerStub()
 	forkController.FixAuditChangesV4Value = false
 	host.ForkControllerContext = forkController
+
+	assertWarmInstanceRefusedForTableMutatingModule(t, host)
+}
+
+func assertWarmInstanceRefusedForTableMutatingModule(t *testing.T, host vmhost.VMHost) {
+	t.Helper()
 
 	runtimeCtx := makeDefaultRuntimeContext(t, host)
 	defer runtimeCtx.ClearWarmInstanceCache()
@@ -1200,13 +1218,11 @@ func TestRuntimeContext_StartWasmerInstanceRefusesTableMutatingModuleBeforeAudit
 
 	contract := moduleMutatingTable()
 	codeHash := seedWarmInstance(t, runtimeCtx, contract)
-	seeded, found := runtimeCtx.iTracker.GetWarmInstance(codeHash)
-	require.True(t, found)
 
-	require.Nil(t, runtimeCtx.StartWasmerInstance(contract, 1000, false))
-
-	require.NotEqual(t, Warm, runtimeCtx.iTracker.cacheLevel)
-	require.NotEqual(t, seeded.ID(), runtimeCtx.iTracker.Instance().ID())
+	require.NotNil(t, runtimeCtx.StartWasmerInstance(contract, 1000, false),
+		"the module must fail to compile cold, not run on the seeded warm instance")
+	require.False(t, runtimeCtx.iTracker.warmInstanceCache.Has(codeHash),
+		"the guard must evict the warm instance it refused")
 }
 
 func TestRuntimeContext_StartWasmerInstanceRefusesWarmInstanceForTableMutatingModule(t *testing.T) {
@@ -1215,33 +1231,18 @@ func TestRuntimeContext_StartWasmerInstanceRefusesWarmInstanceForTableMutatingMo
 	forkController.FixAuditChangesV4Value = true
 	host.ForkControllerContext = forkController
 
-	runtimeCtx := makeDefaultRuntimeContext(t, host)
-	defer runtimeCtx.ClearWarmInstanceCache()
-	runtimeCtx.SetMaxInstanceStackSize(1)
-
-	contract := moduleMutatingTable()
-	codeHash := seedWarmInstance(t, runtimeCtx, contract)
-	seeded, found := runtimeCtx.iTracker.GetWarmInstance(codeHash)
-	require.True(t, found)
-
-	require.Nil(t, runtimeCtx.StartWasmerInstance(contract, 1000, false))
-
-	require.NotEqual(t, Warm, runtimeCtx.iTracker.cacheLevel)
-	require.NotEqual(t, seeded.ID(), runtimeCtx.iTracker.Instance().ID())
+	assertWarmInstanceRefusedForTableMutatingModule(t, host)
 }
 
-// oversizedTableWasmHex declares a funcref table with max=200,000,000, well
-// above any configured cap, and exports grow_one so it can be executed.
-const oversizedTableWasmHex = "0061736d010000000104016000000307060000000000000408017001008084af5f0503010001077b07066d656d6f727902000867726f775f6f6e6500000d67726f775f74686f7573616e6400011567726f775f68756e647265645f74686f7573616e6400020c67726f775f6d696c6c696f6e00031167726f775f666976655f6d696c6c696f6e0004186173736572745f73697a655f666976655f6d696c6c696f6e00050a50060a00d0704101fc0f001a0b0b00d07041e807fc0f001a0b0c00d07041a08d06fc0f001a0b0c00d07041c0843dfc0f001a0b0d00d07041c096b102fc0f001a0b0f00fc100041c096b102470440000b0b"
-
-// oversizedTableNonMutatingWasmHex declares the same over-cap table maximum as
-// oversizedTableWasmHex, but its code section contains no table-mutating
-// opcode. That distinction is load-bearing: useWarmInstanceIfExists refuses a
-// warm instance outright for any module wasmbytes.MutatesTables reports true
-// for, which short-circuits before verifyTableDeclarationIfActive is reached.
-// A fixture using table.grow therefore cannot exercise the warm-rejection
-// branch at all - the test would still pass, but because both paths went cold
-// rather than because the branch behaves correctly.
+// oversizedTableNonMutatingWasmHex declares a funcref table with
+// max=200,000,000, well above any configured cap, and its code section
+// contains no table instruction. That distinction is load-bearing: no table
+// instruction compiles, and useWarmInstanceIfExists refuses a warm instance
+// outright for any module wasmbytes.MutatesTables reports true for, which
+// short-circuits before verifyTableDeclarationIfActive is reached. A fixture
+// using table.grow therefore cannot exercise the warm-rejection branch at all
+// - the test would still pass, but because both paths went cold and failed to
+// compile rather than because the branch behaves correctly.
 const oversizedTableNonMutatingWasmHex = "0061736d0100000001040160000003030200000408017001008084af5f0503010001071803066d656d6f7279020004696e69740000046d61696e00010a070202000b02000b000b046e616d65050401000174"
 
 // TestRuntimeContext_VerifyContractCode_RedundantTableCheck exercises the
@@ -1331,6 +1332,148 @@ func TestRuntimeContext_WarmAndColdRejectionsAreIdentical(t *testing.T) {
 	require.Equal(t, coldErr.Error(), warmErr.Error(),
 		"warm and cold rejections must be indistinguishable; differing here leaks node-local cache state into consensus")
 	t.Logf("both paths reject with: %v", warmErr)
+}
+
+// TestRuntimeContext_CompiledCodeFromBeforeTheTableCapIsRejectedLikeACold covers a module that
+// entered the compiled-code cache before FixAuditChangesV4 applied, as the block path does before
+// the fork and the KLC-3001 warmer can after a start, before the first CheckEpoch. Restored once
+// the cap applies, it must be rejected exactly as a node that compiles it cold rejects it. With
+// the real executor the rejection comes from the executor itself, on restore, so this test does
+// not reach the runtime's own check; TestRuntimeContext_CompiledCodeRestoreChecksTheTableCapItself
+// covers that one.
+func TestRuntimeContext_CompiledCodeFromBeforeTheTableCapIsRejectedLikeACold(t *testing.T) {
+	oversized, err := hex.DecodeString(oversizedTableNonMutatingWasmHex)
+	require.NoError(t, err)
+
+	newCtx := func(t *testing.T) (*runtimeContext, interface{ EpochConfirmed(uint32) }) {
+		t.Helper()
+		fc, err := fork.NewForkController(blockchainConfig.EnableEpochs{
+			FixAuditChangesV4: 1, // inactive at epoch 0, active from epoch 1
+		}, &commonMock.EpochNotifierStub{})
+		require.NoError(t, err)
+
+		host := InitializeVMAndWasmer()
+		host.ForkControllerContext = fc
+		ctx := makeDefaultRuntimeContext(t, host)
+		ctx.SetMaxInstanceStackSize(2)
+		return ctx, fc
+	}
+
+	restoredCtx, restoredFork := newCtx(t)
+	defer restoredCtx.ClearWarmInstanceCache()
+	restoredFork.EpochConfirmed(0)
+	require.NoError(t, restoredCtx.StartWasmerInstance(oversized, 100_000_000, false),
+		"pre-fork instantiation succeeds and caches the compiled module")
+	found, _ := restoredCtx.host.Blockchain().GetCompiledCode(restoredCtx.hasher.Compute(string(oversized)))
+	require.True(t, found, "the compiled module must be cached, or the restore path is not exercised")
+	restoredCtx.ClearWarmInstanceCache() // the warm path is covered by WarmAndColdRejectionsAreIdentical
+	restoredFork.EpochConfirmed(1)
+	restoredErr := restoredCtx.StartWasmerInstance(oversized, 100_000_000, false)
+
+	coldCtx, coldFork := newCtx(t)
+	defer coldCtx.ClearWarmInstanceCache()
+	coldFork.EpochConfirmed(1)
+	coldErr := coldCtx.StartWasmerInstance(oversized, 100_000_000, false)
+
+	require.Error(t, restoredErr, "a module compiled before the cap must not run once it applies")
+	require.Error(t, coldErr)
+	require.Equal(t, coldErr.Error(), restoredErr.Error(),
+		"a restored module and a cold compile must be rejected identically")
+}
+
+var errTestExecutorTableCap = errors.New("declared table exceeds the cap")
+
+// tableCapExecutor restores any compiled module without checking the declared-table cap, as an
+// executor that stopped checking it on restore would, while its bytecode compile still rejects
+// the module whenever a cap is passed, as the real executor does.
+type tableCapExecutor struct {
+	*contextmock.ExecutorMock
+	restored            []*contextmock.InstanceMock
+	numBytecodeCompiles int
+	codeHashOnBytecode  []byte
+	codeHashOf          func() []byte
+}
+
+func (exec *tableCapExecutor) NewInstanceFromCompiledCodeWithOptions(
+	code []byte,
+	_ executor.CompilationOptions,
+) (executor.Instance, error) {
+	instance := contextmock.NewInstanceMock(code)
+	instance.MaxDeclaredTableSizeMock = math.MaxUint32
+	exec.restored = append(exec.restored, instance)
+	return instance, nil
+}
+
+func (exec *tableCapExecutor) NewInstanceWithOptions(
+	code []byte,
+	options executor.CompilationOptions,
+) (executor.Instance, error) {
+	exec.numBytecodeCompiles++
+	exec.codeHashOnBytecode = exec.codeHashOf()
+	if options.MaxDeclaredTableSize != math.MaxUint64 {
+		return nil, errTestExecutorTableCap
+	}
+	instance := contextmock.NewInstanceMock(code)
+	instance.MaxDeclaredTableSizeMock = math.MaxUint32
+	return instance, nil
+}
+
+// TestRuntimeContext_CompiledCodeRestoreChecksTheTableCapItself covers the runtime's own check on
+// the compiled-code restore path, which the test above cannot reach: there the real executor
+// rejects the module on restore first. Here the restore succeeds with an over-cap module, so
+// only the runtime check stands between it and execution. Once the cap applies, the restored
+// instance must be dropped and the call must fall through to the bytecode compile, with the
+// tracker still keyed on the contract, and be rejected as a cold compile is. Before the cap
+// applies, the restored module runs.
+func TestRuntimeContext_CompiledCodeRestoreChecksTheTableCapItself(t *testing.T) {
+	contract := []byte("module compiled before the table cap")
+	codeHash := defaultHasher.Compute(string(contract))
+
+	run := func(t *testing.T, epoch uint32) (*tableCapExecutor, error) {
+		t.Helper()
+
+		fc, err := fork.NewForkController(blockchainConfig.EnableEpochs{
+			FixAuditChangesV4: 1, // inactive at epoch 0, active from epoch 1
+		}, &commonMock.EpochNotifierStub{})
+		require.NoError(t, err)
+		fc.EpochConfirmed(epoch)
+
+		host := InitializeVMAndWasmer()
+		host.ForkControllerContext = fc
+		runtimeCtx := makeDefaultRuntimeContext(t, host)
+		t.Cleanup(runtimeCtx.ClearWarmInstanceCache)
+		runtimeCtx.SetMaxInstanceStackSize(2)
+
+		exec := &tableCapExecutor{
+			ExecutorMock: contextmock.NewExecutorMock(nil),
+			codeHashOf:   runtimeCtx.iTracker.CodeHash,
+		}
+		runtimeCtx.ReplaceVMExecutor(exec)
+		host.Blockchain().SaveCompiledCode(codeHash, contract)
+
+		return exec, runtimeCtx.StartWasmerInstance(contract, 100_000_000, false)
+	}
+
+	t.Run("cap active", func(t *testing.T) {
+		exec, err := run(t, 1)
+
+		require.ErrorIs(t, err, errTestExecutorTableCap,
+			"the restored module must be rejected and the call fall through to the bytecode compile")
+		require.Len(t, exec.restored, 1)
+		require.True(t, exec.restored[0].IsAlreadyCleaned(), "the rejected restored instance must be cleaned")
+		require.Equal(t, 1, exec.numBytecodeCompiles)
+		require.Equal(t, codeHash, exec.codeHashOnBytecode,
+			"the fall-through must keep the tracker keyed on the contract")
+	})
+
+	t.Run("cap not active yet", func(t *testing.T) {
+		exec, err := run(t, 0)
+
+		require.NoError(t, err, "before the fork the restored module runs")
+		require.Len(t, exec.restored, 1)
+		require.False(t, exec.restored[0].IsAlreadyCleaned())
+		require.Zero(t, exec.numBytecodeCompiles)
+	})
 }
 
 // TestRuntimeContext_VerifyContractCode_TableCheckSkippedPreFork is the
@@ -1490,4 +1633,111 @@ func TestRuntimeContext_DisarmPendingCodeVerification(t *testing.T) {
 	// Idempotent: the deferred disarm can run after StartWasmerInstance already consumed it.
 	runtimeCtx.DisarmPendingCodeVerification()
 	require.False(t, runtimeCtx.verifyCode)
+}
+
+// TestRuntimeContext_APIErrorsFailExecution pins every VM API error to aborting the execution.
+// There is no sub-transaction rollback (KLC-2686): a transfer settled by a VM hook stays in the
+// accounts cacher until txProcess resets it, and txProcess resets it only when the transaction
+// fails. If any of these returned false, a contract could survive a failed transfer-and-execute
+// and keep the half-applied state.
+// Adding sub-call rollback is a precondition for flipping any of them.
+func TestRuntimeContext_APIErrorsFailExecution(t *testing.T) {
+	host := InitializeVMAndWasmer()
+	runtimeCtx := makeDefaultRuntimeContext(t, host)
+	defer runtimeCtx.ClearWarmInstanceCache()
+
+	require.True(t, runtimeCtx.BaseOpsErrorShouldFailExecution())
+	require.True(t, runtimeCtx.SyncExecAPIErrorShouldFailExecution())
+	require.True(t, runtimeCtx.BigIntAPIErrorShouldFailExecution())
+	require.True(t, runtimeCtx.BigFloatAPIErrorShouldFailExecution())
+	require.True(t, runtimeCtx.CryptoAPIErrorShouldFailExecution())
+	require.True(t, runtimeCtx.ManagedBufferAPIErrorShouldFailExecution())
+	require.True(t, runtimeCtx.ManagedMapAPIErrorShouldFailExecution())
+}
+
+func TestRuntimeContext_SetVMInput_KeepsItsOwnRecipientAddr(t *testing.T) {
+	t.Parallel()
+
+	host := &contextmock.VMHostMock{ForkControllerContext: commonMock.NewForkControllerStub()}
+	runtimeCtx := makeDefaultRuntimeContext(t, host)
+	defer runtimeCtx.ClearWarmInstanceCache()
+
+	t.Run("mutating the source leaves the recipient unchanged", func(t *testing.T) {
+		recipient := []byte("recipient")
+		runtimeCtx.SetVMInput(&vmcommon.ContractCallInput{RecipientAddr: recipient})
+		overwriteBytes(recipient)
+
+		require.Equal(t, []byte("recipient"), runtimeCtx.GetVMInput().RecipientAddr)
+	})
+
+	t.Run("nil recipient stays nil", func(t *testing.T) {
+		runtimeCtx.SetVMInput(&vmcommon.ContractCallInput{RecipientAddr: nil})
+
+		require.Nil(t, runtimeCtx.GetVMInput().RecipientAddr)
+	})
+
+	t.Run("empty recipient stays empty and not nil", func(t *testing.T) {
+		runtimeCtx.SetVMInput(&vmcommon.ContractCallInput{RecipientAddr: []byte{}})
+
+		require.NotNil(t, runtimeCtx.GetVMInput().RecipientAddr)
+		require.Empty(t, runtimeCtx.GetVMInput().RecipientAddr)
+	})
+}
+
+func TestRuntimeContext_InitStateFromContractCallInput_KeepsItsOwnCodeAddress(t *testing.T) {
+	t.Parallel()
+
+	host := &contextmock.VMHostMock{ForkControllerContext: commonMock.NewForkControllerStub()}
+	runtimeCtx := makeDefaultRuntimeContext(t, host)
+	defer runtimeCtx.ClearWarmInstanceCache()
+
+	t.Run("mutating the source leaves the code address unchanged", func(t *testing.T) {
+		recipient := []byte("recipient")
+		runtimeCtx.InitStateFromContractCallInput(&vmcommon.ContractCallInput{RecipientAddr: recipient})
+		overwriteBytes(recipient)
+
+		require.Equal(t, []byte("recipient"), runtimeCtx.codeAddress)
+	})
+
+	t.Run("nil code address stays nil", func(t *testing.T) {
+		runtimeCtx.InitStateFromContractCallInput(&vmcommon.ContractCallInput{RecipientAddr: nil})
+
+		require.Nil(t, runtimeCtx.codeAddress)
+	})
+
+	t.Run("empty code address stays empty and not nil", func(t *testing.T) {
+		runtimeCtx.InitStateFromContractCallInput(&vmcommon.ContractCallInput{RecipientAddr: []byte{}})
+
+		require.NotNil(t, runtimeCtx.codeAddress)
+		require.Empty(t, runtimeCtx.codeAddress)
+	})
+}
+
+func TestRuntimeContext_SetCodeAddress_KeepsItsOwnCopy(t *testing.T) {
+	t.Parallel()
+
+	host := &contextmock.VMHostMock{ForkControllerContext: commonMock.NewForkControllerStub()}
+	runtimeCtx := makeDefaultRuntimeContext(t, host)
+	defer runtimeCtx.ClearWarmInstanceCache()
+
+	t.Run("mutating the source leaves the code address unchanged", func(t *testing.T) {
+		address := []byte("address")
+		runtimeCtx.SetCodeAddress(address)
+		overwriteBytes(address)
+
+		require.Equal(t, []byte("address"), runtimeCtx.codeAddress)
+	})
+
+	t.Run("nil code address stays nil", func(t *testing.T) {
+		runtimeCtx.SetCodeAddress(nil)
+
+		require.Nil(t, runtimeCtx.codeAddress)
+	})
+
+	t.Run("empty code address stays empty and not nil", func(t *testing.T) {
+		runtimeCtx.SetCodeAddress([]byte{})
+
+		require.NotNil(t, runtimeCtx.codeAddress)
+		require.Empty(t, runtimeCtx.codeAddress)
+	})
 }

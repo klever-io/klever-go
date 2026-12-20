@@ -22,6 +22,7 @@ import (
 	"github.com/klever-io/klever-go/core/process"
 	"github.com/klever-io/klever-go/core/process/block/postprocess"
 	"github.com/klever-io/klever-go/core/process/kda/kdautils"
+	"github.com/klever-io/klever-go/core/process/transactionLog"
 	"github.com/klever-io/klever-go/crypto/hashing"
 	"github.com/klever-io/klever-go/crypto/hashing/sha256"
 	"github.com/klever-io/klever-go/data"
@@ -36,7 +37,9 @@ import (
 	"github.com/klever-io/klever-go/kapps"
 	contextmock "github.com/klever-io/klever-go/kvm/mock/context"
 	kvmStub "github.com/klever-io/klever-go/kvm/mock/stub"
+	"github.com/klever-io/klever-go/kvm/vmhost"
 	"github.com/klever-io/klever-go/storage"
+	"github.com/klever-io/klever-go/storage/lrucache"
 	"github.com/klever-io/klever-go/storage/memorydb"
 	"github.com/klever-io/klever-go/storage/storageUnit"
 	"github.com/klever-io/klever-go/storage/txcache"
@@ -318,6 +321,7 @@ func createMockSmartContractProcessorArguments() ArgsNewSmartContractProcessor {
 	gasSchedule[common.BaseOpsAPICost] = make(map[string]uint64)
 	gasSchedule[common.BuiltInCost] = make(map[string]uint64)
 	gasSchedule[common.BuiltInCost][core.BuiltInFunctionTransfer] = 2000
+	gasSchedule[common.BaseOperationCost] = map[string]uint64{"StorePerByte": 1, "PersistPerByte": 1}
 
 	txFeeHandler, _ := postprocess.NewFeeAccumulator()
 
@@ -352,11 +356,11 @@ func createMockSmartContractProcessorArguments() ArgsNewSmartContractProcessor {
 
 			},
 		},
-		GasSchedule:         notifierMock.NewGasScheduleNotifierMock(gasSchedule),
-		WasmVMChangeLocker:  &sync.RWMutex{},
-		VMOutputCacher:      txcache.NewDisabledCache(),
-		ForkController:      forkController,
-		IsGenesisProcessing: true,
+		GasSchedule:        notifierMock.NewGasScheduleNotifierMock(gasSchedule),
+		WasmVMChangeLocker: &sync.RWMutex{},
+		VMOutputCacher:     txcache.NewDisabledCache(),
+		ForkController:     forkController,
+		AllowDeploy:        true,
 	}
 }
 
@@ -602,6 +606,7 @@ func TestGasScheduleChangeNoApiCostShouldNotChange(t *testing.T) {
 
 	gasSchedule[common.BuiltInCost] = make(map[string]uint64)
 	gasSchedule[common.BuiltInCost][core.BuiltInFunctionAssetTrigger] = 2000
+	gasSchedule[common.BaseOperationCost] = map[string]uint64{"StorePerByte": 1, "PersistPerByte": 1}
 	sc.GasScheduleChange(gasSchedule)
 	require.Equal(t, sc.builtInGasCosts[core.BuiltInFunctionAssetTrigger], uint64(2000))
 }
@@ -615,10 +620,38 @@ func TestGasScheduleChangeShouldWork(t *testing.T) {
 	gasSchedule := make(map[string]map[string]uint64)
 	gasSchedule[common.BuiltInCost] = make(map[string]uint64)
 	gasSchedule[common.BuiltInCost][core.BuiltInFunctionTransfer] = 20
+	gasSchedule[common.BaseOperationCost] = map[string]uint64{"StorePerByte": 3, "PersistPerByte": 4}
 
 	sc.GasScheduleChange(gasSchedule)
 
 	require.Equal(t, sc.builtInGasCosts[core.BuiltInFunctionTransfer], uint64(20))
+	require.Equal(t, uint64(3), sc.storePerByte)
+	require.Equal(t, uint64(4), sc.persistPerByte)
+}
+
+func TestGasScheduleChangeWithMissingPerByteCostKeepsPrevious(t *testing.T) {
+	t.Parallel()
+
+	arguments := createMockSmartContractProcessorArguments()
+	sc, _ := NewSmartContractProcessor(arguments)
+	storePerByte, persistPerByte := sc.storePerByte, sc.persistPerByte
+
+	for _, missing := range []string{"StorePerByte", "PersistPerByte"} {
+		gasSchedule := map[string]map[string]uint64{
+			common.BuiltInCost:       {core.BuiltInFunctionTransfer: 20},
+			common.BaseOperationCost: {"StorePerByte": 3, "PersistPerByte": 4},
+		}
+		delete(gasSchedule[common.BaseOperationCost], missing)
+
+		err := CheckGasSchedule(gasSchedule)
+		require.ErrorIs(t, err, common.ErrInvalidGasSchedule)
+		require.Contains(t, err.Error(), missing)
+
+		sc.GasScheduleChange(gasSchedule)
+		require.Equal(t, storePerByte, sc.storePerByte)
+		require.Equal(t, persistPerByte, sc.persistPerByte)
+		require.NotEqual(t, uint64(20), sc.builtInGasCosts[core.BuiltInFunctionTransfer])
+	}
 }
 
 // ===================== TestDeploySmartContract =====================
@@ -1053,6 +1086,186 @@ func TestScProcessor_DeploySmartContractVmOutputReturnCodeNotOk(t *testing.T) {
 	require.Equal(t, vmcommon.VMUserError.ResultCode(), code.ResultCode())
 }
 
+// KLC-2722: from FixAuditChangesV7 a deploy records its execution time and keeps the VM's
+// VMExecutionFailed on a host timeout, so validateTransactionResult can judge it like a call.
+// Before the fork every VM error is VMUserError and the execution time stays unset.
+func TestScProcessor_DeploySmartContractTimeoutResultAndExecutionTime(t *testing.T) {
+	t.Parallel()
+
+	// Every mock takes measurable time, so "execution time recorded" never hinges on timer resolution.
+	vmTimeout := func(_ *vmcommon.ContractCreateInput) (*vmcommon.VMOutput, error) {
+		time.Sleep(time.Millisecond)
+		// what hostCore.finalizeTimeout hands back
+		return &vmcommon.VMOutput{
+			ReturnCode:    vmcommon.VMExecutionFailed,
+			ReturnMessage: vmhost.ErrExecutionFailedWithTimeout.Error(),
+		}, vmhost.ErrExecutionFailedWithTimeout
+	}
+	vmPanicNoOutput := func(_ *vmcommon.ContractCreateInput) (*vmcommon.VMOutput, error) {
+		time.Sleep(time.Millisecond)
+		return nil, vmhost.ErrExecutionPanicked
+	}
+	vmErrorOtherCode := func(_ *vmcommon.ContractCreateInput) (*vmcommon.VMOutput, error) {
+		time.Sleep(time.Millisecond)
+		return &vmcommon.VMOutput{ReturnCode: vmcommon.VMOutOfGas}, errors.New("vm error")
+	}
+	vmSuccess := func(_ *vmcommon.ContractCreateInput) (*vmcommon.VMOutput, error) {
+		time.Sleep(time.Millisecond)
+		return &vmcommon.VMOutput{}, nil
+	}
+
+	// The execution time is recorded exactly when V7 is on, whatever the outcome.
+	tests := []struct {
+		name         string
+		fixV7        bool
+		run          func(*vmcommon.ContractCreateInput) (*vmcommon.VMOutput, error)
+		expectedCode vmcommon.ReturnCode
+		expectedErr  string
+	}{
+		{"V7 timeout keeps VMExecutionFailed", true, vmTimeout, vmcommon.VMExecutionFailed, vmhost.ErrExecutionFailedWithTimeout.Error()},
+		{"V7 error without output stays VMUserError", true, vmPanicNoOutput, vmcommon.VMUserError, vmhost.ErrExecutionPanicked.Error()},
+		{"V7 error with another code stays VMUserError", true, vmErrorOtherCode, vmcommon.VMUserError, "vm error"},
+		{"V7 success", true, vmSuccess, vmcommon.Ok, ""},
+		{"pre-V7 timeout is VMUserError", false, vmTimeout, vmcommon.VMUserError, vmhost.ErrExecutionFailedWithTimeout.Error()},
+		{"pre-V7 error without output is VMUserError", false, vmPanicNoOutput, vmcommon.VMUserError, vmhost.ErrExecutionPanicked.Error()},
+		{"pre-V7 success", false, vmSuccess, vmcommon.Ok, ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			vm := &contextmock.VMContainerMock{}
+			vmExecutor := &contextmock.VMExecutionHandlerStub{RunSmartContractCreateCalled: tt.run}
+			vm.GetCalled = func(key []byte) (vmcommon.VMExecutionHandler, error) {
+				return vmExecutor, nil
+			}
+			forkController := commommock.NewForkControllerStub()
+			forkController.FixAuditChangesV7Value = tt.fixV7
+
+			arguments := createMockSmartContractProcessorArguments()
+			arguments.VmContainer = vm
+			arguments.ArgsParser = NewArgumentParser()
+			arguments.ForkController = forkController
+			sc, err := NewSmartContractProcessor(arguments)
+			require.Nil(t, err)
+
+			contract := transaction.SmartContract{
+				Type:      transaction.SmartContract_SCDeploy,
+				CallValue: map[string]*transaction.CallValue{"KLV": {Amount: 45}},
+			}
+			tx, _ := createTransactionMock(&contract, transaction.TXContract_SmartContractType, []byte("SRC"), 0, [][]byte{[]byte("abba@0500@0000")})
+			_, _ = createAccounts(tx)
+
+			computedHash, err := tools.CalculateHash(arguments.Marshalizer, arguments.Hasher, tx.RawData)
+			require.Nil(t, err)
+
+			ctx := kapp.NewKappContext(kapp.ArgsNewKAppContext{
+				OriginalSender: tx.GetSender(),
+				ContractID:     0,
+				ContractType:   tx.RawData.GetContract()[0].Type,
+				Block:          &block.Block{},
+				TxHash:         computedHash,
+				TX:             tx,
+				IsScSimulation: true,
+			})
+
+			tc, err := tx.RawData.Contract[ctx.ContractID()].GetSmartContract()
+			require.Nil(t, err)
+
+			code, err := sc.DeploySmartContract(ctx, tc)
+			if tt.expectedErr == "" {
+				require.Nil(t, err)
+			} else {
+				require.EqualError(t, err, tt.expectedErr)
+			}
+			require.Equal(t, tt.expectedCode, code)
+			require.Equal(t, tt.fixV7, ctx.GetExecutionTime() > 0)
+		})
+	}
+}
+
+// KLC-2891: DiscardTxOutput drops the logs and cached VM output a successful run left for a tx.
+func TestScProcessor_DiscardTxOutput(t *testing.T) {
+	t.Parallel()
+
+	vm := &contextmock.VMContainerMock{}
+	vmExecutor := &contextmock.VMExecutionHandlerStub{
+		RunSmartContractCreateCalled: func(_ *vmcommon.ContractCreateInput) (*vmcommon.VMOutput, error) {
+			return &vmcommon.VMOutput{}, nil
+		},
+	}
+	vm.GetCalled = func(key []byte) (vmcommon.VMExecutionHandler, error) {
+		return vmExecutor, nil
+	}
+	txLogs, err := transactionLog.NewTxLogProcessor(transactionLog.ArgTxLogProcessor{Marshalizer: marshal.NewProtoMarshalizer()})
+	require.Nil(t, err)
+	vmOutputs, err := lrucache.NewCache(10)
+	require.Nil(t, err)
+
+	arguments := createMockSmartContractProcessorArguments()
+	arguments.VmContainer = vm
+	arguments.ArgsParser = NewArgumentParser()
+	arguments.TxLogsProcessor = txLogs
+	arguments.VMOutputCacher = vmOutputs
+	sc, err := NewSmartContractProcessor(arguments)
+	require.Nil(t, err)
+
+	deploy := func(nonce uint64) []byte {
+		contract := transaction.SmartContract{Type: transaction.SmartContract_SCDeploy}
+		tx, _ := createTransactionMock(&contract, transaction.TXContract_SmartContractType, []byte("SRC"), nonce, [][]byte{[]byte("abba@0500@0000")})
+		txHash, errHash := tools.CalculateHash(arguments.Marshalizer, arguments.Hasher, tx.RawData)
+		require.Nil(t, errHash)
+
+		ctx := kapp.NewKappContext(kapp.ArgsNewKAppContext{
+			OriginalSender: tx.GetSender(),
+			ContractID:     0,
+			ContractType:   tx.RawData.GetContract()[0].Type,
+			Block:          &block.Block{},
+			TxHash:         txHash,
+			TX:             tx,
+			IsScSimulation: true,
+		})
+		tc, errSC := tx.RawData.Contract[0].GetSmartContract()
+		require.Nil(t, errSC)
+
+		code, errDeploy := sc.DeploySmartContract(ctx, tc)
+		require.Nil(t, errDeploy)
+		require.Equal(t, vmcommon.Ok, code)
+
+		require.True(t, hasCurrentLog(txLogs, txHash))
+		require.True(t, vmOutputs.Has(txHash))
+
+		return txHash
+	}
+
+	discarded := deploy(0)
+	kept := deploy(1)
+
+	sc.DiscardTxOutput(discarded)
+
+	require.False(t, hasCurrentLog(txLogs, discarded))
+	require.False(t, vmOutputs.Has(discarded))
+
+	require.True(t, hasCurrentLog(txLogs, kept))
+	require.True(t, vmOutputs.Has(kept))
+
+	// a hash with nothing cached is a no-op
+	sc.DiscardTxOutput([]byte("unknown"))
+	require.Len(t, txLogs.GetAllCurrentLogs(), 1)
+	require.Equal(t, 1, vmOutputs.Len())
+}
+
+func hasCurrentLog(txLogs process.TransactionLogProcessor, txHash []byte) bool {
+	for _, logData := range txLogs.GetAllCurrentLogs() {
+		if logData.TxHash == string(txHash) {
+			return true
+		}
+	}
+
+	return false
+}
+
 func TestScProcessor_DeploySmartContract(t *testing.T) {
 	t.Parallel()
 
@@ -1237,6 +1450,195 @@ func TestScProcessor_ExecuteSmartContractTransactionBadParser(t *testing.T) {
 	_, err = sc.ExecuteSmartContractTransaction(ctx, tc, acntSrc, acntDst)
 	require.True(t, called)
 	require.Equal(t, tmpError, err)
+}
+
+func TestScProcessor_CheckUpgradePermission(t *testing.T) {
+	t.Parallel()
+
+	owner := []byte("owner-address")
+	other := []byte("other-address")
+	upgradeable := (&vmcommon.CodeMetadata{Upgradeable: true}).ToBytes()
+	notUpgradeable := (&vmcommon.CodeMetadata{Upgradeable: false}).ToBytes()
+
+	newContract := func(codeMetadata []byte) state.UserAccountHandler {
+		acnt, err := state.NewUserAccount([]byte("contract-address"))
+		require.Nil(t, err)
+		acnt.SetCodeMetadata(codeMetadata)
+		acnt.SetOwnerAddress(owner)
+		return acnt
+	}
+
+	tests := []struct {
+		name     string
+		function string
+		contract state.UserAccountHandler
+		caller   []byte
+		expected error
+	}{
+		{
+			name:     "not an upgrade call",
+			function: "doSomething",
+			contract: nil,
+			caller:   other,
+			expected: nil,
+		},
+		{
+			name:     "existing account without code metadata is not a contract",
+			function: upgradeFunctionName,
+			contract: newContract(nil),
+			caller:   owner,
+			expected: process.ErrUpgradeContractNotFound,
+		},
+		{
+			name:     "metadata shorter than two bytes decodes as not upgradeable",
+			function: upgradeFunctionName,
+			contract: newContract([]byte{vmcommon.MetadataUpgradeable}),
+			caller:   owner,
+			expected: process.ErrUpgradeContractNotUpgradeable,
+		},
+		{
+			name:     "metadata longer than two bytes decodes as not upgradeable",
+			function: upgradeFunctionName,
+			contract: newContract([]byte{vmcommon.MetadataUpgradeable, 0x00, 0x00}),
+			caller:   owner,
+			expected: process.ErrUpgradeContractNotUpgradeable,
+		},
+		{
+			name:     "upgradeable contract with no owner refuses any caller",
+			function: upgradeFunctionName,
+			contract: func() state.UserAccountHandler {
+				acnt := newContract(upgradeable)
+				acnt.SetOwnerAddress(nil)
+				return acnt
+			}(),
+			caller:   other,
+			expected: process.ErrUpgradeCallerNotOwner,
+		},
+		{
+			name:     "owner on non-upgradeable contract",
+			function: upgradeFunctionName,
+			contract: newContract(notUpgradeable),
+			caller:   owner,
+			expected: process.ErrUpgradeContractNotUpgradeable,
+		},
+		{
+			name:     "non-owner on upgradeable contract",
+			function: upgradeFunctionName,
+			contract: newContract(upgradeable),
+			caller:   other,
+			expected: process.ErrUpgradeCallerNotOwner,
+		},
+		{
+			name:     "non-owner on non-upgradeable contract reports not upgradeable",
+			function: upgradeFunctionName,
+			contract: newContract(notUpgradeable),
+			caller:   other,
+			expected: process.ErrUpgradeContractNotUpgradeable,
+		},
+		{
+			name:     "owner on upgradeable contract",
+			function: upgradeFunctionName,
+			contract: newContract(upgradeable),
+			caller:   owner,
+			expected: nil,
+		},
+	}
+
+	sc, err := NewSmartContractProcessor(createMockSmartContractProcessorArguments())
+	require.Nil(t, err)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vmInput := &vmcommon.ContractCallInput{Function: tt.function}
+			vmInput.CallerAddr = tt.caller
+
+			err := sc.checkUpgradePermission(tt.contract, vmInput)
+			require.Equal(t, tt.expected, err)
+		})
+	}
+}
+
+// The refusal text travels through ProcessIfError to the caller unchanged, with
+// the result code still VMUserError.
+func TestScProcessor_ExecuteSmartContractTransactionUpgradeNotUpgradeable(t *testing.T) {
+	t.Parallel()
+
+	argParser := &contextmock.ArgumentParserMock{}
+	vmContainer := &contextmock.VMContainerMock{}
+	arguments := createMockSmartContractProcessorArguments()
+	arguments.VmContainer = vmContainer
+	arguments.ArgsParser = argParser
+
+	contract := transaction.SmartContract{
+		Type:      transaction.SmartContract_SCInvoke,
+		CallValue: map[string]*transaction.CallValue{"KLV": {Amount: 45}},
+		Address:   core.ZeroAddress,
+	}
+	tx, _ := createTransactionMock(&contract, transaction.TXContract_SmartContractType, []byte("SRC"), 0, [][]byte{[]byte("upgradeContract@0500@0000")})
+
+	computedHash, err := tools.CalculateHash(arguments.Marshalizer, arguments.Hasher, tx.RawData)
+	require.Nil(t, err)
+
+	ctx := kapp.NewKappContext(kapp.ArgsNewKAppContext{
+		OriginalSender: tx.GetSender(),
+		ContractID:     0,
+		ContractType:   tx.RawData.GetContract()[0].Type,
+		Block:          &block.Block{},
+		TxHash:         computedHash,
+		TX:             tx,
+		IsScSimulation: true,
+	})
+
+	tc, err := tx.RawData.Contract[ctx.ContractID()].GetSmartContract()
+	require.Nil(t, err)
+
+	arguments.BlockChainHook = &contextmock.BlockchainHookStub{
+		GetKAppControllerCalled: func() kapp.KAppController {
+			kappArgs := kappcontroller.ArgsNewKApp{
+				Hasher:         arguments.Hasher,
+				Marshalizer:    arguments.Marshalizer,
+				PubkeyConv:     arguments.PubkeyConv,
+				ForkController: arguments.ForkController,
+				AccountsCacher: arguments.AccountsCacher,
+				RatingsData:    &commommock.RatingsInfoMock{},
+			}
+
+			kappCtrl, err := kappcontroller.NewKappController(kappArgs)
+			require.Nil(t, err)
+			_ = kappCtrl.GetAccountsKApp().SetAccountsCacher(arguments.AccountsCacher)
+			_ = kappCtrl.GetAccountsKApp().SetKAppController(kappCtrl)
+			_ = kappCtrl.GetKDAKApp().SetAccountsCacher(arguments.AccountsCacher)
+			_ = kappCtrl.GetKDAKApp().SetKAppController(kappCtrl)
+
+			kappCtrl.SetCurrentKAppContext(ctx)
+
+			return kappCtrl
+		},
+	}
+
+	sc, err := NewSmartContractProcessor(arguments)
+	require.NotNil(t, sc)
+	require.Nil(t, err)
+
+	acntSrc, acntDst := initAccounts(tx, arguments.AccountsCacher, contract.CallValue["KLV"].Amount*2)
+
+	// the sender owns the contract, but it was deployed without the upgradeable flag
+	acntDst.SetCode([]byte("code"))
+	acntDst.SetCodeMetadata((&vmcommon.CodeMetadata{Upgradeable: false}).ToBytes())
+	acntDst.SetOwnerAddress(tx.GetSender())
+	argParser.ParseCallDataCalled = func(data string) (string, [][]byte, error) {
+		return upgradeFunctionName, nil, nil
+	}
+	vmCalled := false
+	vmContainer.GetCalled = func(key []byte) (vmcommon.VMExecutionHandler, error) {
+		vmCalled = true
+		return nil, errors.New("vm must not be reached")
+	}
+
+	returnCode, err := sc.ExecuteSmartContractTransaction(ctx, tc, acntSrc, acntDst)
+	require.False(t, vmCalled)
+	require.Equal(t, vmcommon.VMUserError, returnCode)
+	require.EqualError(t, err, process.ErrUpgradeContractNotUpgradeable.Error())
 }
 
 func TestScProcessor_ExecuteSmartContractTransactionVMRunError(t *testing.T) {
@@ -1806,14 +2208,19 @@ func newNFTAccountsKappForCallValue(
 ) kapp.AccountsKapp {
 	t.Helper()
 
+	nftRecord := commommock.NFTHolderRecord(1)
+	take := func(gotAssetID, gotInternalID []byte) ([]byte, error) {
+		assert.Equal(t, assetID, gotAssetID)
+		assert.Equal(t, internalID, gotInternalID)
+		*subInternalCalled = true
+		return nftRecord, nil
+	}
+
 	src := &commommock.UserAccountHandlerStub{
 		AddressBytesCalled: func() []byte { return sender },
-		SubInternalKDACalled: func(gotAssetID, gotInternalID []byte) ([]byte, error) {
-			assert.Equal(t, assetID, gotAssetID)
-			assert.Equal(t, internalID, gotInternalID)
-			*subInternalCalled = true
-			return []byte("nft-data"), nil
-		},
+		// The V7 plan reads the holder record before anything moves.
+		RetrieveValueCalled:  func([]byte) ([]byte, error) { return commommock.NFTHolderRecord(1), nil },
+		SubInternalKDACalled: take,
 		SubFromBalanceWithNonceCalled: func(value int64, _, _ []byte, _ bool, _ ...*kapps.UserKDA) error {
 			t.Fatalf("balance path called for true NFT with value %d", value)
 			return nil
@@ -1824,7 +2231,7 @@ func newNFTAccountsKappForCallValue(
 		AddInternalKDACalled: func(gotAssetID, gotInternalID, data []byte) error {
 			assert.Equal(t, assetID, gotAssetID)
 			assert.Equal(t, internalID, gotInternalID)
-			assert.Equal(t, []byte("nft-data"), data)
+			assert.Equal(t, nftRecord, data)
 			*addInternalCalled = true
 			return nil
 		},
@@ -2250,6 +2657,208 @@ func TestScProcessor_DeleteAccounts(t *testing.T) {
 	}
 }
 
+// sharedCodeProcessor drives deploy and delete VM outputs through processVMOutput on a
+// real trie-backed accounts cacher, one transaction at a time, and reads the reference
+// count of the code entry shared by every contract deployed from the same bytecode.
+type sharedCodeProcessor struct {
+	t           *testing.T
+	sc          *scProcessor
+	adb         *state.AccountsDB
+	trieGet     func([]byte) ([]byte, error)
+	cacher      state.AccountsCacher
+	marshalizer marshal.Marshalizer
+	code        []byte
+	codeHash    []byte
+	metadata    []byte
+}
+
+func newSharedCodeProcessor(t *testing.T, fixV6 bool) *sharedCodeProcessor {
+	hasher := &sha256.Sha256{}
+	marshalizer := marshal.NewProtoMarshalizer()
+	storageManager, err := trie.NewTrieStorageManagerWithoutPruning(createMemUnit())
+	require.Nil(t, err)
+	tr, err := trie.NewTrie(storageManager, marshalizer, hasher, 5)
+	require.Nil(t, err)
+	adb, err := state.NewAccountsDB(tr, hasher, marshalizer, factory.NewAccountCreator(), core.Normal)
+	require.Nil(t, err)
+	cacher, err := state.NewAccountsCacher(state.ArgsAcccountCacher{Accounts: adb, Kapps: adb, Peers: adb})
+	require.Nil(t, err)
+
+	args := createMockSmartContractProcessorArguments()
+	args.AccountsCacher = cacher
+	args.ForkController = commommock.NewForkControllerStub().SetFork("FixAuditChangesV6", fixV6)
+	args.BlockChainHook = &contextmock.BlockchainHookStub{
+		FilterCodeMetadataForUpgradeCalled: func(input []byte) ([]byte, error) {
+			return input, nil
+		},
+	}
+	sc, err := NewSmartContractProcessor(args)
+	require.Nil(t, err)
+
+	code := []byte("shared contract bytecode")
+	return &sharedCodeProcessor{
+		t:           t,
+		sc:          sc,
+		adb:         adb,
+		trieGet:     tr.Get,
+		cacher:      cacher,
+		marshalizer: marshalizer,
+		code:        code,
+		codeHash:    hasher.Compute(string(code)),
+		metadata:    []byte{vmcommon.MetadataUpgradeable, 0},
+	}
+}
+
+func sharedCodeSCAddress(id byte) []byte {
+	address := make([]byte, 32)
+	copy(address[core.NumInitCharactersForScAddress-core.VMTypeLen:], common.WasmVirtualMachine)
+	address[31] = id
+	return address
+}
+
+func (p *sharedCodeProcessor) processTx(vmOutput *vmcommon.VMOutput) {
+	p.cacher.ResetAll(true)
+	ctx := kapp.NewKappContext(kapp.ArgsNewKAppContext{Block: &block.Block{}, IsScSimulation: true})
+	require.Nil(p.t, p.sc.processVMOutput(ctx, vmOutput))
+	require.Nil(p.t, p.cacher.SaveAll())
+}
+
+func (p *sharedCodeProcessor) deploy(address, owner []byte) {
+	p.processTx(&vmcommon.VMOutput{
+		OutputAccounts: map[string]*vmcommon.OutputAccount{
+			string(address): {
+				Address:             address,
+				Code:                p.code,
+				CodeMetadata:        p.metadata,
+				CodeDeployerAddress: owner,
+			},
+		},
+	})
+}
+
+func (p *sharedCodeProcessor) delete(deleted ...[]byte) {
+	p.processTx(&vmcommon.VMOutput{DeletedAccounts: deleted})
+}
+
+// references returns NumReferences of the shared code entry, or 0 once it is removed.
+func (p *sharedCodeProcessor) references() uint32 {
+	raw, err := p.trieGet(p.codeHash)
+	require.Nil(p.t, err)
+	if len(raw) == 0 {
+		return 0
+	}
+
+	entry := &state.CodeEntry{}
+	require.Nil(p.t, p.marshalizer.Unmarshal(entry, raw))
+	return entry.NumReferences
+}
+
+func (p *sharedCodeProcessor) codeLoadable(address []byte) bool {
+	p.cacher.ResetAll(true)
+	acc, err := p.cacher.GetExistingUser(address)
+	require.Nil(p.t, err)
+	return len(p.cacher.GetCode(acc.GetCodeHash())) != 0
+}
+
+func TestScProcessor_DeleteAccountsSharedCode(t *testing.T) {
+	t.Parallel()
+
+	first := sharedCodeSCAddress(1)
+	second := sharedCodeSCAddress(2)
+	firstOwner := []byte("first-owner-address-00000000000")
+	secondOwner := []byte("second-owner-address-0000000000")
+
+	newDeployed := func(t *testing.T, fixV6 bool) *sharedCodeProcessor {
+		p := newSharedCodeProcessor(t, fixV6)
+		p.deploy(first, firstOwner)
+		p.deploy(second, secondOwner)
+		require.Equal(t, uint32(2), p.references())
+		return p
+	}
+
+	t.Run("single delete decrements the shared entry once", func(t *testing.T) {
+		t.Parallel()
+
+		p := newDeployed(t, true)
+		p.delete(second)
+
+		require.Equal(t, uint32(1), p.references())
+		require.True(t, p.codeLoadable(first))
+		require.False(t, p.codeLoadable(second))
+	})
+
+	t.Run("address listed more than once decrements once", func(t *testing.T) {
+		t.Parallel()
+
+		p := newDeployed(t, true)
+		p.delete(second, second, second)
+
+		require.Equal(t, uint32(1), p.references())
+		require.True(t, p.codeLoadable(first))
+	})
+
+	t.Run("deleting again in later transactions has no effect", func(t *testing.T) {
+		t.Parallel()
+
+		p := newDeployed(t, true)
+		for i := 0; i < 3; i++ {
+			p.delete(second)
+		}
+
+		require.Equal(t, uint32(1), p.references())
+		require.True(t, p.codeLoadable(first))
+	})
+
+	t.Run("repeated deploy and delete keeps the count", func(t *testing.T) {
+		t.Parallel()
+
+		p := newDeployed(t, true)
+		for i := byte(0); i < 5; i++ {
+			other := sharedCodeSCAddress(10 + i)
+			p.deploy(other, secondOwner)
+			p.delete(other)
+			require.Equal(t, uint32(2), p.references())
+		}
+		require.True(t, p.codeLoadable(first))
+	})
+
+	t.Run("revert restores the shared entry", func(t *testing.T) {
+		t.Parallel()
+
+		p := newDeployed(t, true)
+		snapshot := p.adb.JournalLen()
+		p.delete(second)
+		require.Equal(t, uint32(1), p.references())
+
+		require.Nil(t, p.adb.RevertToSnapshot(snapshot))
+
+		require.Equal(t, uint32(2), p.references())
+		require.True(t, p.codeLoadable(second))
+	})
+
+	t.Run("deleting the last reference removes the entry", func(t *testing.T) {
+		t.Parallel()
+
+		p := newDeployed(t, true)
+		p.delete(second)
+		p.delete(first)
+
+		require.Equal(t, uint32(0), p.references())
+		require.False(t, p.codeLoadable(first))
+	})
+
+	// Below FixAuditChangesV6 the legacy accounting is reproduced so that pre-fork
+	// blocks replay to the same state.
+	t.Run("before FixAuditChangesV6 the legacy accounting is kept", func(t *testing.T) {
+		t.Parallel()
+
+		p := newDeployed(t, false)
+		p.delete(second)
+
+		require.Equal(t, uint32(0), p.references())
+	})
+}
+
 // TestSetVMExecutionMode tests setting the execution mode
 func TestSetVMExecutionMode(t *testing.T) {
 	t.Parallel()
@@ -2320,7 +2929,7 @@ func TestScProcessor_ProcessSCOutputAccountsRejectsProtectedKeyWrite(t *testing.
 	tx, _ := createTransactionMock(&contract, transaction.TXContract_SmartContractType, []byte("SRC"), 0, [][]byte{[]byte("data")})
 	ctx := createDefaultContext(tx)
 
-	address := []byte("output-account-address")
+	address := []byte("output-account-address-32-bytes!")
 	buildAccounts := func(offset []byte, written bool) []*vmcommon.OutputAccount {
 		return []*vmcommon.OutputAccount{
 			{
@@ -2350,5 +2959,671 @@ func TestScProcessor_ProcessSCOutputAccountsRejectsProtectedKeyWrite(t *testing.
 	t.Run("vm internal key is persisted", func(t *testing.T) {
 		err := sc.processSCOutputAccounts(ctx, &vmcommon.VMOutput{}, buildAccounts([]byte(kapps.ProtectedKleverKeyPrefix+"VM@box"), true))
 		require.NoError(t, err)
+	})
+}
+
+func TestScProcessor_ProcessSCOutputAccountsRejectsOverLimitStorageKeyWrite(t *testing.T) {
+	t.Parallel()
+
+	arguments := createMockSmartContractProcessorArguments()
+	sc, err := NewSmartContractProcessor(arguments)
+	require.Nil(t, err)
+
+	preForkArguments := createMockSmartContractProcessorArguments()
+	preForkArguments.ForkController, err = fork.NewForkController(config.EnableEpochs{FixAuditChangesV6: 100}, &commommock.EpochNotifierStub{})
+	require.Nil(t, err)
+	preForkSc, err := NewSmartContractProcessor(preForkArguments)
+	require.Nil(t, err)
+
+	contract := transaction.SmartContract{
+		Type:      transaction.SmartContract_SCDeploy,
+		CallValue: map[string]*transaction.CallValue{"KLV": {Amount: 0}},
+	}
+	tx, _ := createTransactionMock(&contract, transaction.TXContract_SmartContractType, []byte("SRC"), 0, [][]byte{[]byte("data")})
+	ctx := createDefaultContext(tx)
+
+	address := []byte("output-account-address-32-bytes!")
+	buildAccounts := func(offset []byte, data []byte, written bool) []*vmcommon.OutputAccount {
+		return []*vmcommon.OutputAccount{
+			{
+				Address: address,
+				StorageUpdates: map[string]*vmcommon.StorageUpdate{
+					string(offset): {Offset: offset, Data: data, Written: written},
+				},
+			},
+		}
+	}
+
+	isPersisted := func(processor *scProcessor, key []byte) bool {
+		acc, errLoad := processor.getAccountFromAddress(address)
+		require.Nil(t, errLoad)
+		_, found := acc.DataTrieTracker().DirtyData()[string(key)]
+		return found
+	}
+
+	keyAtLimit := bytes.Repeat([]byte("a"), common.MaxStorageKeyLength)
+	keyOverLimit := bytes.Repeat([]byte("b"), common.MaxStorageKeyLength+1)
+	readOnlyKeyOverLimit := bytes.Repeat([]byte("c"), common.MaxStorageKeyLength+1)
+	readOnlyKey := []byte("regular")
+
+	t.Run("written over-limit key is rejected", func(t *testing.T) {
+		err := sc.processSCOutputAccounts(ctx, &vmcommon.VMOutput{}, buildAccounts(keyOverLimit, []byte("data"), true))
+		require.Equal(t, process.ErrStorageKeyTooLong, err)
+		require.False(t, isPersisted(sc, keyOverLimit))
+	})
+
+	t.Run("read-only over-limit key is not persisted", func(t *testing.T) {
+		err := sc.processSCOutputAccounts(ctx, &vmcommon.VMOutput{}, buildAccounts(readOnlyKeyOverLimit, []byte("data"), false))
+		require.NoError(t, err)
+		require.False(t, isPersisted(sc, readOnlyKeyOverLimit))
+	})
+
+	t.Run("read-only regular key is not re-saved", func(t *testing.T) {
+		err := sc.processSCOutputAccounts(ctx, &vmcommon.VMOutput{}, buildAccounts(readOnlyKey, []byte("data"), false))
+		require.NoError(t, err)
+		require.False(t, isPersisted(sc, readOnlyKey))
+	})
+
+	t.Run("deleted over-limit key is not rejected", func(t *testing.T) {
+		err := sc.processSCOutputAccounts(ctx, &vmcommon.VMOutput{}, buildAccounts(keyOverLimit, nil, true))
+		require.NoError(t, err)
+		require.True(t, isPersisted(sc, keyOverLimit))
+	})
+
+	t.Run("key at the limit is persisted", func(t *testing.T) {
+		err := sc.processSCOutputAccounts(ctx, &vmcommon.VMOutput{}, buildAccounts(keyAtLimit, []byte("data"), true))
+		require.NoError(t, err)
+		require.True(t, isPersisted(sc, keyAtLimit))
+	})
+
+	t.Run("over-limit key is persisted before FixAuditChangesV6", func(t *testing.T) {
+		err := preForkSc.processSCOutputAccounts(ctx, &vmcommon.VMOutput{}, buildAccounts(keyOverLimit, []byte("data"), true))
+		require.NoError(t, err)
+		require.True(t, isPersisted(preForkSc, keyOverLimit))
+	})
+
+	t.Run("read-only key is re-saved before FixAuditChangesV6", func(t *testing.T) {
+		err := preForkSc.processSCOutputAccounts(ctx, &vmcommon.VMOutput{}, buildAccounts(readOnlyKeyOverLimit, []byte("data"), false))
+		require.NoError(t, err)
+		require.True(t, isPersisted(preForkSc, readOnlyKeyOverLimit))
+	})
+}
+
+// TestScProcessor_SaveStorageUpdatesFirstFailureInKeyOrder pins which guard rejects an output account carrying
+// two bad updates: from FixAuditChangesV7 the updates are visited in key order, so the error is the same on
+// every run instead of following Go's random map order (KLC-2770).
+func TestScProcessor_SaveStorageUpdatesFirstFailureInKeyOrder(t *testing.T) {
+	t.Parallel()
+
+	contract := transaction.SmartContract{
+		Type:      transaction.SmartContract_SCDeploy,
+		CallValue: map[string]*transaction.CallValue{"KLV": {Amount: 0}},
+	}
+	tx, _ := createTransactionMock(&contract, transaction.TXContract_SmartContractType, []byte("SRC"), 0, [][]byte{[]byte("data")})
+	ctx := createDefaultContext(tx)
+
+	// "KDA/..." sorts before the over-limit "a..." key, so the protected-key guard must fire first
+	protectedKey := []byte("KDA/FAKE")
+	keyOverLimit := bytes.Repeat([]byte("a"), common.MaxStorageKeyLength+1)
+	outputAccounts := []*vmcommon.OutputAccount{
+		{
+			Address: []byte("output-account-address-32-bytes!"),
+			StorageUpdates: map[string]*vmcommon.StorageUpdate{
+				string(keyOverLimit): {Offset: keyOverLimit, Data: []byte("data"), Written: true},
+				string(protectedKey): {Offset: protectedKey, Data: []byte("forged"), Written: true},
+			},
+		},
+	}
+
+	t.Run("first failing key in order wins from FixAuditChangesV7", func(t *testing.T) {
+		sc, err := NewSmartContractProcessor(createMockSmartContractProcessorArguments())
+		require.Nil(t, err)
+		require.True(t, sc.forkController.FixAuditChangesV7())
+
+		for i := 0; i < 100; i++ {
+			err = sc.processSCOutputAccounts(ctx, &vmcommon.VMOutput{}, outputAccounts)
+			require.Equal(t, process.ErrStoreProtectedKey, err, "run %d", i)
+		}
+	})
+
+	t.Run("either guard may fire before FixAuditChangesV7", func(t *testing.T) {
+		arguments := createMockSmartContractProcessorArguments()
+		forkController, err := fork.NewForkController(config.EnableEpochs{FixAuditChangesV7: 100}, &commommock.EpochNotifierStub{})
+		require.Nil(t, err)
+		arguments.ForkController = forkController
+		sc, err := NewSmartContractProcessor(arguments)
+		require.Nil(t, err)
+
+		seen := make(map[error]bool)
+		for i := 0; i < 100; i++ {
+			err = sc.processSCOutputAccounts(ctx, &vmcommon.VMOutput{}, outputAccounts)
+			require.True(t, errors.Is(err, process.ErrStoreProtectedKey) || errors.Is(err, process.ErrStorageKeyTooLong), "unexpected error %v", err)
+			seen[err] = true
+		}
+		require.Len(t, seen, 2, "pre-fork order must stay Go's map order")
+	})
+}
+
+// TestScProcessor_PrintScDeployedOnlyWrittenCodeInAddressOrder pins the contracts a deploy records an SCTrigger
+// receipt for: from FixAuditChangesV7 only the contracts whose code it writes, in address order on every node;
+// before, every contract account in the output, in map order (KLC-2770).
+func TestScProcessor_PrintScDeployedOnlyWrittenCodeInAddressOrder(t *testing.T) {
+	t.Parallel()
+
+	scAddress := func(last byte) []byte {
+		addr := make([]byte, 32)
+		copy(addr[core.NumInitCharactersForScAddress-core.VMTypeLen:], common.WasmVirtualMachine)
+		addr[31] = last
+		return addr
+	}
+	deployedLow, deployedHigh, touched := scAddress(0x01), scAddress(0xf0), scAddress(0x80)
+	user := bytes.Repeat([]byte{0x42}, 32)
+	vmOutput := &vmcommon.VMOutput{OutputAccounts: map[string]*vmcommon.OutputAccount{
+		string(deployedHigh): {Address: deployedHigh, Code: []byte("code")},
+		string(touched):      {Address: touched},
+		string(deployedLow):  {Address: deployedLow, Code: []byte("code")},
+		string(user):         {Address: user},
+	}}
+
+	t.Run("written code only, in address order, from FixAuditChangesV7", func(t *testing.T) {
+		sc, err := NewSmartContractProcessor(createMockSmartContractProcessorArguments())
+		require.Nil(t, err)
+		require.True(t, sc.forkController.FixAuditChangesV7())
+
+		for i := 0; i < 50; i++ {
+			require.Equal(t, [][]byte{deployedLow, deployedHigh}, sc.printScDeployed([]byte("sender"), vmOutput), "run %d", i)
+		}
+	})
+
+	t.Run("every contract account, in map order, before FixAuditChangesV7", func(t *testing.T) {
+		arguments := createMockSmartContractProcessorArguments()
+		forkController, err := fork.NewForkController(config.EnableEpochs{FixAuditChangesV7: 100}, &commommock.EpochNotifierStub{})
+		require.Nil(t, err)
+		arguments.ForkController = forkController
+		sc, err := NewSmartContractProcessor(arguments)
+		require.Nil(t, err)
+
+		sorted := [][]byte{deployedLow, touched, deployedHigh}
+		unsorted := false
+		for i := 0; i < 50; i++ {
+			deployed := sc.printScDeployed([]byte("sender"), vmOutput)
+			require.ElementsMatch(t, sorted, deployed)
+			unsorted = unsorted || !assert.ObjectsAreEqual(sorted, deployed)
+		}
+		require.True(t, unsorted, "pre-fork order must stay Go's map order")
+	})
+}
+
+func newOutputAccountAddressProcessor(t *testing.T, fixV6 bool) (*scProcessor, ArgsNewSmartContractProcessor) {
+	arguments := createMockSmartContractProcessorArguments()
+	if !fixV6 {
+		forkController, err := fork.NewForkController(config.EnableEpochs{FixAuditChangesV6: 100}, &commommock.EpochNotifierStub{})
+		require.Nil(t, err)
+		arguments.ForkController = forkController
+	}
+	sc, err := NewSmartContractProcessor(arguments)
+	require.Nil(t, err)
+
+	return sc, arguments
+}
+
+// userAccountExists reports whether a user account is held under address, first in the
+// accounts cacher and then, once flushed and reset, in the accounts trie
+func userAccountExists(t *testing.T, cacher state.AccountsCacher, address []byte) (bool, bool) {
+	_, errCached := cacher.GetExistingUser(address)
+	require.Nil(t, cacher.SaveAll())
+	cacher.ResetAll(true)
+	_, errStored := cacher.GetExistingUser(address)
+
+	return errCached == nil, errStored == nil
+}
+
+func TestScProcessor_ProcessSCOutputAccountsRejectsInvalidAddressLength(t *testing.T) {
+	t.Parallel()
+
+	contract := transaction.SmartContract{
+		Type:      transaction.SmartContract_SCInvoke,
+		CallValue: map[string]*transaction.CallValue{"KLV": {Amount: 0}},
+	}
+	tx, _ := createTransactionMock(&contract, transaction.TXContract_SmartContractType, []byte("SRC"), 0, [][]byte{[]byte("data")})
+
+	buildAccounts := func(address []byte) []*vmcommon.OutputAccount {
+		return []*vmcommon.OutputAccount{
+			{
+				Address: address,
+				StorageUpdates: map[string]*vmcommon.StorageUpdate{
+					"key": {Offset: []byte("key"), Data: []byte("data"), Written: true},
+				},
+			},
+		}
+	}
+
+	for _, addressLen := range []int{31, 33} {
+		address := bytes.Repeat([]byte{0x01}, addressLen)
+
+		t.Run(fmt.Sprintf("%d-byte account is rejected after FixAuditChangesV6", addressLen), func(t *testing.T) {
+			t.Parallel()
+
+			sc, arguments := newOutputAccountAddressProcessor(t, true)
+			err := sc.processSCOutputAccounts(createDefaultContext(tx), &vmcommon.VMOutput{}, buildAccounts(address))
+			require.ErrorIs(t, err, process.ErrInvalidOutputAccountAddressLength)
+
+			cached, stored := userAccountExists(t, arguments.AccountsCacher, address)
+			require.False(t, cached)
+			require.False(t, stored)
+		})
+
+		t.Run(fmt.Sprintf("%d-byte account is persisted before FixAuditChangesV6", addressLen), func(t *testing.T) {
+			t.Parallel()
+
+			sc, arguments := newOutputAccountAddressProcessor(t, false)
+			err := sc.processSCOutputAccounts(createDefaultContext(tx), &vmcommon.VMOutput{}, buildAccounts(address))
+			require.NoError(t, err)
+
+			cached, stored := userAccountExists(t, arguments.AccountsCacher, address)
+			require.True(t, cached)
+			require.True(t, stored)
+		})
+	}
+
+	for _, fixV6 := range []bool{true, false} {
+		t.Run(fmt.Sprintf("32-byte account is persisted (FixAuditChangesV6=%v)", fixV6), func(t *testing.T) {
+			t.Parallel()
+
+			address := bytes.Repeat([]byte{0x01}, 32)
+			sc, arguments := newOutputAccountAddressProcessor(t, fixV6)
+			err := sc.processSCOutputAccounts(createDefaultContext(tx), &vmcommon.VMOutput{}, buildAccounts(address))
+			require.NoError(t, err)
+
+			cached, stored := userAccountExists(t, arguments.AccountsCacher, address)
+			require.True(t, cached)
+			require.True(t, stored)
+		})
+	}
+}
+
+func TestScProcessor_ExecuteSmartContractTransactionInvalidOutputAccountAddressLength(t *testing.T) {
+	t.Parallel()
+
+	const gasLimit = uint64(1000)
+	const gasRemaining = uint64(400)
+
+	execute := func(t *testing.T, fixV6 bool, isSimulation bool, outputAddress []byte) (vmcommon.ReturnCode, kapp.KappContext, state.AccountsCacher, error) {
+		_, arguments := newOutputAccountAddressProcessor(t, fixV6)
+		arguments.ArgsParser = &contextmock.ArgumentParserMock{}
+		arguments.VmContainer = &contextmock.VMContainerMock{
+			GetCalled: func(key []byte) (vmcommon.VMExecutionHandler, error) {
+				return &contextmock.VMExecutionHandlerStub{
+					RunSmartContractCallCalled: func(input *vmcommon.ContractCallInput) (*vmcommon.VMOutput, error) {
+						return &vmcommon.VMOutput{
+							ReturnCode:   vmcommon.Ok,
+							GasRemaining: gasRemaining,
+							OutputAccounts: map[string]*vmcommon.OutputAccount{
+								string(outputAddress): {Address: outputAddress},
+							},
+						}, nil
+					},
+				}, nil
+			},
+		}
+
+		contract := transaction.SmartContract{
+			Type:      transaction.SmartContract_SCInvoke,
+			CallValue: map[string]*transaction.CallValue{"KLV": {Amount: 45}},
+			Address:   core.ZeroAddress,
+		}
+		tx, _ := createTransactionMock(&contract, transaction.TXContract_SmartContractType, []byte("SRC"), 0, [][]byte{[]byte("abba@0500@0000")})
+		tx.GasLimit = gasLimit
+
+		computedHash, err := tools.CalculateHash(arguments.Marshalizer, arguments.Hasher, tx.RawData)
+		require.Nil(t, err)
+
+		ctx := kapp.NewKappContext(kapp.ArgsNewKAppContext{
+			OriginalSender: tx.GetSender(),
+			ContractID:     0,
+			ContractType:   tx.RawData.GetContract()[0].Type,
+			Block:          &block.Block{},
+			TxHash:         computedHash,
+			TX:             tx,
+			IsScSimulation: isSimulation,
+		})
+
+		tc, err := tx.RawData.Contract[ctx.ContractID()].GetSmartContract()
+		require.Nil(t, err)
+
+		arguments.BlockChainHook = &contextmock.BlockchainHookStub{
+			GetKAppControllerCalled: func() kapp.KAppController {
+				kappCtrl, errCtrl := kappcontroller.NewKappController(kappcontroller.ArgsNewKApp{
+					Hasher:         arguments.Hasher,
+					Marshalizer:    arguments.Marshalizer,
+					PubkeyConv:     arguments.PubkeyConv,
+					ForkController: arguments.ForkController,
+					AccountsCacher: arguments.AccountsCacher,
+					RatingsData:    &commommock.RatingsInfoMock{},
+				})
+				require.Nil(t, errCtrl)
+				_ = kappCtrl.GetAccountsKApp().SetAccountsCacher(arguments.AccountsCacher)
+				_ = kappCtrl.GetAccountsKApp().SetKAppController(kappCtrl)
+				_ = kappCtrl.GetKDAKApp().SetAccountsCacher(arguments.AccountsCacher)
+				_ = kappCtrl.GetKDAKApp().SetKAppController(kappCtrl)
+				kappCtrl.SetCurrentKAppContext(ctx)
+
+				return kappCtrl
+			},
+		}
+
+		sc, err := NewSmartContractProcessor(arguments)
+		require.Nil(t, err)
+
+		acntSrc, acntDst := initAccounts(tx, arguments.AccountsCacher, contract.CallValue["KLV"].Amount*2)
+		acntDst.SetCode([]byte("code"))
+
+		returnCode, err := sc.ExecuteSmartContractTransaction(ctx, tc, acntSrc, acntDst)
+		return returnCode, ctx, arguments.AccountsCacher, err
+	}
+
+	shortAddress := bytes.Repeat([]byte{0x01}, 31)
+
+	// the address check runs before processSCOutputAccounts' simulation guard, so each case runs on
+	// both paths: in a simulation, and in a real execution, which also saves storage updates
+	for _, isSimulation := range []bool{true, false} {
+		mode := fmt.Sprintf("simulation=%v", isSimulation)
+
+		t.Run(mode+"/short output account fails the transaction and charges the full gas after FixAuditChangesV6", func(t *testing.T) {
+			t.Parallel()
+
+			returnCode, ctx, cacher, err := execute(t, true, isSimulation, shortAddress)
+			require.Equal(t, vmcommon.VMExecutionFailed, returnCode)
+			require.EqualError(t, err, process.ErrInvalidOutputAccountAddressLength.Error())
+			require.Zero(t, ctx.GetGasLimit())
+
+			cached, stored := userAccountExists(t, cacher, shortAddress)
+			require.False(t, cached)
+			require.False(t, stored)
+		})
+
+		t.Run(mode+"/short output account succeeds before FixAuditChangesV6", func(t *testing.T) {
+			t.Parallel()
+
+			returnCode, ctx, cacher, err := execute(t, false, isSimulation, shortAddress)
+			require.Equal(t, vmcommon.Ok, returnCode)
+			require.NoError(t, err)
+			require.Equal(t, gasRemaining, ctx.GetGasLimit())
+
+			cached, stored := userAccountExists(t, cacher, shortAddress)
+			require.True(t, cached)
+			require.True(t, stored)
+		})
+
+		t.Run(mode+"/32-byte output account succeeds after FixAuditChangesV6", func(t *testing.T) {
+			t.Parallel()
+
+			address := bytes.Repeat([]byte{0x01}, 32)
+			returnCode, ctx, cacher, err := execute(t, true, isSimulation, address)
+			require.Equal(t, vmcommon.Ok, returnCode)
+			require.NoError(t, err)
+			require.Equal(t, gasRemaining, ctx.GetGasLimit())
+
+			cached, stored := userAccountExists(t, cacher, address)
+			require.True(t, cached)
+			require.True(t, stored)
+		})
+	}
+}
+
+func TestScProcessor_UpdateSmartContractCodeRejectsOverLimitCode(t *testing.T) {
+	t.Parallel()
+
+	arguments := createMockSmartContractProcessorArguments()
+	arguments.BlockChainHook = &contextmock.BlockchainHookStub{
+		FilterCodeMetadataForUpgradeCalled: func(input []byte) ([]byte, error) {
+			return input, nil
+		},
+	}
+	sc, err := NewSmartContractProcessor(arguments)
+	require.Nil(t, err)
+
+	preForkArguments := createMockSmartContractProcessorArguments()
+	preForkArguments.ForkController, err = fork.NewForkController(config.EnableEpochs{FixAuditChangesV7: 100}, &commommock.EpochNotifierStub{})
+	require.Nil(t, err)
+	preForkSc, err := NewSmartContractProcessor(preForkArguments)
+	require.Nil(t, err)
+
+	scAddress := sharedCodeSCAddress(1)
+	require.True(t, core.IsSmartContractAddress(scAddress))
+	deployer := []byte("deployer-address-32-bytes-long!!")
+	existingCode := []byte("existing-code")
+	codeAtLimit := bytes.Repeat([]byte("c"), int(common.MaxLeafSize))
+	codeOverLimit := bytes.Repeat([]byte("d"), int(common.MaxLeafSize)+1)
+
+	newAccount := func(owner []byte, metadata vmcommon.CodeMetadata) state.UserAccountHandler {
+		acc, errNew := state.NewUserAccount(scAddress)
+		require.Nil(t, errNew)
+		acc.SetOwnerAddress(owner)
+		acc.SetCodeMetadata(metadata.ToBytes())
+		return acc
+	}
+	// stores the code so the account is a real upgrade target, with a code hash GetCode resolves
+	deployedContractWithCode := func(cacher state.AccountsCacher, code []byte) state.UserAccountHandler {
+		acc, errLoad := cacher.LoadUser(scAddress)
+		require.Nil(t, errLoad)
+		acc.SetOwnerAddress(deployer)
+		metadata := vmcommon.CodeMetadata{Upgradeable: true}
+		acc.SetCodeMetadata(metadata.ToBytes())
+		acc.SetCode(code)
+		require.Nil(t, cacher.SaveAll())
+		cacher.ResetAll(true)
+
+		acc, errLoad = cacher.GetExistingUser(scAddress)
+		require.Nil(t, errLoad)
+		require.Equal(t, code, cacher.GetCode(acc.GetCodeHash()))
+		return acc
+	}
+	deployedContract := func(cacher state.AccountsCacher) state.UserAccountHandler {
+		return deployedContractWithCode(cacher, existingCode)
+	}
+	outputAccount := func(code []byte) *vmcommon.OutputAccount {
+		return &vmcommon.OutputAccount{
+			Address:             scAddress,
+			Code:                code,
+			CodeMetadata:        []byte{1, 0},
+			CodeDeployerAddress: deployer,
+		}
+	}
+
+	t.Run("deploy over the limit is rejected", func(t *testing.T) {
+		acc := newAccount(nil, vmcommon.CodeMetadata{})
+		metadataBefore := acc.GetCodeMetadata()
+		vmOutput := &vmcommon.VMOutput{}
+		err := sc.updateSmartContractCode(vmOutput, acc, outputAccount(codeOverLimit))
+		require.Equal(t, process.ErrContractCodeTooLarge, err)
+		require.Empty(t, acc.GetOwnerAddress())
+		require.Equal(t, metadataBefore, acc.GetCodeMetadata())
+		require.False(t, acc.HasNewCode())
+		require.Empty(t, vmOutput.Logs)
+	})
+
+	t.Run("upgrade over the limit is rejected", func(t *testing.T) {
+		acc := deployedContract(arguments.AccountsCacher)
+		metadataBefore := acc.GetCodeMetadata()
+		vmOutput := &vmcommon.VMOutput{}
+		err := sc.updateSmartContractCode(vmOutput, acc, outputAccount(codeOverLimit))
+		require.Equal(t, process.ErrContractCodeTooLarge, err)
+		require.Equal(t, deployer, acc.GetOwnerAddress())
+		require.Equal(t, metadataBefore, acc.GetCodeMetadata())
+		require.Equal(t, existingCode, arguments.AccountsCacher.GetCode(acc.GetCodeHash()))
+		require.False(t, acc.HasNewCode())
+		require.Empty(t, vmOutput.Logs)
+	})
+
+	t.Run("deploy at the limit is accepted", func(t *testing.T) {
+		acc := newAccount(nil, vmcommon.CodeMetadata{})
+		vmOutput := &vmcommon.VMOutput{}
+		err := sc.updateSmartContractCode(vmOutput, acc, outputAccount(codeAtLimit))
+		require.NoError(t, err)
+		require.Equal(t, deployer, acc.GetOwnerAddress())
+		require.True(t, acc.HasNewCode())
+		require.Len(t, vmOutput.Logs, 1)
+	})
+
+	t.Run("upgrade at the limit is accepted", func(t *testing.T) {
+		acc := deployedContract(arguments.AccountsCacher)
+		err := sc.updateSmartContractCode(&vmcommon.VMOutput{}, acc, outputAccount(codeAtLimit))
+		require.NoError(t, err)
+		require.True(t, acc.HasNewCode())
+	})
+
+	t.Run("metadata-only upgrade of over-limit code is accepted", func(t *testing.T) {
+		acc := deployedContractWithCode(arguments.AccountsCacher, codeOverLimit)
+		metadata := vmcommon.CodeMetadata{Upgradeable: true, Payable: true}
+		acc.SetCodeMetadata(metadata.ToBytes())
+		vmOutput := &vmcommon.VMOutput{}
+		err := sc.updateSmartContractCode(vmOutput, acc, outputAccount(codeOverLimit))
+		require.NoError(t, err)
+		require.Equal(t, outputAccount(codeOverLimit).CodeMetadata, acc.GetCodeMetadata())
+		require.Len(t, vmOutput.Logs, 1)
+	})
+
+	t.Run("over-limit code that is neither a deploy nor an upgrade is ignored", func(t *testing.T) {
+		acc := newAccount([]byte("another-owner"), vmcommon.CodeMetadata{Upgradeable: true})
+		err := sc.updateSmartContractCode(&vmcommon.VMOutput{}, acc, outputAccount(codeOverLimit))
+		require.NoError(t, err)
+		require.False(t, acc.HasNewCode())
+	})
+
+	t.Run("deploy over the limit is accepted before FixAuditChangesV7", func(t *testing.T) {
+		acc := newAccount(nil, vmcommon.CodeMetadata{})
+		err := preForkSc.updateSmartContractCode(&vmcommon.VMOutput{}, acc, outputAccount(codeOverLimit))
+		require.NoError(t, err)
+		require.Equal(t, deployer, acc.GetOwnerAddress())
+		require.True(t, acc.HasNewCode())
+	})
+
+	t.Run("upgrade over the limit is accepted before FixAuditChangesV7", func(t *testing.T) {
+		acc := deployedContract(preForkArguments.AccountsCacher)
+		err := preForkSc.updateSmartContractCode(&vmcommon.VMOutput{}, acc, outputAccount(codeOverLimit))
+		require.NoError(t, err)
+		require.True(t, acc.HasNewCode())
+	})
+}
+
+func TestScProcessor_ExecuteSmartContractTransactionOverLimitIndirectDeploy(t *testing.T) {
+	t.Parallel()
+
+	const gasLimit = uint64(1000)
+	const gasRemaining = uint64(400)
+
+	newScAddress := sharedCodeSCAddress(2)
+
+	// the VM output of a CreateContract hook: a new contract account carrying the code to deploy
+	execute := func(t *testing.T, fixV7 bool) (vmcommon.ReturnCode, kapp.KappContext, state.AccountsCacher, error) {
+		arguments := createMockSmartContractProcessorArguments()
+		if !fixV7 {
+			forkController, err := fork.NewForkController(config.EnableEpochs{FixAuditChangesV7: 100}, &commommock.EpochNotifierStub{})
+			require.Nil(t, err)
+			arguments.ForkController = forkController
+		}
+		arguments.VmContainer = &contextmock.VMContainerMock{
+			GetCalled: func(key []byte) (vmcommon.VMExecutionHandler, error) {
+				return &contextmock.VMExecutionHandlerStub{
+					RunSmartContractCallCalled: func(input *vmcommon.ContractCallInput) (*vmcommon.VMOutput, error) {
+						return &vmcommon.VMOutput{
+							ReturnCode:   vmcommon.Ok,
+							GasRemaining: gasRemaining,
+							OutputAccounts: map[string]*vmcommon.OutputAccount{
+								string(newScAddress): {
+									Address:             newScAddress,
+									Code:                bytes.Repeat([]byte("d"), int(common.MaxLeafSize)+1),
+									CodeMetadata:        []byte{1, 0},
+									CodeDeployerAddress: input.RecipientAddr,
+								},
+							},
+						}, nil
+					},
+				}, nil
+			},
+		}
+
+		contract := transaction.SmartContract{
+			Type:      transaction.SmartContract_SCInvoke,
+			CallValue: map[string]*transaction.CallValue{"KLV": {Amount: 45}},
+			Address:   core.ZeroAddress,
+		}
+		tx, _ := createTransactionMock(&contract, transaction.TXContract_SmartContractType, []byte("SRC"), 0, [][]byte{[]byte("abba@0500@0000")})
+		tx.GasLimit = gasLimit
+
+		computedHash, err := tools.CalculateHash(arguments.Marshalizer, arguments.Hasher, tx.RawData)
+		require.Nil(t, err)
+
+		ctx := kapp.NewKappContext(kapp.ArgsNewKAppContext{
+			OriginalSender: tx.GetSender(),
+			ContractType:   tx.RawData.GetContract()[0].Type,
+			Block:          &block.Block{},
+			TxHash:         computedHash,
+			TX:             tx,
+		})
+
+		tc, err := tx.RawData.Contract[ctx.ContractID()].GetSmartContract()
+		require.Nil(t, err)
+
+		arguments.BlockChainHook = &contextmock.BlockchainHookStub{
+			GetKAppControllerCalled: func() kapp.KAppController {
+				kappCtrl, errCtrl := kappcontroller.NewKappController(kappcontroller.ArgsNewKApp{
+					Hasher:         arguments.Hasher,
+					Marshalizer:    arguments.Marshalizer,
+					PubkeyConv:     arguments.PubkeyConv,
+					ForkController: arguments.ForkController,
+					AccountsCacher: arguments.AccountsCacher,
+					RatingsData:    &commommock.RatingsInfoMock{},
+				})
+				require.Nil(t, errCtrl)
+				_ = kappCtrl.GetAccountsKApp().SetAccountsCacher(arguments.AccountsCacher)
+				_ = kappCtrl.GetAccountsKApp().SetKAppController(kappCtrl)
+				_ = kappCtrl.GetKDAKApp().SetAccountsCacher(arguments.AccountsCacher)
+				_ = kappCtrl.GetKDAKApp().SetKAppController(kappCtrl)
+				kappCtrl.SetCurrentKAppContext(ctx)
+
+				return kappCtrl
+			},
+		}
+
+		sc, err := NewSmartContractProcessor(arguments)
+		require.Nil(t, err)
+
+		acntSrc, acntDst := initAccounts(tx, arguments.AccountsCacher, contract.CallValue["KLV"].Amount*2)
+		acntDst.SetCode([]byte("code"))
+
+		returnCode, err := sc.ExecuteSmartContractTransaction(ctx, tc, acntSrc, acntDst)
+		return returnCode, ctx, arguments.AccountsCacher, err
+	}
+
+	// flushes first, so a rejected deploy shows as no code in the trie rather than only as a failed lookup
+	storedCode := func(t *testing.T, cacher state.AccountsCacher) []byte {
+		require.Nil(t, cacher.SaveAll())
+		cacher.ResetAll(true)
+
+		acc, err := cacher.LoadUser(newScAddress)
+		require.Nil(t, err)
+		return cacher.GetCode(acc.GetCodeHash())
+	}
+
+	t.Run("over-limit indirect deploy fails the transaction and charges the full gas after FixAuditChangesV7", func(t *testing.T) {
+		t.Parallel()
+
+		returnCode, ctx, cacher, err := execute(t, true)
+		require.Equal(t, vmcommon.VMExecutionFailed, returnCode)
+		require.EqualError(t, err, process.ErrContractCodeTooLarge.Error())
+		require.Zero(t, ctx.GetGasLimit())
+		require.Empty(t, storedCode(t, cacher))
+	})
+
+	t.Run("over-limit indirect deploy succeeds before FixAuditChangesV7", func(t *testing.T) {
+		t.Parallel()
+
+		returnCode, ctx, cacher, err := execute(t, false)
+		require.Equal(t, vmcommon.Ok, returnCode)
+		require.NoError(t, err)
+		require.Equal(t, gasRemaining, ctx.GetGasLimit())
+		require.Len(t, storedCode(t, cacher), int(common.MaxLeafSize)+1)
 	})
 }

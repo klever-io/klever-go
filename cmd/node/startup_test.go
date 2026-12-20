@@ -1,0 +1,287 @@
+package main
+
+import (
+	"encoding/hex"
+	"flag"
+	"strings"
+	"testing"
+
+	logger "github.com/klever-io/klever-go-logger"
+	"github.com/klever-io/klever-go/common"
+	"github.com/klever-io/klever-go/config"
+	"github.com/klever-io/klever-go/core"
+	"github.com/klever-io/klever-go/data/endProcess"
+	"github.com/stretchr/testify/require"
+	"github.com/urfave/cli"
+)
+
+// newStartupContext builds a cli context with the startup flags under test
+// registered and the given command line parsed, the way the node sees them.
+func newStartupContext(t *testing.T, args ...string) *cli.Context {
+	t.Helper()
+
+	set := flag.NewFlagSet("node", flag.ContinueOnError)
+	keepOldEpochsData.Apply(set)
+	startInEpoch.Apply(set)
+	startInEpochCheckpoint.Apply(set)
+	require.NoError(t, set.Parse(args))
+
+	return cli.NewContext(nil, set, nil)
+}
+
+func TestApplyStoragePruningFlags_KeepOldEpochsDataTurnsCleaningOff(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Config{StoragePruning: config.StoragePruningConfig{CleanOldEpochsData: true}}
+	ctx := newStartupContext(t, "--keep-old-epochs-data")
+
+	applyStoragePruningFlags(ctx, &cfg, logger.GetOrCreate("test"))
+
+	require.False(t, cfg.StoragePruning.CleanOldEpochsData)
+}
+
+func TestApplyStoragePruningFlags_WithoutTheFlagKeepsTheConfig(t *testing.T) {
+	t.Parallel()
+
+	for _, cleanOldEpochsData := range []bool{true, false} {
+		cfg := config.Config{StoragePruning: config.StoragePruningConfig{CleanOldEpochsData: cleanOldEpochsData}}
+		ctx := newStartupContext(t)
+
+		applyStoragePruningFlags(ctx, &cfg, logger.GetOrCreate("test"))
+
+		require.Equal(t, cleanOldEpochsData, cfg.StoragePruning.CleanOldEpochsData)
+	}
+}
+
+func TestApplyStoragePruningFlags_ExplicitFalseNeverTurnsCleaningOn(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Config{StoragePruning: config.StoragePruningConfig{CleanOldEpochsData: false}}
+	ctx := newStartupContext(t, "--keep-old-epochs-data=false")
+
+	applyStoragePruningFlags(ctx, &cfg, logger.GetOrCreate("test"))
+
+	require.False(t, cfg.StoragePruning.CleanOldEpochsData)
+}
+
+func TestParseEpochStartCheckpoint(t *testing.T) {
+	t.Parallel()
+
+	hash := strings.Repeat("ab", 32)
+	prevHash := strings.Repeat("cd", 32)
+
+	checkpoint, err := parseEpochStartCheckpoint("12:"+hash+":"+prevHash, 32)
+	require.NoError(t, err)
+	require.Equal(t, uint32(12), checkpoint.Epoch)
+	require.Equal(t, hash, hex.EncodeToString(checkpoint.Hash))
+	require.Equal(t, prevHash, hex.EncodeToString(checkpoint.PrevHash))
+
+	for _, value := range []string{
+		"12:" + hash,
+		"12:" + hash + ":" + prevHash + ":" + hash,
+		"x:" + hash + ":" + prevHash,
+		"4294967296:" + hash + ":" + prevHash,
+		"12:" + hash[2:] + ":" + prevHash,
+		"12:" + hash + ":zz" + prevHash[2:],
+	} {
+		_, err = parseEpochStartCheckpoint(value, 32)
+		require.ErrorIs(t, err, common.ErrInvalidEpochStartCheckpoint, value)
+	}
+}
+
+func testCheckpointValue() string {
+	return "3:" + strings.Repeat("ab", 32) + ":" + strings.Repeat("cd", 32)
+}
+
+func TestApplyStartInEpochFlag_WithoutTheFlagKeepsTheConfig(t *testing.T) {
+	t.Parallel()
+
+	for _, fromConfig := range []bool{true, false} {
+		cfg := config.Config{StartInEpoch: fromConfig}
+
+		applyStartInEpochFlag(newStartupContext(t), &cfg, logger.GetOrCreate("test"))
+
+		require.Equal(t, fromConfig, cfg.StartInEpoch)
+	}
+}
+
+func TestApplyStartInEpochFlag_PassedFlagOverridesTheConfig(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		arg        string
+		fromConfig bool
+		want       bool
+	}{
+		{arg: "--start-in-epoch", fromConfig: false, want: true},
+		{arg: "--start-in-epoch=true", fromConfig: false, want: true},
+		{arg: "--start-in-epoch=false", fromConfig: true, want: false},
+	} {
+		cfg := config.Config{StartInEpoch: tc.fromConfig}
+
+		applyStartInEpochFlag(newStartupContext(t, tc.arg), &cfg, logger.GetOrCreate("test"))
+
+		require.Equal(t, tc.want, cfg.StartInEpoch, tc.arg)
+	}
+}
+
+func TestApplyStartInEpochFlag_CheckpointImpliesStartInEpoch(t *testing.T) {
+	t.Parallel()
+
+	for _, args := range [][]string{
+		{"--start-in-epoch-checkpoint", testCheckpointValue()},
+		{"--start-in-epoch=false", "--start-in-epoch-checkpoint", testCheckpointValue()},
+	} {
+		cfg := config.Config{}
+
+		applyStartInEpochFlag(newStartupContext(t, args...), &cfg, logger.GetOrCreate("test"))
+
+		require.True(t, cfg.StartInEpoch, args)
+	}
+}
+
+func TestApplyStartInEpochCheckpoint_ParsesTheCheckpoint(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Config{StartInEpoch: true}
+	ctx := newStartupContext(t, "--start-in-epoch-checkpoint", testCheckpointValue())
+
+	require.NoError(t, applyStartInEpochCheckpoint(ctx, &cfg, 32))
+
+	require.True(t, cfg.StartInEpoch)
+	require.Equal(t, uint32(3), cfg.StartInEpochCheckpoint.Epoch)
+}
+
+func TestApplyStartInEpochCheckpoint_WithoutACheckpoint(t *testing.T) {
+	t.Parallel()
+
+	for _, fromConfig := range []bool{true, false} {
+		cfg := config.Config{StartInEpoch: fromConfig}
+
+		require.NoError(t, applyStartInEpochCheckpoint(newStartupContext(t), &cfg, 32))
+
+		require.Equal(t, fromConfig, cfg.StartInEpoch)
+		require.Nil(t, cfg.StartInEpochCheckpoint)
+	}
+}
+
+func TestApplyStartInEpochCheckpoint_InvalidCheckpointFails(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Config{StartInEpoch: true}
+	ctx := newStartupContext(t, "--start-in-epoch-checkpoint", "3:abc")
+
+	err := applyStartInEpochCheckpoint(ctx, &cfg, 32)
+
+	require.ErrorIs(t, err, common.ErrInvalidEpochStartCheckpoint)
+	require.Nil(t, cfg.StartInEpochCheckpoint)
+}
+
+// resolveStartInEpoch runs the start-in-epoch steps the way startNode does:
+// applyStartupFlags, then the checkpoint parse once the hash size is known.
+// Going through applyStartupFlags, a reorder of the flag and the import-db
+// rule inside it fails the import-db cases below.
+func resolveStartInEpoch(t *testing.T, cfg *config.Config, args ...string) error {
+	t.Helper()
+
+	ctx := newStartupContext(t, args...)
+	err := applyStartupFlags(ctx, cfg, logger.GetOrCreate("test"))
+	if err != nil {
+		return err
+	}
+
+	return applyStartInEpochCheckpoint(ctx, cfg, 32)
+}
+
+func TestStartInEpoch_ImportDBRuleHasTheLastWord(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		importDB    bool
+		importEpoch uint32
+		fromConfig  bool
+		args        []string
+		want        bool
+		wantErr     error
+	}{
+		{name: "import-db from epoch 0 ignores --start-in-epoch", importDB: true, args: []string{"--start-in-epoch"}},
+		{name: "import-db from epoch 0 ignores config.yaml", importDB: true, fromConfig: true},
+		{
+			name: "import-db from epoch 0 refuses a checkpoint", importDB: true,
+			args:    []string{"--start-in-epoch-checkpoint", testCheckpointValue()},
+			wantErr: common.ErrEpochStartCheckpointWithoutStartInEpoch,
+		},
+		{name: "import-db from a later epoch keeps --start-in-epoch", importDB: true, importEpoch: 5, args: []string{"--start-in-epoch"}, want: true},
+		{name: "import-db from a later epoch keeps config.yaml", importDB: true, importEpoch: 5, fromConfig: true, want: true},
+		{name: "import-db from a later epoch takes --start-in-epoch=false", importDB: true, importEpoch: 5, fromConfig: true, args: []string{"--start-in-epoch=false"}},
+		{name: "normal mode takes --start-in-epoch", args: []string{"--start-in-epoch"}, want: true},
+		{name: "normal mode keeps config.yaml", fromConfig: true, want: true},
+	} {
+		cfg := importDBConfig(true)
+		cfg.ImportDbConfig.IsImportDBMode = tc.importDB
+		cfg.ImportDbConfig.ImportDBStartInEpoch = tc.importEpoch
+		cfg.StartInEpoch = tc.fromConfig
+
+		err := resolveStartInEpoch(t, &cfg, tc.args...)
+
+		require.ErrorIs(t, err, tc.wantErr, tc.name)
+		require.Equal(t, tc.want, cfg.StartInEpoch, tc.name)
+	}
+}
+
+func importDBConfig(cleanOldEpochsData bool) config.Config {
+	return config.Config{
+		ImportDbConfig: config.ImportDbConfig{
+			IsImportDBMode:     true,
+			ImportDBWorkingDir: "import-source",
+		},
+		StoragePruning: config.StoragePruningConfig{
+			Enabled:             true,
+			CleanOldEpochsData:  cleanOldEpochsData,
+			NumEpochsToKeep:     4,
+			NumActivePersisters: 2,
+		},
+	}
+}
+
+// The import source is opened with cleaning off by its own storage service
+// factory, so the node's StoragePruning stays as configured and its own
+// database keeps pruning during the import.
+func TestApplyCompatibleConfigs_ImportDBLeavesOldEpochsCleaningAsConfigured(t *testing.T) {
+	t.Parallel()
+
+	for _, cleanOldEpochsData := range []bool{true, false} {
+		cfg := importDBConfig(cleanOldEpochsData)
+
+		require.NoError(t, applyCompatibleConfigs(logger.GetOrCreate("test"), &cfg))
+
+		require.Equal(t, cleanOldEpochsData, cfg.StoragePruning.CleanOldEpochsData)
+		require.Equal(t, cfg.StoragePruning.NumEpochsToKeep, cfg.StoragePruning.NumActivePersisters)
+	}
+}
+
+func TestApplyCompatibleConfigs_OutsideImportDBKeepsTheConfig(t *testing.T) {
+	t.Parallel()
+
+	for _, cleanOldEpochsData := range []bool{true, false} {
+		cfg := importDBConfig(cleanOldEpochsData)
+		cfg.ImportDbConfig = config.ImportDbConfig{}
+
+		require.NoError(t, applyCompatibleConfigs(logger.GetOrCreate("test"), &cfg))
+
+		require.Equal(t, cleanOldEpochsData, cfg.StoragePruning.CleanOldEpochsData)
+		require.Equal(t, uint64(2), cfg.StoragePruning.NumActivePersisters)
+	}
+}
+
+// A failed import makes the node return an error, so it exits non-zero; any other stop does not.
+func TestErrorForStopReason(t *testing.T) {
+	t.Parallel()
+
+	err := errorForStopReason(endProcess.ArgEndProcess{Reason: core.ImportFailed, Description: "Epoch_3 damaged"})
+	require.ErrorContains(t, err, "Epoch_3 damaged")
+
+	require.NoError(t, errorForStopReason(endProcess.ArgEndProcess{Reason: core.ImportComplete}))
+	require.NoError(t, errorForStopReason(endProcess.ArgEndProcess{}))
+}

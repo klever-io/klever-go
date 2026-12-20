@@ -22,6 +22,10 @@ const (
 	crtTrieReads    = "CrtNumberOfTrieReadsPerTx"
 )
 
+// maximumValueIdentifiers lists every maximum SetMaximumValues reads, for CheckMaximumValues; a new
+// maximum goes in both
+var maximumValueIdentifiers = []string{maxBuiltinCalls, maxTransfers, maxTrieReads}
+
 type usageCounter struct {
 	mutCounters                     sync.RWMutex
 	maxBuiltInCallsPerTx            uint64
@@ -75,6 +79,18 @@ func (counter *usageCounter) ProcessMaxBuiltInCounters(input *vmcommon.ContractC
 		return fmt.Errorf("%w: too many built-in functions calls", process.ErrMaxCallsReached)
 	}
 
+	// From FixAuditChangesV7 the transfers are read from input.KDATransfers, not re-parsed from
+	// Arguments: callBuiltinFunction appends the parsed ones before this hook, and ExecuteKDATransfer
+	// passes typed transfers with no Arguments. An executed entry was already counted by the
+	// ExecuteKDATransfer that settled it, or settled by the tx processor as call value.
+	if counter.forkController.FixAuditChangesV7() {
+		if !isTransferBuiltinFunction(input.Function) {
+			return nil
+		}
+
+		return counter.addTransfers(vmcommon.CountPendingKDATransfers(input.KDATransfers))
+	}
+
 	if counter.forkController.FixAuditChangesV3() && !isTransferBuiltinFunction(input.Function) {
 		return nil
 	}
@@ -85,7 +101,12 @@ func (counter *usageCounter) ProcessMaxBuiltInCounters(input *vmcommon.ContractC
 		return nil
 	}
 
-	counter.crtNumberOfTransfers += uint64(len(parsedTransfer.KDATransfers))
+	return counter.addTransfers(uint64(len(parsedTransfer.KDATransfers)))
+}
+
+// addTransfers adds numTransfers to the transfer counter. The caller must hold mutCounters.
+func (counter *usageCounter) addTransfers(numTransfers uint64) error {
+	counter.crtNumberOfTransfers += numTransfers
 	if counter.crtNumberOfTransfers > counter.maxNumberOfTransfersPerTx {
 		return fmt.Errorf("%w: too many KDA transfers", process.ErrMaxCallsReached)
 	}
@@ -115,6 +136,18 @@ func (counter *usageCounter) SetMaximumValues(mapsOfValues map[string]uint64) {
 	counter.maxBuiltInCallsPerTx = readValue(mapsOfValues, maxBuiltinCalls)
 	counter.maxNumberOfTransfersPerTx = readValue(mapsOfValues, maxTransfers)
 	counter.maxNumberOfTrieReadsPerTx = readValue(mapsOfValues, maxTrieReads)
+}
+
+// CheckMaximumValues returns an error when a per-transaction maximum the usage counter enforces is
+// missing or zero, since a zero maximum fails every call it counts
+func CheckMaximumValues(mapsOfValues map[string]uint64) error {
+	for _, identifier := range maximumValueIdentifiers {
+		if mapsOfValues[identifier] == 0 {
+			return fmt.Errorf("%w: %s has been set to 0 or is not set", ErrInvalidMaximumValue, identifier)
+		}
+	}
+
+	return nil
 }
 
 func readValue(mapsOfValues map[string]uint64, identifier string) uint64 {

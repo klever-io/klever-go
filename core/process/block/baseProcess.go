@@ -3,6 +3,7 @@ package block
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"fmt"
 	"time"
 
@@ -35,6 +36,7 @@ const (
 	// Log parameter names
 	LogHeaderTxRootHash   = "header tx root hash"
 	LogComputedTxRootHash = "computed tx root hash"
+	LogReceivedBlockSlot  = "received block slot"
 )
 
 type baseProcessor struct {
@@ -70,7 +72,7 @@ type baseProcessor struct {
 
 	epochNotifier      process.EpochNotifier
 	forkController     core.ForkController
-	proposalController kapps.ActiveProposalController
+	proposalController kapps.ProposalControllerHolder
 }
 
 type bootStorerDataArgs struct {
@@ -97,7 +99,7 @@ func (bp *baseProcessor) SetProposalController(controller kapps.ActiveProposalCo
 		return common.ErrNilProposalController
 	}
 
-	bp.proposalController = controller
+	bp.proposalController.Set(controller)
 
 	return nil
 }
@@ -117,7 +119,11 @@ func (bp *baseProcessor) checkBlockValidity(
 	currentBlockHeader := bp.blockChain.GetCurrentBlockHeader()
 
 	if check.IfNil(currentBlockHeader) {
-		return bp.validateGenesisBlock(headerHandler, currentBlockHeader)
+		if err := bp.validateGenesisBlock(headerHandler, currentBlockHeader); err != nil {
+			return err
+		}
+
+		return bp.validateFirstBlockAgainstGenesis(headerHandler)
 	}
 
 	if err := bp.validateBlockAgainstCurrentHeader(headerHandler, currentBlockHeader); err != nil {
@@ -147,7 +153,7 @@ func (bp *baseProcessor) checkSlotIsNotInTheFuture(headerHandler data.HeaderHand
 	maxAcceptedSlot := tools.SafeI64ToU64(bp.slotManager.Index()) + 1
 	if headerHandler.GetSlot() > maxAcceptedSlot {
 		log.Debug("slot is in the future",
-			"received block slot", headerHandler.GetSlot(),
+			LogReceivedBlockSlot, headerHandler.GetSlot(),
 			"max accepted slot", maxAcceptedSlot)
 		return process.ErrSlotAheadOfChronology
 	}
@@ -160,7 +166,6 @@ func (bp *baseProcessor) validateGenesisBlock(headerHandler data.HeaderHandler, 
 	if check.IfNil(currentBlockHeader) {
 		if headerHandler.GetNonce() == bp.genesisNonce+1 {
 			if bytes.Equal(headerHandler.GetParentHash(), bp.blockChain.GetGenesisHeaderHash()) {
-				// TODO: add genesis block verification
 				return nil
 			}
 			log.Debug("hash does not match",
@@ -178,12 +183,55 @@ func (bp *baseProcessor) validateGenesisBlock(headerHandler data.HeaderHandler, 
 	return nil
 }
 
+// validateFirstBlockAgainstGenesis applies the current-header and slot checks to the
+// first block, using the genesis header as its predecessor (KLC-2963). Not fork gated:
+// block 1 of every live network already satisfies these rules.
+func (bp *baseProcessor) validateFirstBlockAgainstGenesis(headerHandler data.HeaderHandler) error {
+	genesisHeader := bp.blockChain.GetGenesisHeader()
+	if check.IfNil(genesisHeader) {
+		return process.ErrNilBlockHeader
+	}
+
+	if headerHandler.GetSlot() <= genesisHeader.GetSlot() {
+		log.Debug("slot does not match",
+			"genesis block slot", genesisHeader.GetSlot(),
+			LogReceivedBlockSlot, headerHandler.GetSlot())
+		return process.ErrLowerSlotInBlock
+	}
+
+	// backstop independent of the slot manager's own timestamp check
+	if headerHandler.GetTimestamp() < genesisHeader.GetTimestamp() {
+		log.Debug("timestamp is before genesis",
+			"genesis timestamp", genesisHeader.GetTimestamp(),
+			"received timestamp", headerHandler.GetTimestamp())
+		return process.ErrInvalidBlockTimestamp
+	}
+
+	if !bytes.Equal(headerHandler.GetPrevRandSeed(), genesisHeader.GetRandSeed()) {
+		log.Debug("random seed does not match",
+			"genesis random seed", genesisHeader.GetRandSeed(),
+			"received previous random seed", headerHandler.GetPrevRandSeed())
+		return process.ErrRandSeedDoesNotMatch
+	}
+
+	// the epoch-start trigger needs more than minSlotsToTrigger blocks, so block 1
+	// always stays in the genesis epoch
+	if headerHandler.GetEpoch() != genesisHeader.GetEpoch() {
+		log.Debug("epoch does not match",
+			"genesis epoch", genesisHeader.GetEpoch(),
+			"received epoch", headerHandler.GetEpoch())
+		return process.ErrEpochDoesNotMatch
+	}
+
+	return bp.validateBlockAndSlot(headerHandler)
+}
+
 // Helper function to validate the block against the current block header
 func (bp *baseProcessor) validateBlockAgainstCurrentHeader(headerHandler data.HeaderHandler, currentBlockHeader data.HeaderHandler) error {
 	if headerHandler.GetSlot() <= currentBlockHeader.GetSlot() {
 		log.Debug("slot does not match",
 			"local block slot", currentBlockHeader.GetSlot(),
-			"received block slot", headerHandler.GetSlot())
+			LogReceivedBlockSlot, headerHandler.GetSlot())
 		return process.ErrLowerSlotInBlock
 	}
 
@@ -232,35 +280,6 @@ func (bp *baseProcessor) validateBlockAndSlot(headerHandler data.HeaderHandler) 
 		return process.ErrInvalidBlockTimestamp
 	}
 
-	// #nosec G115
-	if headerHandler.GetTxCount() != uint32(len(headerHandler.GetTxHashes())) {
-		log.Error("checkBlockValidity tx count does not match",
-			"count", headerHandler.GetTxCount(),
-			"len", len(headerHandler.GetTxHashes()))
-
-		return process.ErrInvalidTXCount
-	}
-
-	// TxResults carries one consensus result code per transaction and is what the validator
-	// compares its own execution against (KLR-63). A proposer always fills it in lockstep with
-	// TxHashes, so any other length is malformed - and an omitted list would silently skip the
-	// comparison altogether. The field is not covered by the tx root hash yet, so this only bounds
-	// the shape of the list, not its contents.
-	//
-	// The gate is derived from the header's own epoch, not from the notifier's current one:
-	// ProcessBlock reaches here (block.go:127) before it advances the notifier (block.go:167),
-	// so the flag would still hold the previous epoch's value and skip this check on the very
-	// first block of the activation epoch - the one block commitBlock would then reject, after
-	// the whole block had already been executed with the per-tx comparison bypassed.
-	if bp.forkController.FixAuditChangesV5InEpoch(headerHandler.GetEpoch()) &&
-		len(headerHandler.GetTxResults()) != len(headerHandler.GetTxHashes()) {
-		log.Error("checkBlockValidity tx results count does not match",
-			"txResults", len(headerHandler.GetTxResults()),
-			"txHashes", len(headerHandler.GetTxHashes()))
-
-		return process.ErrInvalidTXResultsCount
-	}
-
 	burnnedTxFees := headerHandler.GetTxFees() - bp.validatorStatisticsProcessor.LeaderRewards(headerHandler.GetTxFees())
 	if headerHandler.GetTxBurnedFees() != burnnedTxFees {
 		return process.ErrInvalidTXFees
@@ -296,18 +315,21 @@ func (bp *baseProcessor) validateZeroTXRootHash(headerHandler data.HeaderHandler
 // Helper function to validate transaction root hash
 func (bp *baseProcessor) validateTxRootHash(headerHandler data.HeaderHandler) error {
 	if headerHandler.GetTxCount() == 0 {
-		return bp.validateZeroTXRootHash(headerHandler)
+		err := bp.validateZeroTXRootHash(headerHandler)
+		if err != nil {
+			return err
+		}
 	}
 
-	txRootHash, err := headerHandler.ComputeRootHash(bp.hasher)
+	err := process.CheckBlockBodyMatchesHeader(headerHandler, bp.hasher, bp.forkController)
 	if err != nil {
-		return err
-	}
-	if !bytes.Equal(headerHandler.GetTxRootHash(), txRootHash) {
-		log.Debug("tx root hash does not match",
+		log.Error("checkBlockValidity block body does not match its header",
+			"count", headerHandler.GetTxCount(),
+			"txHashes", len(headerHandler.GetTxHashes()),
+			"txResults", len(headerHandler.GetTxResults()),
 			LogHeaderTxRootHash, headerHandler.GetTxRootHash(),
-			LogComputedTxRootHash, txRootHash)
-		return process.ErrTxRootHashDoesNotMatch
+			"error", err.Error())
+		return err
 	}
 
 	return nil
@@ -498,9 +520,9 @@ func (bp *baseProcessor) verifyFees(header data.HeaderHandler) error {
 
 	// check if block/staking rewards are valid
 	if header.GetBlockRewards() !=
-		bp.proposalController.GetParameterInt(kapps.EnumParameter_BlockRewards) ||
+		bp.proposalController.Get().GetParameterInt(kapps.EnumParameter_BlockRewards) ||
 		header.GetStakingRewards() !=
-			bp.proposalController.GetParameterInt(kapps.EnumParameter_StakingRewards) {
+			bp.proposalController.Get().GetParameterInt(kapps.EnumParameter_StakingRewards) {
 
 		log.Error("checkBlockValidity verifyFees rewards does not match",
 			"block rewards", header.GetBlockRewards(),
@@ -610,6 +632,8 @@ func (bp *baseProcessor) DecodeBlockHeader(dta []byte) data.HeaderHandler {
 		return nil
 	}
 
+	header.DropBlockLevelUnknownFields()
+
 	return header
 }
 
@@ -717,6 +741,36 @@ func (bp *baseProcessor) PruneStateOnRollback(currHeader data.HeaderHandler, pre
 		bp.accountsDB[key].CancelPrune(prevRootHash, data.OldRoot)
 		bp.accountsDB[key].PruneTrie(rootHash, data.NewRoot)
 	}
+}
+
+// CheckStateAvailable returns ErrStateNotAvailable if the user accounts, kapps or validators trie root of the given
+// header is not in storage. Only the tries are checked: RevertStateToBlock can still fail afterwards in the epoch
+// start trigger or when the proposal parameters are reloaded
+func (bp *baseProcessor) CheckStateAvailable(header data.HeaderHandler) error {
+	stateTries := []struct {
+		identifier state.AccountsDbIdentifier
+		name       string
+		rootHash   []byte
+	}{
+		{identifier: state.UserAccountsState, name: "user accounts", rootHash: header.GetTrieRoot()},
+		{identifier: state.KAppAccountsState, name: "kapps", rootHash: header.GetKAppsTrieRoot()},
+		{identifier: state.PeerAccountsState, name: "validators", rootHash: header.GetValidatorsTrieRoot()},
+	}
+
+	for _, stateTrie := range stateTries {
+		if bp.accountsDB[stateTrie.identifier].IsRootHashAvailable(stateTrie.rootHash) {
+			continue
+		}
+
+		return fmt.Errorf("%w: %s trie, nonce %d, root hash %s",
+			process.ErrStateNotAvailable,
+			stateTrie.name,
+			header.GetNonce(),
+			hex.EncodeToString(stateTrie.rootHash),
+		)
+	}
+
+	return nil
 }
 
 func (bp *baseProcessor) getAccountRootHashes(
@@ -844,7 +898,32 @@ func (mp *metaProcessor) UpdateKLVCirculationSupply(amountMint int64, amountBurn
 	return mp.accountsDB[state.KAppAccountsState].SaveAccount(kdaKapp)
 }
 
-func (mp *metaProcessor) getProposalController() (state.KAppAccountHandler, *kapps.ProposalController, error) {
+func (mp *metaProcessor) getProposalController() (state.KAppAccountHandler, *kapps.ProposalController, bool, error) {
+	proposalKApp, currentProposal, err := mp.loadProposalController()
+	if err != nil {
+		return nil, nil, false, err
+	}
+
+	merged := mergeInitialParameters(currentProposal, mp.forkController)
+	if merged {
+		proposalData, err := mp.marshalizer.Marshal(currentProposal)
+		if err != nil {
+			return nil, nil, false, err
+		}
+
+		err = proposalKApp.DataTrieTracker().SaveKeyValue(kdautils.ProposalControllerKey, proposalData)
+		if err != nil {
+			return nil, nil, false, err
+		}
+
+		mp.proposalController.Get().UpdateParameters(currentProposal.ActiveParameters)
+	}
+
+	return proposalKApp, currentProposal, merged, nil
+}
+
+// loadProposalController reads the proposal controller from the KApp trie, without writing.
+func (mp *metaProcessor) loadProposalController() (state.KAppAccountHandler, *kapps.ProposalController, error) {
 	acnt, err := mp.accountsDB[state.KAppAccountsState].LoadAccount(kapps.ProposalKAppAddress)
 	if err != nil {
 		return nil, nil, err
@@ -866,32 +945,23 @@ func (mp *metaProcessor) getProposalController() (state.KAppAccountHandler, *kap
 		return nil, nil, err
 	}
 
-	initialProposal, err := kapps.NewProposalController(mp.forkController)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	if len(initialProposal.ActiveParameters) > len(currentProposal.ActiveParameters) {
-		for key, v := range currentProposal.ActiveParameters {
-			initialProposal.ActiveParameters[key] = v
-		}
-
-		currentProposal.ActiveParameters = initialProposal.ActiveParameters
-
-		proposalData, err := mp.marshalizer.Marshal(currentProposal)
-		if err != nil {
-			return nil, nil, err
-		}
-
-		err = proposalKApp.DataTrieTracker().SaveKeyValue(kdautils.ProposalControllerKey, proposalData)
-		if err != nil {
-			return nil, nil, err
-		}
-
-		mp.proposalController.UpdateParameters(currentProposal.ActiveParameters)
-	}
-
 	return proposalKApp, currentProposal, nil
+}
+
+// mergeInitialParameters backfills the parameters a fork added that pc does not hold yet,
+// keeping every stored value, and reports whether it changed anything.
+func mergeInitialParameters(pc *kapps.ProposalController, forks core.ForkController) bool {
+	initialParameters := kapps.InitialProposalParameters(forks)
+	if len(initialParameters) <= len(pc.ActiveParameters) {
+		return false
+	}
+
+	for key, v := range pc.ActiveParameters {
+		initialParameters[key] = v
+	}
+	pc.ActiveParameters = initialParameters
+
+	return true
 }
 
 func (mp *metaProcessor) getProposalKApp(proposalKApp state.KAppAccountHandler, proposalID uint64) (*kapps.ProposalData, error) {

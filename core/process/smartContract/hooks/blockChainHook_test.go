@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"reflect"
 	"testing"
 	"time"
 
@@ -40,6 +41,7 @@ import (
 	"github.com/klever-io/klever-go/storage/storageUnit"
 	"github.com/klever-io/klever-go/tools/marshal"
 	"github.com/klever-io/klever-go/vmcommon"
+	"github.com/klever-io/klever-go/vmcommon/parsers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -705,6 +707,7 @@ func TestBlockChainHookImpl_GetKDAToken(t *testing.T) {
 				accountsCacher: accountsCacher,
 				kappController: kappController,
 				forkController: forkController,
+				counter:        &blockChainHookCounterPassthroughStub{},
 			}
 
 			// Execute
@@ -722,6 +725,273 @@ func TestBlockChainHookImpl_GetKDAToken(t *testing.T) {
 	}
 }
 
+func newBlockChainHookWithTrieReadsLimit(t *testing.T, fixAuditChangesV7 bool, maxTrieReads uint64) *BlockChainHookImpl {
+	forkController := commonMock.NewForkControllerStub()
+	forkController.EnableSmartContractsValue = true
+	forkController.FixAuditChangesV7Value = fixAuditChangesV7
+
+	parser, err := parsers.NewKDATransferParser(marshalizer)
+	require.NoError(t, err)
+	counter, err := counters.NewUsageCounter(parser, forkController)
+	require.NoError(t, err)
+	counter.SetMaximumValues(map[string]uint64{
+		"MaxBuiltInCallsPerTx":      1,
+		"MaxNumberOfTransfersPerTx": 1,
+		"MaxNumberOfTrieReadsPerTx": maxTrieReads,
+	})
+
+	userAccount := &commonMock.UserAccountHandlerStub{
+		GetUserKDACalled: func(_ []byte, _ []byte, _ bool) (*kapps.UserKDA, error) {
+			return &kapps.UserKDA{}, nil
+		},
+		DataTrieTrackerCalled: func() state.DataTrieTracker {
+			return &commonMock.DataTrieTrackerStub{
+				RetrieveValueCalled: func(_ []byte) ([]byte, error) {
+					return []byte("value"), nil
+				},
+			}
+		},
+	}
+
+	return &BlockChainHookImpl{
+		accountsCacher: &commonMock.AccountsCacherStub{
+			GetExistingUserCalled: func(_ []byte) (state.UserAccountHandler, error) {
+				return userAccount, nil
+			},
+		},
+		kappController: &stub.KAppControllerStub{
+			GetKDAKAppCalled: func() kapp.KDAKapp {
+				return &stub.KDAKappStub{
+					GetKDACalled: func(_ []byte) (state.KAppAccountHandler, *kapps.KDAData, error) {
+						return &commonMock.KAppAccountHandlerStub{}, &kapps.KDAData{}, nil
+					},
+				}
+			},
+			GetSystemAccountsCalled: func() kapp.SystemAccountKapp {
+				return &commonMock.SystemAccountKappStub{
+					SFTGetMetaCalled: func(_, _ []byte) (*kapps.MetaV2, error) {
+						return &kapps.MetaV2{}, nil
+					},
+				}
+			},
+		},
+		forkController: forkController,
+		counter:        counter,
+	}
+}
+
+func trieReadsCount(bh *BlockChainHookImpl) uint64 {
+	return bh.counter.GetCounterValues()["CrtNumberOfTrieReadsPerTx"]
+}
+
+func TestBlockChainHookImpl_KDAReadsCountTowardTrieReadsLimit(t *testing.T) {
+	t.Parallel()
+
+	testAddress := []byte("testAddress123456789012345678901234")
+	testAssetID := []byte("TESTKDA")
+
+	t.Run("before FixAuditChangesV7 KDA and SFT metadata reads are not counted", func(t *testing.T) {
+		t.Parallel()
+
+		bh := newBlockChainHookWithTrieReadsLimit(t, false, 1)
+		for i := 0; i < 3; i++ {
+			_, _, err := bh.GetKDAToken(testAddress, testAssetID, 0)
+			require.NoError(t, err)
+			_, _, err = bh.GetKDAToken(nil, testAssetID, 0)
+			require.NoError(t, err)
+			_, err = bh.GetSFTMeta(testAssetID, 1)
+			require.NoError(t, err)
+		}
+		assert.Zero(t, trieReadsCount(bh))
+	})
+
+	t.Run("from FixAuditChangesV7 each KDA and SFT metadata read counts once", func(t *testing.T) {
+		t.Parallel()
+
+		bh := newBlockChainHookWithTrieReadsLimit(t, true, 10)
+
+		_, _, err := bh.GetKDAToken(testAddress, testAssetID, 0)
+		require.NoError(t, err)
+		assert.Equal(t, uint64(1), trieReadsCount(bh))
+
+		_, _, err = bh.GetKDAToken(nil, testAssetID, 0)
+		require.NoError(t, err)
+		assert.Equal(t, uint64(2), trieReadsCount(bh))
+
+		_, err = bh.GetSFTMeta(testAssetID, 1)
+		require.NoError(t, err)
+		assert.Equal(t, uint64(3), trieReadsCount(bh))
+	})
+
+	t.Run("from FixAuditChangesV7 a KDA read past the limit fails without reading state", func(t *testing.T) {
+		t.Parallel()
+
+		bh := newBlockChainHookWithTrieReadsLimit(t, true, 1)
+		_, _, err := bh.GetKDAToken(testAddress, testAssetID, 0)
+		require.NoError(t, err)
+
+		bh.accountsCacher = &commonMock.AccountsCacherStub{
+			GetExistingUserCalled: func(_ []byte) (state.UserAccountHandler, error) {
+				assert.Fail(t, "account read after the trie reads limit was reached")
+				return nil, errors.New("unexpected account read")
+			},
+		}
+		bh.kappController = &stub.KAppControllerStub{
+			GetKDAKAppCalled: func() kapp.KDAKapp {
+				return &stub.KDAKappStub{
+					GetKDACalled: func(_ []byte) (state.KAppAccountHandler, *kapps.KDAData, error) {
+						assert.Fail(t, "asset read after the trie reads limit was reached")
+						return nil, nil, errors.New("unexpected asset read")
+					},
+				}
+			},
+		}
+
+		_, _, err = bh.GetKDAToken(testAddress, testAssetID, 0)
+		assert.ErrorIs(t, err, process.ErrMaxCallsReached)
+
+		_, _, err = bh.GetKDAToken(nil, testAssetID, 0)
+		assert.ErrorIs(t, err, process.ErrMaxCallsReached)
+	})
+
+	t.Run("from FixAuditChangesV7 an SFT metadata read past the limit fails without reading state", func(t *testing.T) {
+		t.Parallel()
+
+		bh := newBlockChainHookWithTrieReadsLimit(t, true, 1)
+		_, err := bh.GetSFTMeta(testAssetID, 1)
+		require.NoError(t, err)
+
+		bh.kappController = &stub.KAppControllerStub{
+			GetSystemAccountsCalled: func() kapp.SystemAccountKapp {
+				return &commonMock.SystemAccountKappStub{
+					SFTGetMetaCalled: func(_, _ []byte) (*kapps.MetaV2, error) {
+						assert.Fail(t, "SFT metadata read after the trie reads limit was reached")
+						return nil, errors.New("unexpected SFT metadata read")
+					},
+				}
+			},
+		}
+
+		meta, err := bh.GetSFTMeta(testAssetID, 1)
+		assert.ErrorIs(t, err, process.ErrMaxCallsReached)
+		assert.Nil(t, meta)
+	})
+
+	t.Run("from FixAuditChangesV7 storage and KDA reads share the limit", func(t *testing.T) {
+		t.Parallel()
+
+		bh := newBlockChainHookWithTrieReadsLimit(t, true, 2)
+
+		_, _, err := bh.GetStorageData(testAddress, []byte("key"))
+		require.NoError(t, err)
+		_, _, err = bh.GetKDAToken(testAddress, testAssetID, 0)
+		require.NoError(t, err)
+
+		_, _, err = bh.GetStorageData(testAddress, []byte("key"))
+		assert.ErrorIs(t, err, process.ErrMaxCallsReached)
+		_, _, err = bh.GetKDAToken(testAddress, testAssetID, 0)
+		assert.ErrorIs(t, err, process.ErrMaxCallsReached)
+	})
+}
+
+func TestBlockChainHookImpl_ContractAccountReadsCountTowardTrieReadsLimit(t *testing.T) {
+	t.Parallel()
+
+	testAddress := []byte("testAddress123456789012345678901234")
+	testAssetID := []byte("TESTKDA")
+	scAddress, err := hex.DecodeString("000000000000000005005fed9c659422cd8429ce92f8973bba2a9fb51e0eb3a1")
+	require.NoError(t, err)
+
+	t.Run("before FixAuditChangesV7 contract account reads are not counted", func(t *testing.T) {
+		t.Parallel()
+
+		bh := newBlockChainHookWithTrieReadsLimit(t, false, 1)
+		for i := 0; i < 3; i++ {
+			require.NoError(t, bh.CountContractAccountRead())
+		}
+		assert.Zero(t, trieReadsCount(bh))
+	})
+
+	t.Run("from FixAuditChangesV7 each contract account read counts once", func(t *testing.T) {
+		t.Parallel()
+
+		bh := newBlockChainHookWithTrieReadsLimit(t, true, 10)
+
+		require.NoError(t, bh.CountContractAccountRead())
+		assert.Equal(t, uint64(1), trieReadsCount(bh))
+
+		require.NoError(t, bh.CountContractAccountRead())
+		assert.Equal(t, uint64(2), trieReadsCount(bh))
+	})
+
+	t.Run("from FixAuditChangesV7 a contract account read past the limit fails", func(t *testing.T) {
+		t.Parallel()
+
+		bh := newBlockChainHookWithTrieReadsLimit(t, true, 1)
+		require.NoError(t, bh.CountContractAccountRead())
+
+		assert.ErrorIs(t, bh.CountContractAccountRead(), process.ErrMaxCallsReached)
+	})
+
+	t.Run("from FixAuditChangesV7 storage, KDA and contract account reads share the limit", func(t *testing.T) {
+		t.Parallel()
+
+		bh := newBlockChainHookWithTrieReadsLimit(t, true, 3)
+
+		_, _, err := bh.GetStorageData(testAddress, []byte("key"))
+		require.NoError(t, err)
+		_, _, err = bh.GetKDAToken(testAddress, testAssetID, 0)
+		require.NoError(t, err)
+		require.NoError(t, bh.CountContractAccountRead())
+
+		assert.ErrorIs(t, bh.CountContractAccountRead(), process.ErrMaxCallsReached)
+		_, _, err = bh.GetStorageData(testAddress, []byte("key"))
+		assert.ErrorIs(t, err, process.ErrMaxCallsReached)
+		_, _, err = bh.GetKDAToken(testAddress, testAssetID, 0)
+		assert.ErrorIs(t, err, process.ErrMaxCallsReached)
+	})
+
+	t.Run("from FixAuditChangesV7 the account lookups the VM makes for itself are not counted", func(t *testing.T) {
+		t.Parallel()
+
+		bh := newBlockChainHookWithTrieReadsLimit(t, true, 1)
+		account, err := bh.GetUserAccount(testAddress)
+		require.NoError(t, err)
+		for i := 0; i < 3; i++ {
+			_, err = bh.GetUserAccount(scAddress)
+			require.NoError(t, err)
+			_ = bh.GetCode(account)
+			_ = bh.IsSmartContract(scAddress)
+			_, err = bh.IsPayable(testAddress, scAddress)
+			require.NoError(t, err)
+		}
+		assert.Zero(t, trieReadsCount(bh))
+
+		require.NoError(t, bh.CountContractAccountRead())
+		assert.Equal(t, uint64(1), trieReadsCount(bh))
+	})
+
+	t.Run("from FixAuditChangesV7 lookups of missing accounts the VM makes for itself are not counted", func(t *testing.T) {
+		t.Parallel()
+
+		bh := newBlockChainHookWithTrieReadsLimit(t, true, 1)
+		bh.accountsCacher = &commonMock.AccountsCacherStub{
+			GetExistingUserCalled: func(_ []byte) (state.UserAccountHandler, error) {
+				return nil, common.ErrAccNotFound
+			},
+		}
+		for i := 0; i < 3; i++ {
+			_, err := bh.GetUserAccount(scAddress)
+			require.ErrorIs(t, err, common.ErrAccNotFound)
+			assert.False(t, bh.IsSmartContract(scAddress))
+			payable, err := bh.IsPayable(testAddress, scAddress)
+			require.NoError(t, err)
+			assert.False(t, payable)
+		}
+		assert.Zero(t, trieReadsCount(bh))
+	})
+}
+
 // blockChainHookCounterPassthroughStub is a minimal BlockChainHookCounter that
 // reports no errors and no-ops everything else, used to isolate higher-layer
 // branches under test.
@@ -737,6 +1007,64 @@ func (s *blockChainHookCounterPassthroughStub) ResetCounters()                  
 func (s *blockChainHookCounterPassthroughStub) SetMaximumValues(_ map[string]uint64) {}
 func (s *blockChainHookCounterPassthroughStub) GetCounterValues() map[string]uint64  { return nil }
 func (s *blockChainHookCounterPassthroughStub) IsInterfaceNil() bool                 { return s == nil }
+
+type maximumValuesRecorderStub struct {
+	blockChainHookCounterPassthroughStub
+	set []map[string]uint64
+}
+
+func (s *maximumValuesRecorderStub) SetMaximumValues(values map[string]uint64) {
+	s.set = append(s.set, values)
+}
+
+func TestBlockChainHookImpl_GasScheduleChangeRejectsMissingOrZeroMaximums(t *testing.T) {
+	t.Parallel()
+
+	valid := func() map[string]map[string]uint64 {
+		return map[string]map[string]uint64{
+			common.MaxPerTransaction: {
+				"MaxBuiltInCallsPerTx":      100,
+				"MaxNumberOfTransfersPerTx": 250,
+				"MaxNumberOfTrieReadsPerTx": 1500,
+			},
+		}
+	}
+
+	tests := []struct {
+		name   string
+		mutate func(map[string]map[string]uint64)
+	}{
+		{"missing section", func(gs map[string]map[string]uint64) { delete(gs, common.MaxPerTransaction) }},
+		{"missing maximum", func(gs map[string]map[string]uint64) {
+			delete(gs[common.MaxPerTransaction], "MaxNumberOfTrieReadsPerTx")
+		}},
+		{"zero maximum", func(gs map[string]map[string]uint64) { gs[common.MaxPerTransaction]["MaxBuiltInCallsPerTx"] = 0 }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			counter := &maximumValuesRecorderStub{}
+			bh := &BlockChainHookImpl{counter: counter}
+			gasSchedule := valid()
+			tt.mutate(gasSchedule)
+
+			bh.GasScheduleChange(gasSchedule)
+			require.Empty(t, counter.set, "the counter keeps its previous maximums")
+		})
+	}
+
+	t.Run("valid maximums are applied", func(t *testing.T) {
+		t.Parallel()
+
+		counter := &maximumValuesRecorderStub{}
+		bh := &BlockChainHookImpl{counter: counter}
+
+		bh.GasScheduleChange(valid())
+		require.Equal(t, []map[string]uint64{valid()[common.MaxPerTransaction]}, counter.set)
+	})
+}
 
 func TestGetStorageData_AccNotFoundReturnsEmpty(t *testing.T) {
 	t.Parallel()
@@ -1259,4 +1587,152 @@ func TestBlockChainHook_ProcessBuiltInFunction_BuiltInError(t *testing.T) {
 	vmOutput, err := hook.ProcessBuiltInFunction(dispatchInput([]byte("caller")))
 	require.ErrorIs(t, err, expectedErr)
 	require.Nil(t, vmOutput)
+}
+
+func TestBlockChainHook_ProcessBuiltInFunction_ContractCaller_OutputTransfersKeepTheirOwnAddresses(t *testing.T) {
+	t.Parallel()
+
+	sender := []byte("sender-addr")
+	recipient := []byte("recipient-addr")
+
+	ctx := newDispatchContext()
+	hook := dispatchHook(t, ctx, func(_ *vmcommon.ContractCallInput) (*vmcommon.VMOutput, error) {
+		ctx.Receipts().Add(transferReceipt(sender, recipient, "7", "KLV", "0", kapps.KDAData_Fungible))
+		ctx.Receipts().Add(transferReceipt(sender, recipient, "3", "KLV", "0", kapps.KDAData_Fungible))
+		return &vmcommon.VMOutput{}, nil
+	})
+
+	vmOutput, err := hook.ProcessBuiltInFunction(dispatchInput(builtInSCAddress("caller")))
+	require.NoError(t, err)
+
+	sender[0] = 'X'
+	recipient[0] = 'X'
+
+	outAcc, ok := vmOutput.OutputAccounts["recipient-addr"]
+	require.True(t, ok)
+	require.Equal(t, []byte("recipient-addr"), outAcc.Address)
+	require.Len(t, outAcc.OutputTransfers, 2)
+	for _, transfer := range outAcc.OutputTransfers {
+		require.Equal(t, []byte("sender-addr"), transfer.SenderAddress)
+		require.Equal(t, []byte("recipient-addr"), transfer.RcvAddr)
+	}
+}
+
+func TestAddOutputTransferToVMOutput_KeepsItsOwnAddresses(t *testing.T) {
+	t.Parallel()
+
+	newTransfer := func() *vmcommon.KDATransfer {
+		return &vmcommon.KDATransfer{KDAValue: big.NewInt(1), KDATokenName: []byte("KLV")}
+	}
+
+	t.Run("source slices mutated after the call create the account", func(t *testing.T) {
+		t.Parallel()
+
+		sender := []byte("sender-addr")
+		recipient := []byte("recipient-addr")
+		vmOutput := &vmcommon.VMOutput{}
+
+		addOutputTransferToVMOutput(1, sender, recipient, newTransfer(), vmOutput)
+
+		sender[0] = 'X'
+		recipient[0] = 'X'
+
+		outAcc := vmOutput.OutputAccounts["recipient-addr"]
+		require.NotNil(t, outAcc)
+		require.Equal(t, []byte("recipient-addr"), outAcc.Address)
+		require.Len(t, outAcc.OutputTransfers, 1)
+		require.Equal(t, []byte("sender-addr"), outAcc.OutputTransfers[0].SenderAddress)
+		require.Equal(t, []byte("recipient-addr"), outAcc.OutputTransfers[0].RcvAddr)
+	})
+
+	t.Run("source slices mutated after the call append to the existing account", func(t *testing.T) {
+		t.Parallel()
+
+		sender := []byte("sender-addr")
+		recipient := []byte("recipient-addr")
+		vmOutput := &vmcommon.VMOutput{}
+
+		addOutputTransferToVMOutput(1, sender, recipient, newTransfer(), vmOutput)
+		addOutputTransferToVMOutput(2, sender, recipient, newTransfer(), vmOutput)
+
+		sender[0] = 'X'
+		recipient[0] = 'X'
+
+		outAcc := vmOutput.OutputAccounts["recipient-addr"]
+		require.NotNil(t, outAcc)
+		require.Equal(t, []byte("recipient-addr"), outAcc.Address)
+		require.Len(t, outAcc.OutputTransfers, 2)
+		for _, transfer := range outAcc.OutputTransfers {
+			require.Equal(t, []byte("sender-addr"), transfer.SenderAddress)
+			require.Equal(t, []byte("recipient-addr"), transfer.RcvAddr)
+		}
+	})
+
+	t.Run("nil sender stays nil", func(t *testing.T) {
+		t.Parallel()
+
+		vmOutput := &vmcommon.VMOutput{}
+		addOutputTransferToVMOutput(1, nil, []byte("recipient-addr"), newTransfer(), vmOutput)
+
+		require.Nil(t, vmOutput.OutputAccounts["recipient-addr"].OutputTransfers[0].SenderAddress)
+	})
+
+	t.Run("empty sender stays empty and non-nil", func(t *testing.T) {
+		t.Parallel()
+
+		vmOutput := &vmcommon.VMOutput{}
+		addOutputTransferToVMOutput(1, []byte{}, []byte("recipient-addr"), newTransfer(), vmOutput)
+
+		sender := vmOutput.OutputAccounts["recipient-addr"].OutputTransfers[0].SenderAddress
+		require.NotNil(t, sender)
+		require.Empty(t, sender)
+	})
+
+	t.Run("nil recipient stays nil", func(t *testing.T) {
+		t.Parallel()
+
+		vmOutput := &vmcommon.VMOutput{}
+		addOutputTransferToVMOutput(1, []byte("sender-addr"), nil, newTransfer(), vmOutput)
+
+		outAcc := vmOutput.OutputAccounts[""]
+		require.NotNil(t, outAcc)
+		require.Nil(t, outAcc.Address)
+		require.Len(t, outAcc.OutputTransfers, 1)
+		require.Nil(t, outAcc.OutputTransfers[0].RcvAddr)
+	})
+
+	t.Run("empty recipient stays empty and non-nil", func(t *testing.T) {
+		t.Parallel()
+
+		vmOutput := &vmcommon.VMOutput{}
+		addOutputTransferToVMOutput(1, []byte("sender-addr"), []byte{}, newTransfer(), vmOutput)
+
+		outAcc := vmOutput.OutputAccounts[""]
+		require.NotNil(t, outAcc)
+		require.NotNil(t, outAcc.Address)
+		require.Empty(t, outAcc.Address)
+		require.Len(t, outAcc.OutputTransfers, 1)
+		require.NotNil(t, outAcc.OutputTransfers[0].RcvAddr)
+		require.Empty(t, outAcc.OutputTransfers[0].RcvAddr)
+	})
+}
+
+func TestCreateMapActivationEpochs_CoversEveryEnableEpochsField(t *testing.T) {
+	t.Parallel()
+
+	enableEpochs := config.EnableEpochs{}
+	fields := reflect.ValueOf(&enableEpochs).Elem()
+	for i := 0; i < fields.NumField(); i++ {
+		field := fields.Field(i)
+		require.Equal(t, reflect.Uint32, field.Kind(), "field %s", fields.Type().Field(i).Name)
+		field.SetUint(uint64(i + 1))
+	}
+
+	activationEpochs := CreateMapActivationEpochs(&enableEpochs)
+
+	require.Len(t, activationEpochs, fields.NumField())
+	for i := 0; i < fields.NumField(); i++ {
+		_, found := activationEpochs[uint32(i+1)]
+		require.True(t, found, "field %s", fields.Type().Field(i).Name)
+	}
 }

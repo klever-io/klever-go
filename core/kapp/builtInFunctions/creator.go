@@ -81,6 +81,7 @@ func NewBuiltInFunctionsCreator(args ArgsCreateBuiltInFunctionContainer) (*built
 func (b *builtInFuncCreator) GasScheduleChange(gasSchedule map[string]map[string]uint64) {
 	newGasConfig, err := createGasConfig(gasSchedule)
 	if err != nil {
+		log.Error("cannot apply new built-in function gas config, keeping the previous one", "err", err)
 		return
 	}
 
@@ -114,6 +115,7 @@ func (b *builtInFuncCreator) CreateBuiltInFunctionContainer() error {
 
 	newFunc, err = NewKleverAssetTriggerFunc(
 		b.gasConfig.BuiltInCost.AssetTrigger,
+		b.gasConfig.BaseOperationCost.StorePerByte,
 		b.marshaller,
 		b.accountsCacher,
 		b.forkController,
@@ -128,6 +130,8 @@ func (b *builtInFuncCreator) CreateBuiltInFunctionContainer() error {
 
 	newFunc, err = NewKleverBuyFunc(
 		b.gasConfig.BuiltInCost.Buy,
+		b.gasConfig.BaseOperationCost.StorePerByte,
+		b.gasConfig.ContractTransfer(),
 		b.marshaller,
 		b.accountsCacher,
 		b.forkController,
@@ -156,6 +160,7 @@ func (b *builtInFuncCreator) CreateBuiltInFunctionContainer() error {
 
 	newFunc, err = NewKleverClaimFunc(
 		b.gasConfig.BuiltInCost.Claim,
+		b.gasConfig.ContractTransfer(),
 		b.marshaller,
 		b.accountsCacher,
 		b.forkController,
@@ -170,6 +175,7 @@ func (b *builtInFuncCreator) CreateBuiltInFunctionContainer() error {
 
 	newFunc, err = NewKleverConfigITOFunc(
 		b.gasConfig.BuiltInCost.ConfigITO,
+		b.gasConfig.BaseOperationCost.StorePerByte,
 		b.marshaller,
 		b.accountsCacher,
 		b.forkController,
@@ -282,6 +288,7 @@ func (b *builtInFuncCreator) CreateBuiltInFunctionContainer() error {
 
 	newFunc, err = NewKleverITOTriggerFunc(
 		b.gasConfig.BuiltInCost.ITOTrigger,
+		b.gasConfig.BaseOperationCost.StorePerByte,
 		b.marshaller,
 		b.accountsCacher,
 		b.forkController,
@@ -450,6 +457,13 @@ func (b *builtInFuncCreator) CreateBuiltInFunctionContainer() error {
 	return nil
 }
 
+// CheckGasSchedule returns an error when the built-in functions cannot build their gas configuration
+// from the gas schedule: a missing section, or a missing or zero base-operation or built-in cost
+func CheckGasSchedule(gasSchedule map[string]map[string]uint64) error {
+	_, err := createGasConfig(gasSchedule)
+	return err
+}
+
 func createGasConfig(gasMap map[string]map[string]uint64) (*vmcommon.GasCost, error) {
 	baseOps := &vmcommon.BaseOperationCost{}
 	err := mapstructure.Decode(gasMap[core.BaseOperationCostString], baseOps)
@@ -473,9 +487,11 @@ func createGasConfig(gasMap map[string]map[string]uint64) (*vmcommon.GasCost, er
 		return nil, err
 	}
 
+	// not checked for zero: the VM checks its own section, and builtin-only gas maps leave it out
 	gasCost := vmcommon.GasCost{
 		BaseOperationCost: *baseOps,
 		BuiltInCost:       *builtInOps,
+		TransferValue:     gasMap[core.BaseOpsAPICostString]["TransferValue"],
 	}
 
 	return &gasCost, nil

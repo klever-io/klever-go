@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	logger "github.com/klever-io/klever-go-logger"
@@ -114,11 +115,23 @@ type baseBootstrap struct {
 	lastRollbackHash               []byte
 	avoidingSameRollbackRetryCount int
 
+	lastRefusedRollBackHash     []byte
+	lastRefusedRollBackWarnSlot int64
+
 	indexer           process.Indexer
 	isInImportMode    bool
 	mutRequestHeaders sync.Mutex
-	cancelFunc        func()
-	hasStarted        bool
+	// lastStuckRequestSlotPlusOne is the slot index plus one of the last synced
+	// stall burst, or 0 when none has been claimed. Only the synced path claims
+	// a slot; the not-synced catch-up path does not.
+	lastStuckRequestSlotPlusOne atomic.Int64
+	// syncedStallWarned is set for one stretch of synced stalls and cleared
+	// when that stretch ends, so the warning is a single line per episode.
+	syncedStallWarned atomic.Bool
+	// spawnRequest starts a header burst; nil runs it in a new goroutine.
+	spawnRequest func(func())
+	cancelFunc   func()
+	hasStarted   bool
 
 	// For Backtest Purpose
 	chanStopNodeProcess chan endProcess.ArgEndProcess
@@ -307,10 +320,10 @@ func (boot *baseBootstrap) computeNodeState() {
 	} else {
 		lastNonce = currentHeader.GetNonce()
 		lastSlot = currentHeader.GetSlot()
-		boot.hasLastBlock = boot.forkDetector.ProbableHighestNonce() <= boot.chainHandler.GetCurrentBlockHeader().GetNonce()
+		boot.hasLastBlock = boot.forkDetector.ProbableHighestNonce() <= lastNonce
 		log.Debug("computeNodeState",
 			"probableHighestNonce", boot.forkDetector.ProbableHighestNonce(),
-			"currentBlockNonce", boot.chainHandler.GetCurrentBlockHeader().GetNonce(),
+			"currentBlockNonce", lastNonce,
 			"boot.hasLastBlock", boot.hasLastBlock)
 	}
 
@@ -345,12 +358,37 @@ func (boot *baseBootstrap) computeNodeState() {
 		"isNodeStateCalculated", boot.isNodeStateCalculated,
 		"isNodeSynchronized", boot.isNodeSynchronized)
 
-	if boot.shouldTryToRequestHeaders() {
-		go boot.requestHeadersIfSyncIsStuck()
+	// One slot snapshot and the tip read above for the lag and the claim, so a
+	// pass that straddles a slot boundary cannot claim the next slot.
+	lag := boot.slotLag(boot.slotIndex, lastSlot)
+	tryRequest := boot.shouldTryToRequestHeaders(lag)
+	// The not-synced catch-up path must keep retrying inside a slot. Claiming
+	// here would make a lost burst wait a full slot, and a not-synced call that
+	// claimed first would swallow the synced stall warning.
+	stalledWhileSynced := tryRequest && boot.isNodeSynchronized
+	// Forced-rollback passes return early with a false tryRequest while the
+	// node is still stalled, so only a caught-up lag ends the episode.
+	if lag <= process.MaxSlotsWithoutNewBlockReceived {
+		boot.syncedStallWarned.Store(false)
+	}
+	if tryRequest && (!stalledWhileSynced || boot.claimSyncedStallSlot(boot.slotIndex)) {
+		warn := stalledWhileSynced && boot.syncedStallWarned.CompareAndSwap(false, true)
+		boot.spawn(func() { boot.requestHeadersIfSyncIsStuck(warn) })
 	}
 }
 
-func (boot *baseBootstrap) shouldTryToRequestHeaders() bool {
+func (boot *baseBootstrap) spawn(run func()) {
+	if boot.spawnRequest != nil {
+		boot.spawnRequest(run)
+		return
+	}
+	go run()
+}
+
+// shouldTryToRequestHeaders reports whether a header burst should be considered
+// for lag, the slots since the last committed block. The predicate itself does
+// not request anything.
+func (boot *baseBootstrap) shouldTryToRequestHeaders(lag uint64) bool {
 	if boot.slotManager.BeforeGenesis() {
 		return false
 	}
@@ -360,27 +398,94 @@ func (boot *baseBootstrap) shouldTryToRequestHeaders() bool {
 	if boot.isForcedRollBackToNonce() {
 		return false
 	}
+	// Import mode replays history, so the lag is unbounded and there are no
+	// peers. GetNodeState stays NsNotSynchronized there, which is why this runs
+	// before the not-synced return: otherwise the burst still fires.
+	if boot.isInImportMode {
+		return false
+	}
+
 	if !boot.isNodeSynchronized {
 		return true
 	}
 
-	return boot.slotManager.Index()%process.SlotModulusTriggerWhenSyncIsStuck == 0
+	// Fork-detector counters stay frozen while header intake is blocked, so a
+	// node can report itself synced at a stale nonce (issue #90). Slot lag does
+	// not use those counters. The old every-20-slots trigger fired once in that
+	// slot, on the pass after the forced rollback.
+	return lag > process.MaxSlotsWithoutNewBlockReceived
 }
 
-func (boot *baseBootstrap) requestHeadersIfSyncIsStuck() {
-	lastSyncedSlot := boot.chainHandler.GetGenesisHeader().GetSlot()
-	currHeader := boot.chainHandler.GetCurrentBlockHeader()
-	if !check.IfNil(currHeader) {
-		lastSyncedSlot = currHeader.GetSlot()
+// claimSyncedStallSlot records slotIndex as already used for a synced stall
+// burst. The stored value is the slot index plus one, so slot 0 does not
+// collide with the unset zero value. A repeat claim in the same slot is false.
+func (boot *baseBootstrap) claimSyncedStallSlot(slotIndex int64) bool {
+	slotPlusOne := slotIndex + 1
+	return boot.lastStuckRequestSlotPlusOne.Swap(slotPlusOne) != slotPlusOne
+}
+
+// committedTip returns the slot and nonce of the last committed block, falling
+// back to genesis, read from one header so the two always agree.
+func (boot *baseBootstrap) committedTip() (uint64, uint64) {
+	header := boot.chainHandler.GetCurrentBlockHeader()
+	if check.IfNil(header) {
+		header = boot.chainHandler.GetGenesisHeader()
 	}
 
-	slotDiff := tools.SafeI64ToU64(boot.slotManager.Index()) - lastSyncedSlot
-	if slotDiff <= process.MaxSlotsWithoutNewBlockReceived {
+	return header.GetSlot(), header.GetNonce()
+}
+
+// slotsSinceLastCommittedBlock returns how many slots have passed since the slot
+// of the last committed block. It deliberately avoids the fork detector, so that
+// it remains meaningful when header intake is blocked and the fork detector's
+// counters are frozen.
+func (boot *baseBootstrap) slotsSinceLastCommittedBlock() uint64 {
+	tipSlot, _ := boot.committedTip()
+	return boot.slotLag(boot.slotManager.Index(), tipSlot)
+}
+
+// slotLag returns slotIndex minus tipSlot, or 0 when the tip is ahead.
+func (boot *baseBootstrap) slotLag(slotIndex int64, tipSlot uint64) uint64 {
+	lag, err := tools.SafeSubUint64(tools.SafeI64ToU64(slotIndex), tipSlot)
+	if err != nil {
+		// Debug: the once-per-episode warning for this clock-trails-tip state
+		// is baseForkDetector.warnCheckpointAhead.
+		log.Debug("last committed block is ahead of the local slot index",
+			"local slot index", slotIndex,
+			"last committed block slot", tipSlot)
+		return 0
+	}
+
+	return lag
+}
+
+// requestHeadersIfSyncIsStuck requests the missing headers when the lag still
+// exceeds MaxSlotsWithoutNewBlockReceived when it runs: the node may have caught
+// up since computeNodeState decided. Lag, warning and request range all come
+// from one committed tip. warnSyncedStall is decided once per episode by
+// computeNodeState: the node is advertising NsSynchronized and MetricIsSyncing
+// stays 0. The line is formatted here, outside mutNodeState.
+func (boot *baseBootstrap) requestHeadersIfSyncIsStuck(warnSyncedStall bool) {
+	tipSlot, tipNonce := boot.committedTip()
+	lag := boot.slotLag(boot.slotManager.Index(), tipSlot)
+	if lag <= process.MaxSlotsWithoutNewBlockReceived {
+		if warnSyncedStall {
+			// Hand the unused warning back: no later pass may see this lag
+			// clear, and a held latch would silence the rest of the stall.
+			boot.syncedStallWarned.CompareAndSwap(true, false)
+		}
 		return
 	}
 
-	fromNonce := boot.getNonceForNextBlock()
-	numHeadersToRequest := tools.MinUint64(process.MaxHeadersToRequestInAdvance, slotDiff-1)
+	if warnSyncedStall {
+		log.Warn("node believes it is synchronized but has not committed a block for a while",
+			"slots since last committed block", lag,
+			"last committed nonce", tipNonce,
+			"fork detector highest nonce", boot.forkDetector.ProbableHighestNonce())
+	}
+
+	fromNonce := tipNonce + 1
+	numHeadersToRequest := tools.MinUint64(process.MaxHeadersToRequestInAdvance, lag-1)
 	toNonce := fromNonce + numHeadersToRequest - 1
 
 	if fromNonce > toNonce {
@@ -496,6 +601,12 @@ func (boot *baseBootstrap) requestHeadersFromNonceIfMissing(fromNonce uint64) {
 	boot.requestHeaders(fromNonce, toNonce)
 }
 
+// ReachedSyncUntil returns true when the header belongs to the --sync-until epoch or a later one.
+// Such a header must not be processed or committed.
+func (boot *baseBootstrap) ReachedSyncUntil(header data.HeaderHandler) bool {
+	return boot.syncUntil != 0 && !check.IfNil(header) && header.GetEpoch() >= boot.syncUntil
+}
+
 // syncBlocks method calls repeatedly synchronization method SyncBlock
 func (boot *baseBootstrap) syncBlocks(ctx context.Context) {
 	for {
@@ -550,8 +661,17 @@ func (boot *baseBootstrap) doJobOnSyncBlockFail(headerHandler data.HeaderHandler
 		return
 	}
 
+	if isBlockBodyRejected(err) && !check.IfNil(headerHandler) {
+		log.Debug("block body was rejected, dropping it from the pool",
+			"nonce", headerHandler.GetNonce(),
+			"error", err.Error())
+		hash := boot.removeHeaderFromPools(headerHandler)
+		boot.requestHandler.RemoveHeaderRequests(headerHandler.GetNonce(), hash)
+		return
+	}
+
 	processBlockStarted := !check.IfNil(headerHandler)
-	isProcessWithError := processBlockStarted && err != process.ErrTimeIsOut
+	isProcessWithError := processBlockStarted && !errors.Is(err, process.ErrTimeIsOut)
 
 	numSyncedWithErrors := boot.incrementSyncedWithErrorsForNonce(boot.getNonceForNextBlock())
 	allowedSyncWithErrorsLimitReached := numSyncedWithErrors >= process.MaxSyncWithErrorsAllowed
@@ -567,7 +687,7 @@ func (boot *baseBootstrap) doJobOnSyncBlockFail(headerHandler data.HeaderHandler
 
 		errNotCritical := boot.rollBack(false)
 		if errNotCritical != nil {
-			log.Debug("rollBack", "error", errNotCritical.Error())
+			log.Log(rollBackErrorLogLevel(errNotCritical), "rollBack", "error", errNotCritical.Error())
 		}
 
 		if isSyncWithErrorsLimitReachedInProperSlot {
@@ -575,6 +695,22 @@ func (boot *baseBootstrap) doJobOnSyncBlockFail(headerHandler data.HeaderHandler
 			boot.removeHeadersHigherThanNonceFromPool(boot.getNonceForCurrentBlock())
 		}
 	}
+}
+
+func rollBackErrorLogLevel(err error) logger.LogLevel {
+	isExpectedRefusal := errors.Is(err, ErrRollBackBehindFinalHeader) || errors.Is(err, process.ErrNilBlockHeader)
+	isLoggedByRollBack := errors.Is(err, process.ErrStateNotAvailable)
+	if isExpectedRefusal || isLoggedByRollBack {
+		return logger.LogDebug
+	}
+
+	return logger.LogWarning
+}
+
+func isBlockBodyRejected(err error) bool {
+	return errors.Is(err, process.ErrBlockBodyNotMatchingHeader) ||
+		errors.Is(err, process.ErrTransactionResultMismatch) ||
+		errors.Is(err, process.ErrBlockExecutionNotMatchingHeader)
 }
 
 // postponeSync records the chronology position a header was postponed at, so the
@@ -609,6 +745,62 @@ func (boot *baseBootstrap) incrementSyncedWithErrorsForNonce(nonce uint64) uint3
 	return numSyncedWithErrors
 }
 
+// handleDetectedFork resolves a detected fork; it returns false when the sync attempt ends here.
+func (boot *baseBootstrap) handleDetectedFork() (bool, error) {
+	if !boot.forkInfo.IsDetected {
+		return true, nil
+	}
+
+	boot.statusHandler.Increment(core.MetricNumTimesInForkChoice)
+
+	if boot.isForcedRollBackOneBlock() {
+		boot.forceRollBackOneBlock()
+		return false, nil
+	}
+
+	if boot.isForcedRollBackToNonce() {
+		log.Debug("roll back to nonce has been forced", "nonce", boot.forkInfo.Nonce)
+		boot.rollBackToNonceForced()
+		return false, nil
+	}
+
+	log.Debug("fork detected",
+		"nonce", boot.forkInfo.Nonce,
+		"slot", boot.forkInfo.Slot,
+		"hash", boot.forkInfo.Hash,
+	)
+	err := boot.rollBack(true)
+
+	return err == nil, err
+}
+
+func (boot *baseBootstrap) forceRollBackOneBlock() {
+	//Avoid multiple rollbacks if the next block is always the same to prevent stuck state
+	currHeader := boot.chainHandler.GetCurrentBlockHeader()
+	currHeaderHash := boot.chainHandler.GetCurrentBlockHeaderHash()
+
+	currNonce := uint64(0)
+	if currHeader != nil && !currHeader.IsInterfaceNil() {
+		currNonce = currHeader.GetNonce()
+	}
+	log.Debug("fork detected", "currNonce", currNonce, "currHeader", currHeaderHash, "lastRollbackHash", boot.lastRollbackHash, "lastRollbackRetry", boot.avoidingSameRollbackRetryCount)
+
+	if bytes.Equal(currHeaderHash, []byte(boot.lastRollbackHash)) {
+		boot.avoidingSameRollbackRetryCount++
+		if boot.avoidingSameRollbackRetryCount <= core.MaxRetriesAvoidingSameRollback {
+			log.Debug("avoiding roll back with same block hash", "retry", boot.avoidingSameRollbackRetryCount, "of", core.MaxRetriesAvoidingSameRollback)
+			boot.forkDetector.SoftResetFork(currNonce + 1)
+			return
+		}
+	}
+
+	boot.avoidingSameRollbackRetryCount = 0
+	boot.lastRollbackHash = currHeaderHash
+
+	log.Debug("roll back one block has been forced")
+	boot.rollBackOneBlockForced()
+}
+
 // syncBlock method actually does the synchronization. It requests the next block header from the pool
 // and if it is not found there it will be requested from the network. After the header is received,
 // it requests the block body in the same way(pool and than, if it is not found in the pool, from network).
@@ -619,6 +811,9 @@ func (boot *baseBootstrap) syncBlock() error {
 	boot.computeNodeState()
 	nodeState := boot.GetNodeState()
 	if nodeState != core.NsNotSynchronized {
+		// Leaves isNodeStateCalculated set, so computeNodeState skips the rest
+		// of the slot. The synced stall burst claims its slot before spawning,
+		// so this return is not what limits that burst.
 		return nil
 	}
 
@@ -628,52 +823,9 @@ func (boot *baseBootstrap) syncBlock() error {
 		boot.mutNodeState.Unlock()
 	}()
 
-	if boot.forkInfo.IsDetected {
-		boot.statusHandler.Increment(core.MetricNumTimesInForkChoice)
-
-		if boot.isForcedRollBackOneBlock() {
-			//Avoid multiple rollbacks if the next block is always the same to prevent stuck state
-			currHeader := boot.chainHandler.GetCurrentBlockHeader()
-			currHeaderHash := boot.chainHandler.GetCurrentBlockHeaderHash()
-
-			currNonce := uint64(0)
-			if currHeader != nil && !currHeader.IsInterfaceNil() {
-				currNonce = currHeader.GetNonce()
-			}
-			log.Debug("fork detected", "currNonce", currNonce, "currHeader", currHeaderHash, "lastRollbackHash", boot.lastRollbackHash, "lastRollbackRetry", boot.avoidingSameRollbackRetryCount)
-
-			if bytes.Equal(currHeaderHash, []byte(boot.lastRollbackHash)) {
-				boot.avoidingSameRollbackRetryCount++
-				if boot.avoidingSameRollbackRetryCount <= core.MaxRetriesAvoidingSameRollback {
-					log.Debug("avoiding roll back with same block hash", "retry", boot.avoidingSameRollbackRetryCount, "of", core.MaxRetriesAvoidingSameRollback)
-					boot.forkDetector.SoftResetFork(currNonce + 1)
-					return nil
-				}
-			}
-
-			boot.avoidingSameRollbackRetryCount = 0
-			boot.lastRollbackHash = currHeaderHash
-
-			log.Debug("roll back one block has been forced")
-			boot.rollBackOneBlockForced()
-			return nil
-		}
-
-		if boot.isForcedRollBackToNonce() {
-			log.Debug("roll back to nonce has been forced", "nonce", boot.forkInfo.Nonce)
-			boot.rollBackToNonceForced()
-			return nil
-		}
-
-		log.Debug("fork detected",
-			"nonce", boot.forkInfo.Nonce,
-			"slot", boot.forkInfo.Slot,
-			"hash", boot.forkInfo.Hash,
-		)
-		err := boot.rollBack(true)
-		if err != nil {
-			return err
-		}
+	proceed, errFork := boot.handleDetectedFork()
+	if !proceed {
+		return errFork
 	}
 
 	var header data.HeaderHandler
@@ -697,7 +849,7 @@ func (boot *baseBootstrap) syncBlock() error {
 
 	go boot.requestHeadersFromNonceIfMissing(header.GetNonce() + 1)
 
-	if boot.syncUntil != 0 && header.GetEpoch() >= boot.syncUntil {
+	if boot.ReachedSyncUntil(header) {
 		// send signal to stop sync and close node
 		log.Debug("current epoch is equal to epoch to end, close the node.", "current epoch", header.GetEpoch())
 		boot.epochToEndFinished = true
@@ -721,9 +873,9 @@ func (boot *baseBootstrap) syncBlock() error {
 		return err
 	}
 
-	// A slot-ahead failure here only postpones the sync and reverts the tries, leaving the
-	// in-memory state ProcessBlock advanced (epoch notifier, epoch start trigger, validators
-	// info) in place. That relies on ProcessBlock being idempotent for the same header when
+	// A slot-ahead failure here only postpones the sync. The revert puts back the tries and
+	// the epoch state ProcessBlock advanced (epoch notifier, epoch start trigger), but not the
+	// validators info. That relies on ProcessBlock being idempotent for the same header when
 	// it is retried; a different header failing for this nonce rolls back and realigns it.
 	startCommitBlockTime := time.Now()
 	attemptSlotIndex = boot.slotManager.Index()
@@ -812,6 +964,8 @@ func (boot *baseBootstrap) rollBack(revertUsingForkNonce bool) error {
 
 		_, _ = updateMetricsFromStorage(boot.store, boot.uint64Converter, boot.marshalizer, boot.statusHandler, prevHeader.GetNonce())
 
+		boot.saveFinalNonceOnRollBack(prevHeaderHash, prevHeader)
+
 		err = boot.bootStorer.SaveLastSlot(tools.SafeU64ToI64(prevHeader.GetSlot()))
 		if err != nil {
 			log.Debug("save last slot in storage",
@@ -839,12 +993,35 @@ func (boot *baseBootstrap) rollBack(revertUsingForkNonce bool) error {
 	return nil
 }
 
+func (boot *baseBootstrap) saveFinalNonceOnRollBack(prevHeaderHash []byte, prevHeader data.HeaderHandler) {
+	if prevHeader.GetNonce() <= boot.chainHandler.GetGenesisHeader().GetNonce() {
+		return
+	}
+
+	finalNonce := tools.MinUint64(boot.forkDetector.GetHighestFinalBlockNonce(), prevHeader.GetNonce())
+	err := boot.bootStorer.RaiseHighestFinalBlockNonce(tools.SafeU64ToI64(prevHeader.GetSlot()), finalNonce, prevHeaderHash)
+	if err != nil {
+		log.Warn("roll back: highest final block nonce not saved in boot storage",
+			"slot", prevHeader.GetSlot(),
+			"nonce", finalNonce,
+			"error", err.Error(),
+		)
+	}
+}
+
 func (boot *baseBootstrap) rollBackOneBlock(
 	currHeaderHash []byte,
 	currHeader data.HeaderHandler,
 	prevHeaderHash []byte,
 	prevHeader data.HeaderHandler,
 ) (data.HeaderHandler, error) {
+
+	errStateNotAvailable := boot.blockProcessor.CheckStateAvailable(prevHeader)
+	if errStateNotAvailable != nil {
+		boot.logRollBackRefused(prevHeaderHash, prevHeader, errStateNotAvailable)
+
+		return nil, errStateNotAvailable
+	}
 
 	var err error
 
@@ -882,6 +1059,25 @@ func (boot *baseBootstrap) rollBackOneBlock(
 	return currHeader, nil
 }
 
+func (boot *baseBootstrap) logRollBackRefused(prevHeaderHash []byte, prevHeader data.HeaderHandler, err error) {
+	slotIndex := boot.slotManager.Index()
+	isSameTarget := boot.lastRefusedRollBackHash != nil && bytes.Equal(boot.lastRefusedRollBackHash, prevHeaderHash)
+	isWarnDue := slotIndex < boot.lastRefusedRollBackWarnSlot ||
+		slotIndex-boot.lastRefusedRollBackWarnSlot >= process.SlotModulusTrigger
+
+	logLevel := logger.LogDebug
+	if !isSameTarget || isWarnDue {
+		logLevel = logger.LogWarning
+		boot.lastRefusedRollBackHash = append([]byte{}, prevHeaderHash...)
+		boot.lastRefusedRollBackWarnSlot = slotIndex
+	}
+
+	log.Log(logLevel, "roll back refused, state of the target block is not available",
+		"nonce", prevHeader.GetNonce(),
+		"error", err.Error(),
+	)
+}
+
 func (boot *baseBootstrap) getNextHeaderRequestingIfMissing() (data.HeaderHandler, error) {
 	nonce := boot.getNonceForNextBlock()
 
@@ -915,7 +1111,7 @@ func (boot *baseBootstrap) isForcedRollBackToNonce() bool {
 func (boot *baseBootstrap) rollBackOneBlockForced() {
 	err := boot.rollBack(false)
 	if err != nil {
-		log.Debug("rollBackOneBlockForced", "error", err.Error())
+		log.Log(rollBackErrorLogLevel(err), "rollBackOneBlockForced", "error", err.Error())
 	}
 
 	boot.forkDetector.ResetFork()
@@ -925,7 +1121,7 @@ func (boot *baseBootstrap) rollBackOneBlockForced() {
 func (boot *baseBootstrap) rollBackToNonceForced() {
 	err := boot.rollBack(true)
 	if err != nil {
-		log.Debug("rollBackToNonceForced", "error", err.Error())
+		log.Log(rollBackErrorLogLevel(err), "rollBackToNonceForced", "error", err.Error())
 	}
 
 	boot.forkDetector.ResetProbableHighestNonce()

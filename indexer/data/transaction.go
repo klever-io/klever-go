@@ -17,7 +17,7 @@ type Transaction struct {
 	Nonce         uint64                   `json:"nonce"`
 	PermissionID  int32                    `json:"permissionID,omitempty"`
 	Data          []string                 `json:"data,omitempty"`
-	Timestamp     time.Duration            `json:"timestamp,omitempty"`
+	Timestamp     time.Duration            `json:"timestamp,omitempty" swaggertype:"integer" format:"int64"`
 	KAppFee       int64                    `json:"kAppFee"`
 	KDAFee        *KDAFee                  `json:"kdaFee,omitempty"`
 	BandwidthFee  int64                    `json:"bandwidthFee"`
@@ -32,6 +32,12 @@ type Transaction struct {
 	Logs          *Logs                    `json:"logs,omitempty"`
 	HasLogs       bool                     `json:"hasLogs,omitempty"`
 	HasOperations bool                     `json:"hasOperations,omitempty"`
+	// SCAddresses lists every smart contract that took part in the transaction: the
+	// contract it invoked and every contract that emitted an event while it ran, distinct,
+	// bech32 encoded and sorted. It is derived from the transaction's logs, so a contract
+	// that ran without emitting an event is not listed. Nil when nothing qualifies, and
+	// then absent from the document.
+	SCAddresses []string `json:"scAddresses,omitempty"`
 }
 
 // Logs represents logs with changed fields
@@ -40,7 +46,7 @@ type Logs struct {
 	Address    string        `json:"address"`
 	Caller     string        `json:"caller,omitempty"`
 	ContractID int32         `json:"contractId"`
-	Timestamp  time.Duration `json:"timestamp"`
+	Timestamp  time.Duration `json:"timestamp" swaggertype:"integer" format:"int64"`
 	Events     []*Event      `json:"events"`
 }
 

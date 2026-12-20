@@ -2,23 +2,47 @@ package factory_test
 
 import (
 	"encoding/hex"
+	"os"
+	"path/filepath"
+	"regexp"
 	"testing"
+	"time"
 
 	"github.com/klever-io/klever-go/common/mock"
 	"github.com/klever-io/klever-go/config"
 	"github.com/klever-io/klever-go/core"
 	consensusMock "github.com/klever-io/klever-go/core/consensus/mock"
 	"github.com/klever-io/klever-go/core/fork"
+	"github.com/klever-io/klever-go/core/process"
 	"github.com/klever-io/klever-go/core/process/economics"
 	"github.com/klever-io/klever-go/core/process/transactionLog"
+	txSimData "github.com/klever-io/klever-go/core/process/txsimulator/data"
 	"github.com/klever-io/klever-go/core/statistics"
+	"github.com/klever-io/klever-go/data/block"
+	"github.com/klever-io/klever-go/data/state"
+	"github.com/klever-io/klever-go/data/transaction"
+	"github.com/klever-io/klever-go/eventNotifier/notifier"
 	"github.com/klever-io/klever-go/factory"
 	"github.com/klever-io/klever-go/genesis/parsing"
 	"github.com/klever-io/klever-go/kapps"
 	"github.com/klever-io/klever-go/network/p2p/libp2p"
+	"github.com/klever-io/klever-go/network/p2p/libp2p/p2pkey"
 	"github.com/klever-io/klever-go/sharding"
+	"github.com/klever-io/klever-go/vmcommon"
+	libp2pCrypto "github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/anypb"
 )
+
+func createP2pPrivateKey() libp2pCrypto.PrivKey {
+	sk, err := p2pkey.Generate()
+	if err != nil {
+		panic(err)
+	}
+
+	return sk
+}
 
 func createMockHexPubkeyConverter() *mock.PubkeyConverterStub {
 	return &mock.PubkeyConverterStub{
@@ -32,7 +56,6 @@ func getNetworkComponents() *factory.NetworkComponents {
 	p2pConfig := config.P2PConfig{
 		Node: config.NodeConfig{
 			Port: "0",
-			Seed: "seed",
 		},
 		KadDhtPeerDiscovery: config.KadDhtPeerDiscoveryConfig{
 			Enabled:                          false,
@@ -65,6 +88,7 @@ func getNetworkComponents() *factory.NetworkComponents {
 		&mock.AppStatusHandlerMock{},
 		&mock.MarshalizerMock{},
 		&libp2p.LocalSyncTimer{},
+		createP2pPrivateKey(),
 	)
 
 	ncf.SetListenAddress(libp2p.ListenLocalhostAddrWithIp4AndTcp)
@@ -122,7 +146,25 @@ func getStateComponents(forkController core.ForkController) *factory.StateCompon
 }
 
 func createMockArguments() *factory.ProcessComponentsFactoryArgs {
+	args, _, _, _ := createMockArgumentsWithLogs()
+	return args
+}
+
+func createMockArgumentsWithLogs() (*factory.ProcessComponentsFactoryArgs, process.TransactionLogProcessor, *factory.DataComponents, *mock.AccountsCacherStub) {
+	return createMockArgumentsWithGasSchedule("../config/node/gasScheduleV1.yaml")
+}
+
+func createMockArgumentsWithGasSchedule(gasScheduleFile string) (*factory.ProcessComponentsFactoryArgs, process.TransactionLogProcessor, *factory.DataComponents, *mock.AccountsCacherStub) {
+	return createMockArgumentsWithCoreData(gasScheduleFile, getCoreComponents(), &mock.EpochNotifierStub{})
+}
+
+func createMockArgumentsWithCoreData(
+	gasScheduleFile string,
+	coreData *factory.CoreComponents,
+	epochNotifier process.EpochNotifier,
+) (*factory.ProcessComponentsFactoryArgs, process.TransactionLogProcessor, *factory.DataComponents, *mock.AccountsCacherStub) {
 	cfg := getConfig()
+	cfg.GasScheduleConfig.GasScheduleByEpochs[0].FileName = gasScheduleFile
 
 	coreArgs := factory.CoreComponentsFactoryArgs{
 		Config:                cfg,
@@ -137,7 +179,6 @@ func createMockArguments() *factory.ProcessComponentsFactoryArgs {
 	)
 	assert.Nil(nil, err)
 
-	epochNotifier := &mock.EpochNotifierStub{}
 	forkController, _ := fork.NewForkController(config.EnableEpochs{
 		ClaimKFI:              0,
 		ProcessorFlowITOPrice: 0,
@@ -167,6 +208,7 @@ func createMockArguments() *factory.ProcessComponentsFactoryArgs {
 	args := getCryptoArgs()
 	ccf, _ := factory.NewCryptoComponentsFactory(args, false)
 	cc, _ := ccf.Create()
+	dc := getDataComponents()
 
 	return factory.NewProcessComponentsFactoryArgs(
 		&coreArgs,
@@ -174,8 +216,8 @@ func createMockArguments() *factory.ProcessComponentsFactoryArgs {
 		economicsData,
 		&sharding.NodesSetup{ChainID: "12345", MinTransactionVersion: 1},
 		&mock.NodesCoordinatorMock{},
-		getDataComponents(),
-		getCoreComponents(),
+		dc,
+		coreData,
 		cc,
 		getStateComponents(forkController),
 		getNetworkComponents(),
@@ -205,8 +247,7 @@ func createMockArguments() *factory.ProcessComponentsFactoryArgs {
 		forkController,
 		txLogsProcessor,
 		core.Normal,
-	)
-
+	), txLogsProcessor, dc, accCacher
 }
 
 func TestProcessComponentsFactory_ShouldWork(t *testing.T) {
@@ -214,4 +255,276 @@ func TestProcessComponentsFactory_ShouldWork(t *testing.T) {
 	processComponentsFactory, err := factory.ProcessComponentsFactory(processComponentsFactoryArgs)
 	assert.Nil(t, err)
 	assert.NotNil(t, processComponentsFactory)
+}
+
+// A simulation must not reach the block's log cache: CommitBlock persists whatever is
+// in it under the transaction hash, which a simulated copy of a real tx shares.
+func TestProcessComponentsFactory_SimulationDoesNotWriteBlockLogs(t *testing.T) {
+	args, txLogsProcessor, dataComponents, _ := createMockArgumentsWithLogs()
+	pc, err := factory.ProcessComponentsFactory(args)
+	require.Nil(t, err)
+	require.Nil(t, dataComponents.Blkc.SetCurrentBlockHeader(&block.Block{Header: &block.BlockHeader{Nonce: 1}}))
+
+	// a failing init still makes the SC processor save the VM's error log
+	code, err := os.ReadFile("../kvm/test/contracts/init-wrong/output/init-wrong.wasm")
+	require.Nil(t, err)
+	deploy, err := anypb.New(&transaction.SmartContract{Type: transaction.SmartContract_SCDeploy})
+	require.Nil(t, err)
+	tx := &transaction.Transaction{RawData: &transaction.Transaction_Raw{
+		Sender:   make([]byte, 32),
+		Data:     [][]byte{[]byte(hex.EncodeToString(code) + "@0500@0000")},
+		Contract: []*transaction.TXContract{{Type: transaction.TXContract_SmartContractType, Parameter: deploy}},
+	}}
+
+	res, err := pc.TXSimulatorProcessor.ProcessTx(tx)
+	require.Nil(t, err)
+	require.NotNil(t, res.VMOutput, "the simulation must have reached the VM")
+	require.Empty(t, txLogsProcessor.GetAllCurrentLogs())
+}
+
+// A simulation must run on the read-only cacher: through the live one a simulated
+// deploy, upgrade or delete reaches the accounts the next block commits.
+func TestProcessComponentsFactory_SimulationDoesNotTouchLiveAccounts(t *testing.T) {
+	args, _, dataComponents, liveAccounts := createMockArgumentsWithLogs()
+	pc, err := factory.ProcessComponentsFactory(args)
+	require.Nil(t, err)
+	require.Nil(t, dataComponents.Blkc.SetCurrentBlockHeader(&block.Block{Header: &block.BlockHeader{Nonce: 1}}))
+
+	var touched []string
+	refuse := func(name string) error {
+		touched = append(touched, name)
+		return assert.AnError
+	}
+	liveAccounts.LoadUserCalled = func([]byte) (state.UserAccountHandler, error) { return nil, refuse("LoadUser") }
+	liveAccounts.GetExistingUserCalled = func([]byte) (state.UserAccountHandler, error) { return nil, refuse("GetExistingUser") }
+	liveAccounts.UpdateUserCalled = func(state.AccountHandler) error { return refuse("UpdateUser") }
+	liveAccounts.SaveUserCalled = func(state.AccountHandler) error { return refuse("SaveUser") }
+	liveAccounts.RemoveCodeCalled = func([]byte) error { return refuse("RemoveCode") }
+	liveAccounts.GetCodeCalled = func([]byte) []byte { _ = refuse("GetCode"); return nil }
+
+	// a successful deploy, so the SC processor loads and writes the new contract account
+	code, err := os.ReadFile("../kvm/test/contracts/init-correct/output/init-correct.wasm")
+	require.Nil(t, err)
+	deploy, err := anypb.New(&transaction.SmartContract{Type: transaction.SmartContract_SCDeploy})
+	require.Nil(t, err)
+	tx := &transaction.Transaction{RawData: &transaction.Transaction_Raw{
+		Sender:   make([]byte, 32),
+		Data:     [][]byte{[]byte(hex.EncodeToString(code) + "@0500@0000")},
+		Contract: []*transaction.TXContract{{Type: transaction.TXContract_SmartContractType, Parameter: deploy}},
+	}}
+
+	res, err := pc.TXSimulatorProcessor.ProcessTx(tx)
+	require.Empty(t, touched, "the simulation used the live accounts cacher")
+	require.Nil(t, err)
+	require.Equal(t, transaction.Transaction_SUCCESS, res.Result, res.FailReason)
+}
+
+// A simulation must not take the live VM container's change lock: block processing takes
+// it for writing on every block (SetVMExecutionMode), so a simulation holding it for
+// reading delays the block by up to one SC execution.
+func TestProcessComponentsFactory_SimulationDoesNotTakeLiveVMChangeLock(t *testing.T) {
+	coreData := getCoreComponents()
+	args, _, dataComponents, _ := createMockArgumentsWithCoreData("../config/node/gasScheduleV1.yaml", coreData, &mock.EpochNotifierStub{})
+	pc, err := factory.ProcessComponentsFactory(args)
+	require.Nil(t, err)
+	require.Nil(t, dataComponents.Blkc.SetCurrentBlockHeader(&block.Block{Header: &block.BlockHeader{Nonce: 1}}))
+
+	code, err := os.ReadFile("../kvm/test/contracts/init-correct/output/init-correct.wasm")
+	require.Nil(t, err)
+	deploy, err := anypb.New(&transaction.SmartContract{Type: transaction.SmartContract_SCDeploy})
+	require.Nil(t, err)
+	tx := &transaction.Transaction{RawData: &transaction.Transaction_Raw{
+		Sender:   make([]byte, 32),
+		Data:     [][]byte{[]byte(hex.EncodeToString(code) + "@0500@0000")},
+		Contract: []*transaction.TXContract{{Type: transaction.TXContract_SmartContractType, Parameter: deploy}},
+	}}
+
+	// hold the live lock for writing, as SetVMExecutionMode does at the start of a block
+	liveLocker := coreData.LiveWasmVMChangeLocker
+	liveLocker.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			liveLocker.Unlock()
+		}
+	}()
+
+	// the held lock must be the one block processing takes: the live SC processor's
+	// SetVMExecutionMode waits on it, and goes through once it is released
+	modeSet := make(chan struct{})
+	go func() {
+		pc.LiveSCProcessor().SetVMExecutionMode(vmcommon.ExecutionModeLeader)
+		close(modeSet)
+	}()
+	select {
+	case <-modeSet:
+		t.Fatal("the live SC processor does not take the live VM change lock")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	type outcome struct {
+		res *txSimData.SimulationResults
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		res, errSim := pc.TXSimulatorProcessor.ProcessTx(tx)
+		done <- outcome{res: res, err: errSim}
+	}()
+
+	select {
+	case out := <-done:
+		require.Nil(t, out.err)
+		require.NotNil(t, out.res)
+		require.NotNil(t, out.res.VMOutput, "the simulation must have reached the VM")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the simulation waited on the live VM container's change lock")
+	}
+
+	liveLocker.Unlock()
+	locked = false
+	select {
+	case <-modeSet:
+	case <-time.After(10 * time.Second):
+		t.Fatal("SetVMExecutionMode did not go through after the live lock was released")
+	}
+}
+
+// requireBlockedUntil runs call in a goroutine, checks it does not return while the lock is
+// held, then releases the lock with unlock and checks call returns.
+func requireBlockedUntil(t *testing.T, call func(), unlock func(), blockedMsg string) {
+	t.Helper()
+
+	done := make(chan struct{})
+	go func() {
+		call()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		unlock()
+		t.Fatal(blockedMsg)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	unlock()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the call did not return after the lock was released")
+	}
+}
+
+// Each VM factory must lock the change lock its processor runs under, so a Wasm VM replacement
+// waits for runs in flight on that container instead of closing their VM. Creating the VM
+// container takes the same lock as a replacement, so it shows which lock each factory was given.
+func TestProcessComponentsFactory_LiveVMFactoryTakesLiveVMChangeLock(t *testing.T) {
+	coreData := getCoreComponents()
+	args, _, _, _ := createMockArgumentsWithCoreData("../config/node/gasScheduleV1.yaml", coreData, notifier.NewGenericEpochNotifier())
+
+	var err error
+	// a live run in flight holds the live lock for reading: the live VM factory waits for it
+	coreData.LiveWasmVMChangeLocker.RLock()
+	requireBlockedUntil(t,
+		func() { _, err = factory.ProcessComponentsFactory(args) },
+		coreData.LiveWasmVMChangeLocker.RUnlock,
+		"the live VM factory was created without taking the live VM change lock",
+	)
+	require.Nil(t, err)
+}
+
+// The simulator's VM factory and SC processor must share the simulator's change lock: the
+// factory's VM swap waits for a simulation in flight, and a simulation waits for a swap.
+func TestProcessComponentsFactory_SimulatorVMFactoryAndProcessorShareALock(t *testing.T) {
+	coreData := getCoreComponents()
+	args, _, dataComponents, _ := createMockArgumentsWithCoreData("../config/node/gasScheduleV1.yaml", coreData, notifier.NewGenericEpochNotifier())
+	simulatorLocker := coreData.SimulatorWasmVMChangeLocker
+
+	var pc *factory.Process
+	var err error
+	// a simulation in flight holds the simulator lock for reading: the simulator's VM factory waits for it
+	simulatorLocker.RLock()
+	requireBlockedUntil(t,
+		func() { pc, err = factory.ProcessComponentsFactory(args) },
+		simulatorLocker.RUnlock,
+		"the simulator's VM factory was created without taking the simulator's VM change lock",
+	)
+	require.Nil(t, err)
+	require.Nil(t, dataComponents.Blkc.SetCurrentBlockHeader(&block.Block{Header: &block.BlockHeader{Nonce: 1}}))
+
+	code, err := os.ReadFile("../kvm/test/contracts/init-correct/output/init-correct.wasm")
+	require.Nil(t, err)
+	deploy, err := anypb.New(&transaction.SmartContract{Type: transaction.SmartContract_SCDeploy})
+	require.Nil(t, err)
+	tx := &transaction.Transaction{RawData: &transaction.Transaction_Raw{
+		Sender:   make([]byte, 32),
+		Data:     [][]byte{[]byte(hex.EncodeToString(code) + "@0500@0000")},
+		Contract: []*transaction.TXContract{{Type: transaction.TXContract_SmartContractType, Parameter: deploy}},
+	}}
+
+	// a swap holds the simulator lock for writing: a simulation waits for it
+	var res *txSimData.SimulationResults
+	var errSim error
+	simulatorLocker.Lock()
+	requireBlockedUntil(t,
+		func() { res, errSim = pc.TXSimulatorProcessor.ProcessTx(tx) },
+		simulatorLocker.Unlock,
+		"the simulation ran without taking the simulator's VM change lock",
+	)
+	require.Nil(t, errSim)
+	require.NotNil(t, res)
+	require.NotNil(t, res.VMOutput, "the simulation must have reached the VM")
+}
+
+// gasScheduleWithTrieReadLimit copies the node's gas schedule with MaxNumberOfTrieReadsPerTx replaced.
+func gasScheduleWithTrieReadLimit(t *testing.T, limit string) string {
+	t.Helper()
+
+	schedule, err := os.ReadFile("../config/node/gasScheduleV1.yaml")
+	require.Nil(t, err)
+	re := regexp.MustCompile(`(?m)^(\s*MaxNumberOfTrieReadsPerTx:)\s*\d+`)
+	require.True(t, re.Match(schedule), "the gas schedule has no MaxNumberOfTrieReadsPerTx")
+
+	path := filepath.Join(t.TempDir(), "gasSchedule.yaml")
+	require.Nil(t, os.WriteFile(path, re.ReplaceAll(schedule, []byte("${1} "+limit)), 0o600))
+	return path
+}
+
+// The simulator's blockchain hook must meter trie reads with a real usage counter: with the
+// disabled one a simulation succeeds where the same tx fails once it is in a block.
+func TestProcessComponentsFactory_SimulationEnforcesTrieReadLimit(t *testing.T) {
+	// erc20 init stores twice (total supply and sender balance), reading each key first
+	simulateERC20Deploy := func(t *testing.T, limit string) *txSimData.SimulationResults {
+		args, _, dataComponents, _ := createMockArgumentsWithGasSchedule(gasScheduleWithTrieReadLimit(t, limit))
+		pc, err := factory.ProcessComponentsFactory(args)
+		require.Nil(t, err)
+		require.Nil(t, dataComponents.Blkc.SetCurrentBlockHeader(&block.Block{Header: &block.BlockHeader{Nonce: 1}}))
+
+		code, err := os.ReadFile("../kvm/test/contracts/erc20/output/erc20.wasm")
+		require.Nil(t, err)
+		deploy, err := anypb.New(&transaction.SmartContract{Type: transaction.SmartContract_SCDeploy})
+		require.Nil(t, err)
+		tx := &transaction.Transaction{RawData: &transaction.Transaction_Raw{
+			Sender:   make([]byte, 32),
+			Data:     [][]byte{[]byte(hex.EncodeToString(code) + "@0500@0000@64")},
+			Contract: []*transaction.TXContract{{Type: transaction.TXContract_SmartContractType, Parameter: deploy}},
+		}}
+
+		res, err := pc.TXSimulatorProcessor.ProcessTx(tx)
+		require.Nil(t, err)
+		return res
+	}
+
+	t.Run("under the limit", func(t *testing.T) {
+		res := simulateERC20Deploy(t, "1500")
+		require.Equal(t, transaction.Transaction_SUCCESS, res.Result, res.FailReason)
+	})
+
+	t.Run("over the limit", func(t *testing.T) {
+		res := simulateERC20Deploy(t, "1")
+		require.NotEqual(t, transaction.Transaction_SUCCESS, res.Result)
+		require.NotNil(t, res.VMOutput)
+		require.Contains(t, res.FailReason+" "+res.VMOutput.ReturnMessage, "too many reads from trie")
+	})
 }

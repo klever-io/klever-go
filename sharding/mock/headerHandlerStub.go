@@ -174,6 +174,11 @@ func (hhs *HeaderHandlerStub) GetReserved() []byte {
 	return nil
 }
 
+// GetHeaderUnknownFields -
+func (hhs *HeaderHandlerStub) GetHeaderUnknownFields() []byte {
+	return nil
+}
+
 // GetBlockHeader -
 func (hhs *HeaderHandlerStub) GetBlockHeader() interface{} {
 	return nil
@@ -315,6 +320,9 @@ func (hhs *HeaderHandlerStub) GetTxResults() []uint32 {
 
 func (hhs *HeaderHandlerStub) ComputeRootHash(_ hashing.Hasher) ([]byte, error) {
 	return make([]byte, 0), nil
+}
+
+func (hhs *HeaderHandlerStub) DropBlockLevelUnknownFields() {
 }
 
 // GetStakingRewards -

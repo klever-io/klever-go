@@ -8,6 +8,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -2085,6 +2086,8 @@ func TestUnfreezeKFIAndUpdatingProposals(t *testing.T) {
 
 type proposalVotesConfig struct {
 	fixAuditChangesV5    bool
+	fixAuditChangesV7    bool
+	minKFIVoteAmount     int64
 	enableSmartContracts bool
 	controller           *kapps.ProposalController
 	// indexIDs builds the stored index with each entry's amount taken from the proposal's own
@@ -2102,10 +2105,15 @@ type proposalVotesConfig struct {
 	pruneErr   error
 	saveErr    error
 	stakingErr error
+
+	getVoterErr    error
+	setVoterErr    error
+	removeVoterErr error
 }
 
 type proposalVotesHarness struct {
 	accountsKapp *accountsKapp
+	context      kapp.KappContext
 	loaded       []uint64
 	// stakingLoads counts KFI staking reads; controllerRewrites counts proposal saves that
 	// carried a controller, which the unfreeze path never needs to write.
@@ -2170,6 +2178,16 @@ func newProposalVotesHarness(t *testing.T, cfg proposalVotesConfig) *proposalVot
 	}
 
 	h := &proposalVotesHarness{}
+	h.context = kapp.NewKappContext(kapp.ArgsNewKAppContext{
+		OriginalSender: txSender,
+		ContractID:     0,
+		ContractType:   transaction.TXContract_UnfreezeContractType,
+		Block: &block.Block{
+			Header: &block.BlockHeader{
+				Timestamp: 1000,
+			},
+		},
+	})
 
 	accsKapp, err := NewAccountKApp(&ArgsNewAccountKApp{
 		Hasher:      &commonMock.HasherMock{},
@@ -2182,6 +2200,9 @@ func newProposalVotesHarness(t *testing.T, cfg proposalVotesConfig) *proposalVot
 			FixAuditChangesV5Called: func() bool {
 				return cfg.fixAuditChangesV5
 			},
+			FixAuditChangesV7Called: func() bool {
+				return cfg.fixAuditChangesV7
+			},
 		},
 	})
 	require.NoError(t, err)
@@ -2190,17 +2211,19 @@ func newProposalVotesHarness(t *testing.T, cfg proposalVotesConfig) *proposalVot
 	require.NoError(t, err)
 
 	err = accsKapp.SetKAppController(&kvmStub.KAppControllerStub{
-		GetCurrentKAppContextCalled: func() kapp.KappContext {
-			return kapp.NewKappContext(kapp.ArgsNewKAppContext{
-				OriginalSender: txSender,
-				ContractID:     0,
-				ContractType:   transaction.TXContract_UnfreezeContractType,
-				Block: &block.Block{
-					Header: &block.BlockHeader{
-						Timestamp: 1000,
-					},
+		GetProposalControllerCalled: func() kapps.ActiveProposalController {
+			return &commonMock.ProposalControllerStub{
+				GetParameterIntCalled: func(param kapps.EnumParameter) int64 {
+					if param == kapps.EnumParameter_MinKFIVoteAmount {
+						return cfg.minKFIVoteAmount
+					}
+
+					return 0
 				},
-			})
+			}
+		},
+		GetCurrentKAppContextCalled: func() kapp.KappContext {
+			return h.context
 		},
 		GetKDAKAppCalled: func() kapp.KDAKapp {
 			return &kvmStub.KDAKappStub{
@@ -2263,6 +2286,31 @@ func newProposalVotesHarness(t *testing.T, cfg proposalVotesConfig) *proposalVot
 					}
 
 					return math.MaxUint64, nil
+				},
+				GetVoterCalled: func(proposal *kapps.ProposalData, _ uint64, encodedAddr string) (*kapps.ProposalData_VoteDetail, error) {
+					if cfg.getVoterErr != nil {
+						return nil, cfg.getVoterErr
+					}
+
+					return proposal.Voters[encodedAddr], nil
+				},
+				SetVoterCalled: func(proposal *kapps.ProposalData, _ uint64, encodedAddr string, detail *kapps.ProposalData_VoteDetail) error {
+					if cfg.setVoterErr != nil {
+						return cfg.setVoterErr
+					}
+
+					proposal.Voters[encodedAddr] = detail
+
+					return nil
+				},
+				RemoveVoterCalled: func(proposal *kapps.ProposalData, _ uint64, encodedAddr string) error {
+					if cfg.removeVoterErr != nil {
+						return cfg.removeVoterErr
+					}
+
+					delete(proposal.Voters, encodedAddr)
+
+					return nil
 				},
 				SetAccountProposalVotesCalled: func(encodedAddr string, entries []kapp.ProposalVoteIndexEntry) error {
 					if cfg.pruneErr != nil {
@@ -2347,6 +2395,179 @@ func voterAmountOf(proposal *kapps.ProposalData) int64 {
 
 func noVotesOf(proposal *kapps.ProposalData) int64 {
 	return proposal.Votes[int32(kapps.ProposalData_VoteDetail_No)]
+}
+
+func TestUnfreezePropagatesVoterStoreErrors(t *testing.T) {
+	storeErr := errors.New("voter store failure")
+
+	cases := []struct {
+		name           string
+		cfg            proposalVotesConfig
+		unfrozenAmount int64
+	}{
+		{"reading the voter", proposalVotesConfig{getVoterErr: storeErr}, 40},
+		{"updating a reduced voter", proposalVotesConfig{setVoterErr: storeErr}, 40},
+		{"removing an exhausted voter", proposalVotesConfig{removeVoterErr: storeErr}, 100},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			proposals := map[uint64]*kapps.ProposalData{
+				1: newVotedProposal(100, 500),
+			}
+
+			cfg := tc.cfg
+			cfg.fixAuditChangesV5 = true
+			cfg.indexIDs = []uint64{1}
+			cfg.proposals = proposals
+
+			h := newProposalVotesHarness(t, cfg)
+
+			resCode, err := h.unfreezeVotes(10, tc.unfrozenAmount)
+
+			require.ErrorIs(t, err, storeErr)
+			require.Equal(t, transaction.Transaction_AccountError, resCode)
+			require.Empty(t, h.saved)
+			require.Zero(t, h.indexWrites)
+		})
+	}
+}
+
+func TestUnfreezeRemovesAVoteLeftBelowTheMinimum(t *testing.T) {
+	proposals := map[uint64]*kapps.ProposalData{
+		1: newVotedProposal(100, 500),
+	}
+
+	h := newProposalVotesHarness(t, proposalVotesConfig{
+		fixAuditChangesV5: true,
+		fixAuditChangesV7: true,
+		minKFIVoteAmount:  61,
+		indexIDs:          []uint64{1},
+		proposals:         proposals,
+	})
+
+	resCode, err := h.unfreezeVotes(10, 40)
+
+	require.NoError(t, err)
+	require.Equal(t, transaction.Transaction_Ok, resCode)
+
+	require.NotContains(t, proposals[1].Voters, hex.EncodeToString(txSender))
+	require.Equal(t, int64(400), noVotesOf(proposals[1]), "the whole vote leaves the tally")
+	require.Equal(t, []uint64{1}, h.saved)
+	require.Equal(t, []uint64{1}, h.pruned)
+	require.Empty(t, h.written)
+}
+
+func TestUnfreezeReceiptCarriesTheAmountLeftOnTheVote(t *testing.T) {
+	cases := []struct {
+		name     string
+		minimum  int64
+		expected string
+	}{
+		{"a vote removed for falling below the minimum", 61, "0"},
+		{"a vote reduced to the minimum", 60, "60"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newProposalVotesHarness(t, proposalVotesConfig{
+				fixAuditChangesV5: true,
+				fixAuditChangesV7: true,
+				minKFIVoteAmount:  tc.minimum,
+				indexIDs:          []uint64{1},
+				proposals:         map[uint64]*kapps.ProposalData{1: newVotedProposal(100, 500)},
+			})
+
+			resCode, err := h.unfreezeVotes(10, 40)
+
+			require.NoError(t, err)
+			require.Equal(t, transaction.Transaction_Ok, resCode)
+
+			receipts := h.context.Receipts().Get()
+			require.Len(t, receipts, 1)
+			require.Equal(t, [][]byte{
+				{byte(txProcess.ProposalVote), 0},
+				[]byte("1"),
+				txSender,
+				[]byte(strconv.FormatInt(int64(kapps.ProposalData_VoteDetail_No), 10)),
+				[]byte(tc.expected),
+			}, receipts[0].Data)
+		})
+	}
+}
+
+func TestUnfreezeRemovesAPreForkVoteLeftBelowTheMinimum(t *testing.T) {
+	proposals := map[uint64]*kapps.ProposalData{
+		1: newVotedProposal(100, 500),
+	}
+
+	bound := uint64(1)
+	h := newProposalVotesHarness(t, proposalVotesConfig{
+		fixAuditChangesV5: true,
+		fixAuditChangesV7: true,
+		minKFIVoteAmount:  61,
+		idBound:           &bound,
+		proposals:         proposals,
+	})
+
+	resCode, err := h.unfreezeVotes(10, 40)
+
+	require.NoError(t, err)
+	require.Equal(t, transaction.Transaction_Ok, resCode)
+
+	require.NotContains(t, proposals[1].Voters, hex.EncodeToString(txSender))
+	require.Equal(t, int64(400), noVotesOf(proposals[1]))
+	require.Equal(t, []uint64{1}, h.saved)
+}
+
+func TestUnfreezeKeepsAReducedVoteAtOrAboveTheMinimum(t *testing.T) {
+	for _, minimum := range []int64{60, 59, 1} {
+		t.Run(strconv.FormatInt(minimum, 10), func(t *testing.T) {
+			proposals := map[uint64]*kapps.ProposalData{
+				1: newVotedProposal(100, 500),
+			}
+
+			h := newProposalVotesHarness(t, proposalVotesConfig{
+				fixAuditChangesV5: true,
+				fixAuditChangesV7: true,
+				minKFIVoteAmount:  minimum,
+				indexIDs:          []uint64{1},
+				proposals:         proposals,
+			})
+
+			resCode, err := h.unfreezeVotes(10, 40)
+
+			require.NoError(t, err)
+			require.Equal(t, transaction.Transaction_Ok, resCode)
+
+			require.Equal(t, int64(60), voterAmountOf(proposals[1]))
+			require.Equal(t, int64(460), noVotesOf(proposals[1]))
+			require.Equal(t, []kapp.ProposalVoteIndexEntry{{ProposalID: 1, Amount: 60}}, h.written)
+		})
+	}
+}
+
+func TestUnfreezeKeepsASmallVoteBeforeTheFork(t *testing.T) {
+	proposals := map[uint64]*kapps.ProposalData{
+		1: newVotedProposal(100, 500),
+	}
+
+	h := newProposalVotesHarness(t, proposalVotesConfig{
+		fixAuditChangesV5: true,
+		fixAuditChangesV7: false,
+		minKFIVoteAmount:  61,
+		indexIDs:          []uint64{1},
+		proposals:         proposals,
+	})
+
+	resCode, err := h.unfreezeVotes(10, 40)
+
+	require.NoError(t, err)
+	require.Equal(t, transaction.Transaction_Ok, resCode)
+
+	require.Equal(t, int64(60), voterAmountOf(proposals[1]))
+	require.Equal(t, int64(460), noVotesOf(proposals[1]))
+	require.Equal(t, []kapp.ProposalVoteIndexEntry{{ProposalID: 1, Amount: 60}}, h.written)
 }
 
 func TestUnfreezeReducesVotesOnlyForIndexedProposals(t *testing.T) {
@@ -2552,6 +2773,55 @@ func TestUnfreezeKeepsVoteWhenFrozenBalanceStillCoversIt(t *testing.T) {
 	require.Empty(t, h.saved)
 	require.Empty(t, h.pruned)
 	require.Equal(t, 0, h.indexWrites, "nothing changed, so the index is not rewritten")
+	require.Equal(t, int64(50), voterAmountOf(proposals[1]))
+	require.Equal(t, int64(500), noVotesOf(proposals[1]))
+}
+
+func TestUnfreezeKeepsACoveredPreForkVoteBelowARaisedMinimum(t *testing.T) {
+	proposals := map[uint64]*kapps.ProposalData{
+		1: newVotedProposal(50, 500),
+	}
+
+	bound := uint64(1)
+	h := newProposalVotesHarness(t, proposalVotesConfig{
+		fixAuditChangesV5: true,
+		fixAuditChangesV7: true,
+		minKFIVoteAmount:  100,
+		idBound:           &bound,
+		proposals:         proposals,
+	})
+
+	resCode, err := h.unfreezeVotes(80, 20)
+
+	require.NoError(t, err)
+	require.Equal(t, transaction.Transaction_Ok, resCode)
+
+	require.Empty(t, h.saved)
+	require.Equal(t, int64(50), voterAmountOf(proposals[1]))
+	require.Equal(t, int64(500), noVotesOf(proposals[1]))
+}
+
+func TestUnfreezeKeepsACoveredVoteBelowARaisedMinimum(t *testing.T) {
+	proposals := map[uint64]*kapps.ProposalData{
+		1: newVotedProposal(50, 500),
+	}
+
+	h := newProposalVotesHarness(t, proposalVotesConfig{
+		fixAuditChangesV5: true,
+		fixAuditChangesV7: true,
+		minKFIVoteAmount:  100,
+		indexIDs:          []uint64{1},
+		proposals:         proposals,
+	})
+
+	resCode, err := h.unfreezeVotes(80, 20)
+
+	require.NoError(t, err)
+	require.Equal(t, transaction.Transaction_Ok, resCode)
+
+	require.Empty(t, h.saved)
+	require.Empty(t, h.pruned)
+	require.Equal(t, 0, h.indexWrites)
 	require.Equal(t, int64(50), voterAmountOf(proposals[1]))
 	require.Equal(t, int64(500), noVotesOf(proposals[1]))
 }
@@ -2875,6 +3145,18 @@ func setupAccCacher(accCacher *commonMock.AccountsCacherStub) *commonMock.Accoun
 	return &commonMock.AccountsCacherStub{}
 }
 
+// sharedKappContext returns a controller that always hands out the same context, so a test can read its receipts.
+func sharedKappContext() (*kvmStub.KAppControllerStub, kapp.KappContext) {
+	ctx := kapp.NewKappContext(kapp.ArgsNewKAppContext{
+		OriginalSender: txSender,
+		ContractID:     transferContractID,
+		Block:          &block.Block{},
+	})
+	return &kvmStub.KAppControllerStub{
+		GetCurrentKAppContextCalled: func() kapp.KappContext { return ctx },
+	}, ctx
+}
+
 func setupKappController(kappController *kvmStub.KAppControllerStub) *kvmStub.KAppControllerStub {
 	if kappController != nil {
 		// Ensure GetCurrentKAppContextCalled is set if not already provided
@@ -3117,6 +3399,7 @@ func Test_ComputeSplitRoyalties(t *testing.T) {
 		kappController *kvmStub.KAppControllerStub
 		expectedErr    error
 		expectedStatus transaction.Transaction_TXResultCode
+		expectedField  string
 	}{
 		{
 			description:    "invalid address error",
@@ -3124,6 +3407,7 @@ func Test_ComputeSplitRoyalties(t *testing.T) {
 			accCacher:      emptyAccCacher,
 			expectedErr:    hex.InvalidByteError(0x69),
 			expectedStatus: transaction.Transaction_LoadAccountError,
+			expectedField:  common.ErrFieldInvalidSplitRoyalties,
 		},
 		{
 			description: "invalid account error",
@@ -3135,6 +3419,7 @@ func Test_ComputeSplitRoyalties(t *testing.T) {
 			},
 			expectedErr:    mockError,
 			expectedStatus: transaction.Transaction_LoadAccountError,
+			expectedField:  common.ErrFieldLoadRoyaltyAccount,
 		},
 		{
 			description: "invalid royalties values error",
@@ -3148,6 +3433,7 @@ func Test_ComputeSplitRoyalties(t *testing.T) {
 			percentage:     math.MaxInt64,
 			expectedErr:    common.ErrInt64Overflow,
 			expectedStatus: transaction.Transaction_ParameterInvalid,
+			expectedField:  common.ErrFieldInvalidRoyalties,
 		},
 		{
 			description: "add to balance error",
@@ -3163,6 +3449,7 @@ func Test_ComputeSplitRoyalties(t *testing.T) {
 			},
 			expectedErr:    mockError,
 			expectedStatus: transaction.Transaction_BalanceError,
+			expectedField:  common.ErrFieldBalanceError,
 		},
 		{
 			description: "update user error",
@@ -3181,6 +3468,7 @@ func Test_ComputeSplitRoyalties(t *testing.T) {
 			},
 			expectedErr:    mockError,
 			expectedStatus: transaction.Transaction_SaveAccountError,
+			expectedField:  common.ErrFieldSaveAccountError,
 		},
 		{
 			description: "ok",
@@ -3226,12 +3514,21 @@ func Test_ComputeSplitRoyalties(t *testing.T) {
 			})
 
 			_ = accKapp.SetAccountsCacher(tt.accCacher)
-			_ = accKapp.SetKAppController(setupKappController(tt.kappController))
+			kappController, ctx := sharedKappContext()
+			if tt.kappController != nil {
+				kappController = tt.kappController
+			}
+			_ = accKapp.SetKAppController(kappController)
 
 			status, err := accKapp.computeSplitRoyalties(tt.address, kdautils.KLVIdentifier,
 				kapps.KDAData_Fungible, tt.acc, tt.value, tt.percentage, &royaltiesToPay)
 			assert.Equal(tt.expectedErr, err)
 			assert.Equal(tt.expectedStatus, status)
+			if tt.expectedField != "" {
+				requireErrorReceipt(t, ctx.Receipts().Get(), tt.expectedField, tt.expectedErr)
+			} else if tt.kappController == nil {
+				require.Empty(t, ctx.Receipts().Get())
+			}
 		})
 	}
 }
@@ -3355,6 +3652,7 @@ func Test_ProcessFixedRoyaltiesTransfer(t *testing.T) {
 		fprFork             uint32
 		expectedErr         error
 		expectedStatus      transaction.Transaction_TXResultCode
+		expectedField       string
 	}{
 		{
 			description: "without royalties",
@@ -3386,6 +3684,7 @@ func Test_ProcessFixedRoyaltiesTransfer(t *testing.T) {
 			},
 			expectedErr:    common.ErrInvalidValue,
 			expectedStatus: transaction.Transaction_ParameterInvalid,
+			expectedField:  common.ErrFieldInvalidRoyalties,
 		},
 		{
 			description: "insufficient funds",
@@ -3407,6 +3706,7 @@ func Test_ProcessFixedRoyaltiesTransfer(t *testing.T) {
 			},
 			expectedErr:    process.ErrInsufficientFunds,
 			expectedStatus: transaction.Transaction_OutOfFunds,
+			expectedField:  common.ErrFieldInsufficientFunds,
 		},
 		{
 			description: "sub from balance error",
@@ -3431,6 +3731,7 @@ func Test_ProcessFixedRoyaltiesTransfer(t *testing.T) {
 			},
 			expectedErr:    mockError,
 			expectedStatus: transaction.Transaction_BalanceError,
+			expectedField:  common.ErrFieldBalanceError,
 		},
 		{
 			description: "update user error",
@@ -3460,6 +3761,7 @@ func Test_ProcessFixedRoyaltiesTransfer(t *testing.T) {
 			},
 			expectedErr:    mockError,
 			expectedStatus: transaction.Transaction_SaveAccountError,
+			expectedField:  common.ErrFieldSaveAccountError,
 		},
 		{
 			description: "invalid split royalties",
@@ -3492,6 +3794,7 @@ func Test_ProcessFixedRoyaltiesTransfer(t *testing.T) {
 			},
 			expectedErr:    hex.InvalidByteError(0x69),
 			expectedStatus: transaction.Transaction_LoadAccountError,
+			expectedField:  common.ErrFieldInvalidSplitRoyalties,
 		},
 		{
 			description: "error in load royaltyOwner account",
@@ -3524,6 +3827,7 @@ func Test_ProcessFixedRoyaltiesTransfer(t *testing.T) {
 			},
 			expectedErr:    mockError,
 			expectedStatus: transaction.Transaction_LoadAccountError,
+			expectedField:  common.ErrFieldLoadRoyaltyAccount,
 		},
 		{
 			description: "error in load royaltyOwner account pre-fpk fork",
@@ -3557,6 +3861,7 @@ func Test_ProcessFixedRoyaltiesTransfer(t *testing.T) {
 			fprFork:        inactiveFork,
 			expectedErr:    mockError,
 			expectedStatus: transaction.Transaction_LoadAccountError,
+			expectedField:  common.ErrFieldLoadRoyaltyAccount,
 		},
 		{
 			description: "error in add balance of royaltyOwner account",
@@ -3593,6 +3898,7 @@ func Test_ProcessFixedRoyaltiesTransfer(t *testing.T) {
 			},
 			expectedErr:    mockError,
 			expectedStatus: transaction.Transaction_BalanceError,
+			expectedField:  common.ErrFieldBalanceError,
 		},
 		{
 			description: "error in update user of royaltyOwner account",
@@ -3628,6 +3934,7 @@ func Test_ProcessFixedRoyaltiesTransfer(t *testing.T) {
 			},
 			expectedErr:    mockError,
 			expectedStatus: transaction.Transaction_SaveAccountError,
+			expectedField:  common.ErrFieldSaveAccountError,
 		},
 		{
 			description: "should work",
@@ -3678,7 +3985,11 @@ func Test_ProcessFixedRoyaltiesTransfer(t *testing.T) {
 				KdaFpr: tt.fprFork,
 			})
 			_ = accKapp.SetAccountsCacher(setupAccCacher(tt.accCacher))
-			_ = accKapp.SetKAppController(setupKappController(tt.kappController))
+			kappController, ctx := sharedKappContext()
+			if tt.kappController != nil {
+				kappController = tt.kappController
+			}
+			_ = accKapp.SetKAppController(kappController)
 
 			status, err := accKapp.processFixedRoyaltiesTransfer(
 				tt.transactionContract,
@@ -3688,6 +3999,11 @@ func Test_ProcessFixedRoyaltiesTransfer(t *testing.T) {
 			)
 			assert.Equal(tt.expectedErr, err)
 			assert.Equal(tt.expectedStatus, status)
+			if tt.expectedField != "" {
+				requireErrorReceipt(t, ctx.Receipts().Get(), tt.expectedField, tt.expectedErr)
+			} else if tt.kappController == nil {
+				require.Empty(t, ctx.Receipts().Get())
+			}
 		})
 	}
 }
@@ -3811,6 +4127,7 @@ func Test_ValidatePercentageRoyaltiesTransfer(t *testing.T) {
 				tt.kda,
 				tt.accSrc,
 				kdautils.KLVIdentifier,
+				0,
 			)
 			assert.Equal(tt.expectedErr, err)
 			assert.Equal(tt.expectedStatus, status)
@@ -3832,6 +4149,7 @@ func Test_ProcessPercentageRoyaltiesTransfer(t *testing.T) {
 		kappController      *kvmStub.KAppControllerStub
 		expectedErr         error
 		expectedStatus      transaction.Transaction_TXResultCode
+		expectedField       string
 	}{
 		{
 			description: "invalid percent royalties amount",
@@ -3855,6 +4173,7 @@ func Test_ProcessPercentageRoyaltiesTransfer(t *testing.T) {
 			},
 			expectedErr:    common.ErrInvalidValue,
 			expectedStatus: transaction.Transaction_ContractInvalid,
+			expectedField:  common.ErrFieldInvalidAmount,
 		},
 		{
 			description: "should ok because don't have royaltyAmount",
@@ -3908,6 +4227,7 @@ func Test_ProcessPercentageRoyaltiesTransfer(t *testing.T) {
 			},
 			expectedErr:    common.ErrInvalidValue,
 			expectedStatus: transaction.Transaction_ParameterInvalid,
+			expectedField:  common.ErrFieldInvalidRoyalties,
 		},
 		{
 			description: "invalid split royalties",
@@ -3938,6 +4258,7 @@ func Test_ProcessPercentageRoyaltiesTransfer(t *testing.T) {
 			},
 			expectedErr:    hex.InvalidByteError(0x69),
 			expectedStatus: transaction.Transaction_LoadAccountError,
+			expectedField:  common.ErrFieldInvalidSplitRoyalties,
 		},
 		{
 			description: "valid split royalties but royaltiesToPay all spended in royalties",
@@ -4021,6 +4342,7 @@ func Test_ProcessPercentageRoyaltiesTransfer(t *testing.T) {
 			},
 			expectedErr:    mockError,
 			expectedStatus: transaction.Transaction_LoadAccountError,
+			expectedField:  common.ErrFieldLoadRoyaltyAccount,
 		},
 		{
 			description: "royaltyReceiver sub from balance error",
@@ -4056,6 +4378,7 @@ func Test_ProcessPercentageRoyaltiesTransfer(t *testing.T) {
 			},
 			expectedErr:    mockError,
 			expectedStatus: transaction.Transaction_BalanceError,
+			expectedField:  common.ErrFieldBalanceError,
 		},
 		{
 			description: "royaltyReceiver add to balance error",
@@ -4095,6 +4418,7 @@ func Test_ProcessPercentageRoyaltiesTransfer(t *testing.T) {
 			},
 			expectedErr:    mockError,
 			expectedStatus: transaction.Transaction_BalanceError,
+			expectedField:  common.ErrFieldBalanceError,
 		},
 		{
 			description: "update user royaltyReceiver error",
@@ -4137,6 +4461,7 @@ func Test_ProcessPercentageRoyaltiesTransfer(t *testing.T) {
 			},
 			expectedErr:    mockError,
 			expectedStatus: transaction.Transaction_SaveAccountError,
+			expectedField:  common.ErrFieldSaveAccountError,
 		},
 		{
 			description: "should ok",
@@ -4195,7 +4520,11 @@ func Test_ProcessPercentageRoyaltiesTransfer(t *testing.T) {
 
 			accKapp := setupAccountsKapp(t, config.EnableEpochs{})
 			_ = accKapp.SetAccountsCacher(setupAccCacher(tt.accCacher))
-			_ = accKapp.SetKAppController(setupKappController(tt.kappController))
+			kappController, ctx := sharedKappContext()
+			if tt.kappController != nil {
+				kappController = tt.kappController
+			}
+			_ = accKapp.SetKAppController(kappController)
 
 			status, err := accKapp.processPercentageRoyaltiesTransfer(
 				tt.transactionContract,
@@ -4207,6 +4536,11 @@ func Test_ProcessPercentageRoyaltiesTransfer(t *testing.T) {
 			)
 			assert.Equal(tt.expectedErr, err)
 			assert.Equal(tt.expectedStatus, status)
+			if tt.expectedField != "" {
+				requireErrorReceipt(t, ctx.Receipts().Get(), tt.expectedField, tt.expectedErr)
+			} else if tt.kappController == nil {
+				require.Empty(t, ctx.Receipts().Get())
+			}
 		})
 	}
 }
@@ -6436,14 +6770,17 @@ func Test_ProcessNonFungibleTransfer_NonCanonicalAmount(t *testing.T) {
 		t.Run(tt.description, func(t *testing.T) {
 			var subInternalCalled, addInternalCalled bool
 
+			take := func(gotAssetID, gotInternalID []byte) ([]byte, error) {
+				assert.Equal(t, assetID, gotAssetID)
+				assert.Equal(t, internalID, gotInternalID)
+				subInternalCalled = true
+				return commonMock.NFTHolderRecord(1), nil
+			}
 			src := &commonMock.UserAccountHandlerStub{
 				AddressBytesCalled: func() []byte { return sender },
-				SubInternalKDACalled: func(gotAssetID, gotInternalID []byte) ([]byte, error) {
-					assert.Equal(t, assetID, gotAssetID)
-					assert.Equal(t, internalID, gotInternalID)
-					subInternalCalled = true
-					return []byte("nft-data"), nil
-				},
+				// The V7 plan reads the holder record before anything moves.
+				RetrieveValueCalled:  func([]byte) ([]byte, error) { return commonMock.NFTHolderRecord(1), nil },
+				SubInternalKDACalled: take,
 				SubFromBalanceWithNonceCalled: func(value int64, _, _ []byte, _ bool, _ ...*kapps.UserKDA) error {
 					t.Fatalf("balance path called for true NFT with value %d", value)
 					return nil
@@ -6454,7 +6791,7 @@ func Test_ProcessNonFungibleTransfer_NonCanonicalAmount(t *testing.T) {
 				AddInternalKDACalled: func(gotAssetID, gotInternalID, data []byte) error {
 					assert.Equal(t, assetID, gotAssetID)
 					assert.Equal(t, internalID, gotInternalID)
-					assert.Equal(t, []byte("nft-data"), data)
+					assert.Equal(t, commonMock.NFTHolderRecord(1), data)
 					addInternalCalled = true
 					return nil
 				},
@@ -6538,21 +6875,24 @@ func Test_ProcessNonFungibleTransfer_CanonicalAmountPostFork(t *testing.T) {
 
 	var subInternalCalled, addInternalCalled bool
 
+	take := func(gotAssetID, gotInternalID []byte) ([]byte, error) {
+		assert.Equal(t, assetID, gotAssetID)
+		assert.Equal(t, internalID, gotInternalID)
+		subInternalCalled = true
+		return commonMock.NFTHolderRecord(1), nil
+	}
 	src := &commonMock.UserAccountHandlerStub{
 		AddressBytesCalled: func() []byte { return sender },
-		SubInternalKDACalled: func(gotAssetID, gotInternalID []byte) ([]byte, error) {
-			assert.Equal(t, assetID, gotAssetID)
-			assert.Equal(t, internalID, gotInternalID)
-			subInternalCalled = true
-			return []byte("nft-data"), nil
-		},
+		// The V7 plan reads the holder record before anything moves.
+		RetrieveValueCalled:  func([]byte) ([]byte, error) { return commonMock.NFTHolderRecord(1), nil },
+		SubInternalKDACalled: take,
 	}
 	dst := &commonMock.UserAccountHandlerStub{
 		AddressBytesCalled: func() []byte { return recipient },
 		AddInternalKDACalled: func(gotAssetID, gotInternalID, data []byte) error {
 			assert.Equal(t, assetID, gotAssetID)
 			assert.Equal(t, internalID, gotInternalID)
-			assert.Equal(t, []byte("nft-data"), data)
+			assert.Equal(t, commonMock.NFTHolderRecord(1), data)
 			addInternalCalled = true
 			return nil
 		},
@@ -7909,6 +8249,7 @@ func TestFullySplitPercentageRoyalty_CannotMintPastSupply(t *testing.T) {
 		FixAuditChangesV4:    3,
 		FixAuditChangesV5:    4,
 		FixAuditChangesV6:    5,
+		FixAuditChangesV7:    6,
 	}
 	require.NoError(t, fixOff.Validate())
 
@@ -8148,10 +8489,65 @@ func Test_ProcessFungibleTransfer_DebitsSenderAndCreditsReceiver(t *testing.T) {
 	requireTransferReceipt(t, receipts[0], senderAddr, receiverAddr, transferValue, assetID, nil, kapps.KDAData_Fungible)
 }
 
+// From FixAuditChangesV7 a spent NFT record cannot be transferred; before it, it moves like a
+// held one.
+func Test_ProcessNonFungibleTransfer_SpentRecord(t *testing.T) {
+	assetID := []byte("NONFUNGI-1234")
+	internalID := []byte("7")
+	senderAddr := makeAddress("nonFungible-sender")
+	receiverAddr := makeAddress("nonFungible-receiver")
+
+	transfer := func(t *testing.T, epochs config.EnableEpochs) (transferFixture, transaction.Transaction_TXResultCode, error) {
+		f := newTransferFixture(t, epochs, kapps.KDAData_NonFungible, senderAddr, receiverAddr)
+		require.NoError(t, f.src.AddInternalKDA(assetID, internalID, commonMock.NFTHolderRecord(0)))
+		status, err := f.accKapp.processNonFungibleTransfer(assetID, internalID, f.src, f.dst)
+		return f, status, err
+	}
+
+	t.Run("refused from V7", func(t *testing.T) {
+		f, status, err := transfer(t, config.EnableEpochs{})
+
+		require.ErrorIs(t, err, common.ErrAssetNotFound)
+		require.Equal(t, transaction.Transaction_BalanceError, status)
+		kept, err := f.src.RetrieveValue(kdautils.ToKDAKey(assetID, internalID))
+		require.NoError(t, err)
+		require.Equal(t, commonMock.NFTHolderRecord(0), kept, "the refused record stays with the sender")
+		require.Zero(t, f.saved[string(senderAddr)])
+	})
+
+	t.Run("moved before V7", func(t *testing.T) {
+		f, status, err := transfer(t, config.EnableEpochs{FixAuditChangesV6: 1, FixAuditChangesV7: 2})
+
+		require.NoError(t, err)
+		require.Equal(t, transaction.Transaction_Ok, status)
+		moved, err := f.dst.DataTrieTracker().RetrieveValue(kdautils.ToKDAKey(assetID, internalID))
+		require.NoError(t, err)
+		require.Equal(t, commonMock.NFTHolderRecord(0), moved)
+	})
+}
+
+// A receiver that cannot store the NFT record rejects the transfer with an AssetError receipt.
+func Test_ProcessNonFungibleTransfer_ReceiverRefusesRecord(t *testing.T) {
+	assetID := []byte("NONFUNGI-1234")
+	internalID := []byte("7")
+	errStore := errors.New("store failed")
+
+	f := newTransferFixture(t, config.EnableEpochs{}, kapps.KDAData_NonFungible, makeAddress("nonFungible-sender"), makeAddress("nonFungible-receiver"))
+	require.NoError(t, f.src.AddInternalKDA(assetID, internalID, commonMock.NFTHolderRecord(1)))
+	dst := &commonMock.UserAccountHandlerStub{
+		AddInternalKDACalled: func(_, _, _ []byte) error { return errStore },
+	}
+
+	status, err := f.accKapp.processNonFungibleTransfer(assetID, internalID, f.src, dst)
+	require.ErrorIs(t, err, errStore)
+	require.Equal(t, transaction.Transaction_AssetError, status)
+	requireErrorReceipt(t, f.ctx.Receipts().Get(), common.ErrFieldAssetError, err)
+}
+
 func Test_ProcessNonFungibleTransfer_MovesUnitToReceiver(t *testing.T) {
 	assetID := []byte("NONFUNGI-1234")
 	internalID := []byte("7")
-	nftPayload := []byte("nft-metadata")
+	nftPayload := commonMock.NFTHolderRecord(1)
 	senderAddr := makeAddress("nonFungible-sender")
 	receiverAddr := makeAddress("nonFungible-receiver")
 
@@ -8183,9 +8579,10 @@ func Test_ProcessNonFungibleTransfer_MovesUnitToReceiver(t *testing.T) {
 	status, err = f.accKapp.processNonFungibleTransfer(assetID, internalID, f.src, f.dst)
 	require.ErrorIs(t, err, common.ErrAssetNotFound, "the sender no longer owns the unit, so it cannot be sent twice")
 	require.Equal(t, transaction.Transaction_BalanceError, status)
-	require.Len(t, f.ctx.Receipts().Get(), 1, "a rejected second send must not add a receipt")
+	require.Len(t, f.ctx.Receipts().Get(), 2, "a rejected second send adds only its error receipt")
+	requireLastErrorReceipt(t, f.ctx.Receipts().Get(), common.ErrFieldBalanceError, err)
 
-	moved, err := f.dst.SubInternalKDA(assetID, internalID)
+	moved, err := f.dst.SubInternalKDA(assetID, internalID, f.accKapp.forkController)
 	require.NoError(t, err, "receiver must own the unit after the transfer")
 	require.Equal(t, nftPayload, moved, "the unit payload must survive the transfer unchanged")
 }
@@ -8396,6 +8793,195 @@ func Test_Transfer_SemiFungibleReceiverOverflowEmitsBalanceErrorReceipt(t *testi
 	require.Equal(t, int64(math.MaxInt64), f.dst.GetBalanceWithNonce(assetID, internalID, true))
 }
 
+// requireLastErrorReceipt asserts the last receipt is an error receipt naming field and err.
+func requireLastErrorReceipt(t *testing.T, receipts []*transaction.Transaction_Receipt, field string, err error) {
+	t.Helper()
+
+	require.NotEmpty(t, receipts)
+	require.Equal(t, [][]byte{
+		{byte(kapp.ReceiptTypeError), transferContractID},
+		[]byte(field),
+		[]byte(err.Error()),
+	}, receipts[len(receipts)-1].Data)
+}
+
+// Each rejected fixed-royalty step leaves an error receipt naming the failure.
+func Test_Transfer_FixedRoyaltyRejectionsEmitErrorReceipts(t *testing.T) {
+	senderAddr := makeAddress("fixed-sender")
+	receiverAddr := makeAddress("fixed-receiver")
+	const fixedRoyalty = int64(50)
+
+	tests := []struct {
+		name       string
+		klvStart   int64
+		klvClaimed int64
+		split      bool
+		splitKey   string
+		dstKLV     int64
+		status     transaction.Transaction_TXResultCode
+		err        error
+		field      string
+	}{
+		{name: "claimed royalty differs", klvStart: 1000, klvClaimed: fixedRoyalty - 1, status: transaction.Transaction_ParameterInvalid, err: common.ErrInvalidValue, field: common.ErrFieldInvalidRoyalties},
+		{name: "sender lacks KLV", klvStart: fixedRoyalty - 1, klvClaimed: fixedRoyalty, status: transaction.Transaction_OutOfFunds, err: process.ErrInsufficientFunds, field: common.ErrFieldInsufficientFunds},
+		{name: "split receiver overflows", klvStart: 1000, klvClaimed: fixedRoyalty, split: true, dstKLV: math.MaxInt64, status: transaction.Transaction_BalanceError, err: state.ErrAddBalanceOverflow, field: common.ErrFieldBalanceError},
+		{name: "royalty receiver overflows", klvStart: 1000, klvClaimed: fixedRoyalty, dstKLV: math.MaxInt64, status: transaction.Transaction_BalanceError, err: state.ErrAddBalanceOverflow, field: common.ErrFieldBalanceError},
+		{name: "split key is not hex", klvStart: 1000, klvClaimed: fixedRoyalty, split: true, splitKey: "zz", status: transaction.Transaction_LoadAccountError, err: hex.InvalidByteError('z'), field: common.ErrFieldInvalidSplitRoyalties},
+		// err nil: the fixture's load error has no sentinel, so the message is checked.
+		{name: "split account fails to load", klvStart: 1000, klvClaimed: fixedRoyalty, split: true, splitKey: hex.EncodeToString(makeAddress("fixed-unknown-split")), status: transaction.Transaction_LoadAccountError, field: common.ErrFieldLoadRoyaltyAccount},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newTransferFixture(t, config.EnableEpochs{}, kapps.KDAData_Fungible, senderAddr, receiverAddr)
+			f.kda.Royalties = &kapps.RoyaltiesData{Address: receiverAddr, TransferFixed: fixedRoyalty}
+			if tt.split {
+				splitKey := tt.splitKey
+				if splitKey == "" {
+					splitKey = hex.EncodeToString(receiverAddr)
+				}
+				f.kda.Royalties.SplitRoyalties = map[string]*kapps.RoyaltySplitData{
+					splitKey: {PercentTransferFixed: 5000},
+				}
+			}
+			require.NoError(t, f.src.AddToBalance(tt.klvStart, kdautils.KLVIdentifier, true))
+			require.NoError(t, f.dst.AddToBalance(tt.dstKLV, kdautils.KLVIdentifier, true))
+			// The sender covers the amount, so the royalty step is the only failure. From
+			// FixAuditChangesV7 every check runs before value moves, so a failing amount check
+			// would be reported ahead of a royalty credit that overflows.
+			require.NoError(t, f.src.AddToBalance(transferValue, []byte("FUNGI-1234"), true))
+
+			tc := &transaction.TransferContract{ToAddress: receiverAddr, AssetID: []byte("FUNGI-1234"), Amount: transferValue, KLVRoyalties: tt.klvClaimed}
+
+			status, err := f.accKapp.Transfer(transaction.TXContract_TransferContractType, senderAddr, tc)
+			require.Error(t, err)
+			if tt.err != nil {
+				require.ErrorIs(t, err, tt.err)
+			} else {
+				require.EqualError(t, err, fmt.Sprintf("unexpected account load %x", makeAddress("fixed-unknown-split")))
+			}
+			require.Equal(t, tt.status, status)
+			requireErrorReceipt(t, f.ctx.Receipts().Get(), tt.field, err)
+		})
+	}
+}
+
+func Test_Transfer_PercentageRoyaltyRejectionsEmitErrorReceipts(t *testing.T) {
+	senderAddr := makeAddress("pct-sender")
+	receiverAddr := makeAddress("pct-receiver")
+
+	// 10% on the first 1000 units, so a transfer of 400 owes 40.
+	const royalty = int64(40)
+
+	tests := []struct {
+		name      string
+		assetType kapps.KDAData_EnumAssetType
+		assetID   string
+		rates     []*kapps.RoyaltyData
+		amount    int64
+		claimed   int64
+		start     int64
+		split     bool
+		dstStart  int64
+		status    transaction.Transaction_TXResultCode
+		err       error
+		field     string
+	}{
+		{name: "fungible/non-positive amount", assetType: kapps.KDAData_Fungible, assetID: "FUNGI-1234", amount: 0, claimed: royalty, start: 1000,
+			status: transaction.Transaction_ContractInvalid, err: common.ErrInvalidValue, field: common.ErrFieldInvalidAmount},
+		{name: "fungible/royalty computation overflows", assetType: kapps.KDAData_Fungible, assetID: "FUNGI-1234", amount: math.MaxInt64, claimed: royalty, start: 1000,
+			rates:  []*kapps.RoyaltyData{{Amount: math.MaxInt64, Percentage: 20000}},
+			status: transaction.Transaction_AccountError, err: common.ErrInt64Overflow, field: common.ErrFieldInvalidRoyalties},
+		{name: "fungible/balance below value plus royalty", assetType: kapps.KDAData_Fungible, assetID: "FUNGI-1234", amount: transferValue, claimed: royalty, start: transferValue + royalty - 1,
+			status: transaction.Transaction_OutOfFunds, err: process.ErrInsufficientFunds, field: common.ErrFieldInsufficientFunds},
+		{name: "fungible/claimed royalty differs", assetType: kapps.KDAData_Fungible, assetID: "FUNGI-1234", amount: transferValue, claimed: royalty - 1, start: 1000,
+			status: transaction.Transaction_ParameterInvalid, err: common.ErrInvalidValue, field: common.ErrFieldInvalidRoyalties},
+		{name: "semi-fungible/claimed royalty differs", assetType: kapps.KDAData_SemiFungible, assetID: "SEMI-1234/1", amount: transferValue, claimed: royalty - 1, start: 1000,
+			status: transaction.Transaction_ParameterInvalid, err: common.ErrInvalidValue, field: common.ErrFieldInvalidRoyalties},
+		{name: "semi-fungible/balance below value plus royalty", assetType: kapps.KDAData_SemiFungible, assetID: "SEMI-1234/1", amount: transferValue, claimed: royalty, start: transferValue + royalty - 1,
+			status: transaction.Transaction_OutOfFunds, err: process.ErrInsufficientFunds, field: common.ErrFieldInsufficientFunds},
+		{name: "fungible/royalty receiver overflows", assetType: kapps.KDAData_Fungible, assetID: "FUNGI-1234", amount: transferValue, claimed: royalty, start: 1000, dstStart: math.MaxInt64,
+			status: transaction.Transaction_BalanceError, err: state.ErrAddBalanceOverflow, field: common.ErrFieldBalanceError},
+		{name: "fungible/split receiver overflows", assetType: kapps.KDAData_Fungible, assetID: "FUNGI-1234", amount: transferValue, claimed: royalty, start: 1000, split: true, dstStart: math.MaxInt64,
+			status: transaction.Transaction_BalanceError, err: state.ErrAddBalanceOverflow, field: common.ErrFieldBalanceError},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assetID := []byte(strings.Split(tt.assetID, "/")[0])
+			f := newTransferFixture(t, config.EnableEpochs{}, tt.assetType, senderAddr, receiverAddr)
+			rates := tt.rates
+			if rates == nil {
+				rates = []*kapps.RoyaltyData{{Amount: 1000, Percentage: 1000}}
+			}
+			f.kda.Royalties = &kapps.RoyaltiesData{Address: receiverAddr, TransferPercentage: rates}
+			if tt.split {
+				f.kda.Royalties.SplitRoyalties = map[string]*kapps.RoyaltySplitData{
+					hex.EncodeToString(receiverAddr): {PercentTransferPercentage: 5000},
+				}
+			}
+			if tt.assetType == kapps.KDAData_SemiFungible {
+				require.NoError(t, f.src.AddToBalanceWithNonce(1000, assetID, []byte("1"), true))
+			}
+			// Percentage royalties are charged against the nonce-less balance.
+			require.NoError(t, f.src.AddToBalance(tt.start, assetID, true))
+			require.NoError(t, f.dst.AddToBalance(tt.dstStart, assetID, true))
+
+			tc := &transaction.TransferContract{ToAddress: receiverAddr, AssetID: []byte(tt.assetID), Amount: tt.amount, KDARoyalties: tt.claimed}
+
+			status, err := f.accKapp.Transfer(transaction.TXContract_TransferContractType, senderAddr, tc)
+			require.ErrorIs(t, err, tt.err)
+			require.Equal(t, tt.status, status)
+			requireErrorReceipt(t, f.ctx.Receipts().Get(), tt.field, err)
+		})
+	}
+}
+
+func Test_Transfer_FungibleReceiverOverflowEmitsBalanceErrorReceipt(t *testing.T) {
+	assetID := []byte("FUNGI-1234")
+	senderAddr := makeAddress("fungible-overflow-sender")
+	receiverAddr := makeAddress("fungible-overflow-receiver")
+
+	f := newTransferFixture(t, config.EnableEpochs{}, kapps.KDAData_Fungible, senderAddr, receiverAddr)
+	require.NoError(t, f.src.AddToBalance(transferSenderStart, assetID, true))
+	require.NoError(t, f.dst.AddToBalance(math.MaxInt64, assetID, true))
+
+	tc := &transaction.TransferContract{ToAddress: receiverAddr, AssetID: assetID, Amount: transferValue}
+
+	status, err := f.accKapp.Transfer(transaction.TXContract_TransferContractType, senderAddr, tc)
+	require.ErrorIs(t, err, state.ErrAddBalanceOverflow)
+	require.Equal(t, transaction.Transaction_BalanceError, status)
+	requireErrorReceipt(t, f.ctx.Receipts().Get(), common.ErrFieldBalanceError, err)
+}
+
+func Test_Transfer_UnsupportedAssetTypeEmitsInvalidAssetTypeReceipt(t *testing.T) {
+	senderAddr := makeAddress("badtype-sender")
+	receiverAddr := makeAddress("badtype-receiver")
+
+	f := newTransferFixture(t, config.EnableEpochs{}, kapps.KDAData_EnumAssetType(99), senderAddr, receiverAddr)
+
+	tc := &transaction.TransferContract{ToAddress: receiverAddr, AssetID: []byte("BADTY-1234"), Amount: transferValue}
+
+	status, err := f.accKapp.Transfer(transaction.TXContract_TransferContractType, senderAddr, tc)
+	require.ErrorIs(t, err, common.ErrAssetTypeInvalid)
+	require.Equal(t, transaction.Transaction_AssetTypeInvalid, status)
+	requireErrorReceipt(t, f.ctx.Receipts().Get(), common.ErrFieldInvalidAssetType, err)
+}
+
+func Test_Transfer_NonFungibleNotHeldEmitsBalanceErrorReceipt(t *testing.T) {
+	senderAddr := makeAddress("nft-reject-sender")
+	receiverAddr := makeAddress("nft-reject-receiver")
+
+	f := newTransferFixture(t, config.EnableEpochs{}, kapps.KDAData_NonFungible, senderAddr, receiverAddr)
+
+	tc := &transaction.TransferContract{ToAddress: receiverAddr, AssetID: []byte("NONFUNGI-1234/7"), Amount: 1}
+
+	status, err := f.accKapp.Transfer(transaction.TXContract_TransferContractType, senderAddr, tc)
+	require.ErrorIs(t, err, common.ErrAssetNotFound)
+	require.Equal(t, transaction.Transaction_BalanceError, status)
+	requireErrorReceipt(t, f.ctx.Receipts().Get(), common.ErrFieldBalanceError, err)
+}
+
 func TestTransfer_FungibleWritableCacher_CommitsBothSides(t *testing.T) {
 	for _, cacheEnabled := range []bool{false, true} {
 		name := "cacheDisabled"
@@ -8430,4 +9016,197 @@ func TestTransfer_FungibleWritableCacher_CommitsBothSides(t *testing.T) {
 				"a writable transfer must credit the receiver in committed state")
 		})
 	}
+}
+
+// ValidateTransfers must reject a single transfer exactly as the legacy Transfer (before
+// FixAuditChangesV7) does, with the same result code, error and error receipts, and without moving
+// anything. The sender is a user address here, so the royalty branches are live.
+func TestValidateTransfers_MatchesTransferWithoutMutating(t *testing.T) {
+	fungibleID := []byte("FUNGI-1234")
+	semiFungibleID, semiFungibleNonce := []byte("SEMI-1234"), []byte("1")
+	nonFungibleID, nonFungibleNonce := []byte("NONFUNGI-1234"), []byte("7")
+	senderAddr := makeAddress("validate-sender")
+	receiverAddr := makeAddress("validate-receiver")
+	percentage := &kapps.RoyaltiesData{
+		Address:            makeAddress("validate-royalties"),
+		TransferPercentage: []*kapps.RoyaltyData{{Amount: math.MaxInt64, Percentage: core.HundredPercent / 10}},
+	}
+	royaltyOn := func(amount int64) int64 {
+		kda := &kapps.KDAData{Royalties: percentage}
+		royalty, err := kda.GetTransferRoyaltyByAmount(amount, true, true)
+		require.NoError(t, err)
+		return royalty
+	}
+
+	// holding reads what the account holds of the asset each asset type is tested with.
+	holding := func(assetType kapps.KDAData_EnumAssetType, acc state.UserAccountHandler) int64 {
+		switch assetType {
+		case kapps.KDAData_SemiFungible:
+			return acc.GetBalanceWithNonce(semiFungibleID, semiFungibleNonce, true)
+		case kapps.KDAData_NonFungible:
+			data, err := acc.RetrieveValue(kdautils.ToKDAKey(nonFungibleID, nonFungibleNonce))
+			if err != nil || len(data) == 0 {
+				return 0
+			}
+			return 1
+		default:
+			return acc.GetBalance(fungibleID, true)
+		}
+	}
+	fund := func(assetType kapps.KDAData_EnumAssetType, acc state.UserAccountHandler) ([]byte, int64) {
+		switch assetType {
+		case kapps.KDAData_SemiFungible:
+			require.NoError(t, acc.AddToBalanceWithNonce(transferSenderStart, semiFungibleID, semiFungibleNonce, true))
+			return []byte("SEMI-1234/1"), transferSenderStart
+		case kapps.KDAData_NonFungible:
+			require.NoError(t, acc.AddInternalKDA(nonFungibleID, nonFungibleNonce, []byte("nft-metadata")))
+			return []byte("NONFUNGI-1234/7"), 1
+		default:
+			require.NoError(t, acc.AddToBalance(transferSenderStart, fungibleID, true))
+			return fungibleID, transferSenderStart
+		}
+	}
+
+	tests := []struct {
+		name      string
+		assetType kapps.KDAData_EnumAssetType
+		royalties *kapps.RoyaltiesData
+		tc        *transaction.TransferContract
+		klv       int64
+	}{
+		{
+			name:      "semi-fungible insufficient funds for the nonce",
+			assetType: kapps.KDAData_SemiFungible,
+			tc:        &transaction.TransferContract{Amount: transferSenderStart + 1},
+		},
+		{
+			// The royalty is checked against the nonce-less balance, which holds nothing here.
+			name:      "semi-fungible percentage royalty",
+			assetType: kapps.KDAData_SemiFungible,
+			royalties: percentage,
+			tc:        &transaction.TransferContract{Amount: transferValue, KDARoyalties: royaltyOn(transferValue)},
+		},
+		{
+			name:      "non-fungible amount other than one",
+			assetType: kapps.KDAData_NonFungible,
+			tc:        &transaction.TransferContract{Amount: 2},
+		},
+		{
+			name: "zero amount",
+			tc:   &transaction.TransferContract{Amount: 0},
+		},
+		{
+			name: "insufficient funds",
+			tc:   &transaction.TransferContract{Amount: transferSenderStart + 1},
+		},
+		{
+			name:      "fixed royalty not matching",
+			royalties: &kapps.RoyaltiesData{TransferFixed: 10},
+			tc:        &transaction.TransferContract{Amount: transferValue},
+			klv:       100,
+		},
+		{
+			name:      "fixed royalty not covered by the KLV balance",
+			royalties: &kapps.RoyaltiesData{TransferFixed: 10},
+			tc:        &transaction.TransferContract{Amount: transferValue, KLVRoyalties: 10},
+			klv:       9,
+		},
+		{
+			name:      "percentage royalty not covered by the balance",
+			royalties: percentage,
+			tc:        &transaction.TransferContract{Amount: transferSenderStart, KDARoyalties: royaltyOn(transferSenderStart)},
+		},
+		{
+			name:      "percentage royalty not matching",
+			royalties: percentage,
+			tc:        &transaction.TransferContract{Amount: transferValue},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var funded int64
+			run := func(cfg config.EnableEpochs, call func(f transferFixture, tc *transaction.TransferContract) (transaction.Transaction_TXResultCode, error)) (transferFixture, transaction.Transaction_TXResultCode, error) {
+				f := newTransferFixture(t, cfg, tt.assetType, senderAddr, receiverAddr)
+				f.kda.Royalties = tt.royalties
+				var assetID []byte
+				assetID, funded = fund(tt.assetType, f.src)
+				if tt.klv > 0 {
+					require.NoError(t, f.src.AddToBalance(tt.klv, kdautils.KLVIdentifier, true))
+				}
+
+				tc := transaction.TransferContract{
+					ToAddress:    receiverAddr,
+					AssetID:      assetID,
+					Amount:       tt.tc.Amount,
+					KLVRoyalties: tt.tc.KLVRoyalties,
+					KDARoyalties: tt.tc.KDARoyalties,
+				}
+				status, err := call(f, &tc)
+				return f, status, err
+			}
+
+			transferRun, transferStatus, transferErr := run(config.EnableEpochs{FixAuditChangesV7: 1000}, func(f transferFixture, tc *transaction.TransferContract) (transaction.Transaction_TXResultCode, error) {
+				return f.accKapp.Transfer(transaction.TXContract_TransferContractType, senderAddr, tc)
+			})
+			require.Error(t, transferErr)
+
+			f, status, err := run(config.EnableEpochs{}, func(f transferFixture, tc *transaction.TransferContract) (transaction.Transaction_TXResultCode, error) {
+				return f.accKapp.ValidateTransfers(transaction.TXContract_TransferContractType, senderAddr, []*transaction.TransferContract{tc})
+			})
+			require.Equal(t, transferErr, err)
+			require.Equal(t, transferStatus, status)
+			require.Equal(t, transferRun.ctx.Receipts().GetPreserved(), f.ctx.Receipts().GetPreserved())
+
+			require.Equal(t, funded, holding(tt.assetType, f.src))
+			require.Equal(t, tt.klv, f.src.GetBalance(kdautils.KLVIdentifier, true))
+			require.Zero(t, holding(tt.assetType, f.dst))
+			require.Empty(t, f.saved, "validation must not hand any account to the cacher")
+		})
+	}
+}
+
+// Debits add up across the batch, royalties included, and a batch the sender can cover in full
+// passes without moving anything.
+func TestValidateTransfers_TalliesDebitsAcrossTheBatch(t *testing.T) {
+	assetID := []byte("FUNGI-1234")
+	senderAddr := makeAddress("validate-sender")
+	receiverAddr := makeAddress("validate-receiver")
+
+	transfer := func(amount int64) *transaction.TransferContract {
+		return &transaction.TransferContract{ToAddress: receiverAddr, AssetID: assetID, Amount: amount}
+	}
+	validate := func(f transferFixture, tcs ...*transaction.TransferContract) (transaction.Transaction_TXResultCode, error) {
+		return f.accKapp.ValidateTransfers(transaction.TXContract_TransferContractType, senderAddr, tcs)
+	}
+
+	f := newTransferFixture(t, config.EnableEpochs{}, kapps.KDAData_Fungible, senderAddr, receiverAddr)
+	require.NoError(t, f.src.AddToBalance(transferSenderStart, assetID, true))
+
+	status, err := validate(f, transfer(transferSenderStart-transferValue), transfer(transferValue))
+	require.NoError(t, err)
+	require.Equal(t, transaction.Transaction_Ok, status)
+
+	status, err = validate(f, transfer(transferSenderStart-transferValue), transfer(transferValue+1))
+	require.ErrorIs(t, err, process.ErrInsufficientFunds)
+	require.Equal(t, transaction.Transaction_OutOfFunds, status)
+
+	// A fixed royalty is paid in KLV, so it counts against the KLV the same batch transfers.
+	f.kda.Royalties = &kapps.RoyaltiesData{TransferFixed: 10, Address: receiverAddr}
+	require.NoError(t, f.src.AddToBalance(100, kdautils.KLVIdentifier, true))
+	klvTransfer := func(amount int64) *transaction.TransferContract {
+		return &transaction.TransferContract{ToAddress: receiverAddr, AssetID: kdautils.KLVIdentifier, Amount: amount, KLVRoyalties: 10}
+	}
+
+	status, err = validate(f, klvTransfer(90))
+	require.NoError(t, err)
+	require.Equal(t, transaction.Transaction_Ok, status)
+
+	status, err = validate(f, klvTransfer(91))
+	require.ErrorIs(t, err, process.ErrInsufficientFunds)
+	require.Equal(t, transaction.Transaction_OutOfFunds, status)
+
+	require.Equal(t, transferSenderStart, f.src.GetBalance(assetID, true))
+	require.Equal(t, int64(100), f.src.GetBalance(kdautils.KLVIdentifier, true))
+	require.Empty(t, f.saved)
 }

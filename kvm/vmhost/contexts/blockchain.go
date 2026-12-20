@@ -7,20 +7,14 @@ import (
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/kapps"
-
-	logger "github.com/klever-io/klever-go-logger"
 	"github.com/klever-io/klever-go/kvm/vmhost"
-	"github.com/klever-io/klever-go/kvm/vmhost/vmhooks"
 	"github.com/klever-io/klever-go/tools/check"
 	"github.com/klever-io/klever-go/vmcommon"
 )
 
-var logBlockchain = logger.GetOrCreate("vm/blockchainContext")
-
 type blockchainContext struct {
 	host           vmhost.VMHost
 	blockChainHook vmcommon.BlockchainHook
-	stateStack     []int
 }
 
 // NewBlockchainContext creates a new blockchainContext
@@ -100,6 +94,12 @@ func (context *blockchainContext) GetKDAToken(address []byte, tokenID []byte, no
 // GetSFTMeta returns the unmarshalled sft meta for the given tokenID and nonce
 func (context *blockchainContext) GetSFTMeta(tokenID []byte, nonce uint64) (*kapps.MetaV2, error) {
 	return context.blockChainHook.GetSFTMeta(tokenID, nonce)
+}
+
+// CountContractAccountRead counts an account lookup made by a contract toward the per-transaction
+// trie reads limit
+func (context *blockchainContext) CountContractAccountRead() error {
+	return context.blockChainHook.CountContractAccountRead()
 }
 
 // GetCodeHash retrieves the hash of the code stored under the given address.
@@ -266,59 +266,6 @@ func (context *blockchainContext) GetUserAccount(address []byte) (state.UserAcco
 // ProcessBuiltInFunction will process the builtIn function for the created input
 func (context *blockchainContext) ProcessBuiltInFunction(input *vmcommon.ContractCallInput) (*vmcommon.VMOutput, error) {
 	return context.blockChainHook.ProcessBuiltInFunction(input)
-}
-
-// InitState does nothing
-func (context *blockchainContext) InitState() {
-}
-
-// ClearStateStack clears the state stack from the current context.
-func (context *blockchainContext) ClearStateStack() {
-	context.stateStack = make([]int, 0)
-}
-
-// PushState appends the current snapshot to the state stack.
-func (context *blockchainContext) PushState() {
-	snapshot := context.blockChainHook.GetSnapshot()
-	context.stateStack = append(context.stateStack, snapshot)
-}
-
-// PopSetActiveState removes the latest entry from the state stack and reverts to that snapshot
-func (context *blockchainContext) PopSetActiveState() {
-	stateStackLen := len(context.stateStack)
-	if stateStackLen == 0 {
-		return
-	}
-
-	prevSnapshot := context.stateStack[stateStackLen-1]
-	err := context.blockChainHook.RevertToSnapshot(prevSnapshot)
-	if vmhooks.WithFaultAndHost(context.host, err, true) {
-		context.host.Runtime().AddError(err, "RevertToSnapshot")
-		logBlockchain.Error("PopSetActiveState RevertToSnapshot", "error", err)
-		return
-	}
-
-	context.stateStack = context.stateStack[:stateStackLen-1]
-}
-
-// PopDiscard removes the latest entry from the state stack
-func (context *blockchainContext) PopDiscard() {
-	stateStackLen := len(context.stateStack)
-	if stateStackLen == 0 {
-		return
-	}
-
-	context.stateStack = context.stateStack[:stateStackLen-1]
-}
-
-// GetSnapshot - gets the latest snapshot via blockchain hook
-func (context *blockchainContext) GetSnapshot() int {
-	return context.blockChainHook.GetSnapshot()
-}
-
-// RevertToSnapshot - reverts to the specified snapshot via blockchain hook
-func (context *blockchainContext) RevertToSnapshot(snapshot int) {
-	_ = context.blockChainHook.RevertToSnapshot(snapshot)
 }
 
 // TransferValue transfers value from sender to destination

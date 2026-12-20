@@ -18,17 +18,23 @@ import (
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/core/kapp"
 	"github.com/klever-io/klever-go/core/process/kda/kdautils"
+	"github.com/klever-io/klever-go/crypto/hashing/sha256"
 	nodeData "github.com/klever-io/klever-go/data"
 	dataBlock "github.com/klever-io/klever-go/data/block"
 	"github.com/klever-io/klever-go/data/indexer"
 	"github.com/klever-io/klever-go/data/state"
+	"github.com/klever-io/klever-go/data/state/factory"
 	"github.com/klever-io/klever-go/data/transaction"
+	"github.com/klever-io/klever-go/data/trie"
 	"github.com/klever-io/klever-go/indexer/data"
 	"github.com/klever-io/klever-go/indexer/logsevents"
 	imock "github.com/klever-io/klever-go/indexer/mock"
 	"github.com/klever-io/klever-go/indexer/templates"
 	"github.com/klever-io/klever-go/kapps"
 	"github.com/klever-io/klever-go/kvm/mock/stub"
+	"github.com/klever-io/klever-go/storage/memorydb"
+	"github.com/klever-io/klever-go/storage/storageUnit"
+	"github.com/klever-io/klever-go/tools/marshal"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1053,6 +1059,128 @@ func TestRemoveAccountsHistory_VerifyIndexParameter(t *testing.T) {
 	}
 }
 
+func TestRemoveAccountsHistory_RemovesKDAHistoryWhenEnabled(t *testing.T) {
+	t.Parallel()
+
+	timestamp := int64(54321)
+	var capturedIndexes []string
+
+	args := createMockElasticProcessorArgs()
+	args.EnabledIndexes[accountsKDAHistoryIndex] = struct{}{}
+	args.DBClient = &imock.DatabaseWriterStub{
+		DoBulkRemoveByTimestampCalled: func(index string, ts time.Duration) error {
+			require.Equal(t, toMilliseconds(timestamp), ts)
+			capturedIndexes = append(capturedIndexes, index)
+			return nil
+		},
+	}
+
+	elasticProc, err := NewElasticProcessor(args)
+	require.NoError(t, err)
+
+	err = elasticProc.RemoveAccountsHistory(timestamp)
+	require.NoError(t, err)
+	require.Equal(t, []string{accountsHistoryIndex, accountsKDAHistoryIndex}, capturedIndexes)
+}
+
+func TestRemoveAccountsHistory_KDAHistoryOnly(t *testing.T) {
+	t.Parallel()
+
+	var capturedIndexes []string
+
+	args := createMockElasticProcessorArgs()
+	args.EnabledIndexes = map[string]struct{}{accountsKDAHistoryIndex: {}}
+	args.DBClient = &imock.DatabaseWriterStub{
+		DoBulkRemoveByTimestampCalled: func(index string, ts time.Duration) error {
+			capturedIndexes = append(capturedIndexes, index)
+			return nil
+		},
+	}
+
+	elasticProc, err := NewElasticProcessor(args)
+	require.NoError(t, err)
+
+	require.NoError(t, elasticProc.RemoveAccountsHistory(54321))
+	require.Equal(t, []string{accountsKDAHistoryIndex}, capturedIndexes)
+}
+
+// kdaHistoryRows returns the accountskdahistory rows of a block bulk, keyed by _id. The bulk
+// also carries accountskda deletes, which have no source line, so it is not read pairwise.
+func kdaHistoryRows(t *testing.T, buffSlice *data.BufferSlice) map[string]data.AccountBalanceHistory {
+	t.Helper()
+
+	rows := make(map[string]data.AccountBalanceHistory)
+	for _, buff := range buffSlice.Buffers() {
+		lines := splitNDJSON(buff.Bytes())
+		for i := 0; i < len(lines)-1; i++ {
+			meta := struct {
+				Index struct {
+					Index string `json:"_index"`
+					ID    string `json:"_id"`
+				} `json:"index"`
+			}{}
+			if json.Unmarshal(lines[i], &meta) != nil || meta.Index.Index != accountsKDAHistoryIndex {
+				continue
+			}
+			row := data.AccountBalanceHistory{}
+			require.NoError(t, json.Unmarshal(lines[i+1], &row))
+			rows[meta.Index.ID] = row
+		}
+	}
+
+	return rows
+}
+
+func TestElasticProcessor_IndexAlteredAccountsWritesKDAHistory(t *testing.T) {
+	t.Parallel()
+
+	timestamp := int64(1234567890)
+	block := &data.PreparedBlockData{
+		Accounts: map[string]*data.AccountInfo{"klv1a": {Address: "klv1a"}},
+		AccountsKDA: []*data.AccountKDA{
+			{AccountAddress: "klv1a", AssetID: "KFI", Balance: 100, FrozenBalance: 20, UnfrozenBalance: 5},
+			{AccountAddress: "klv1a", AssetID: "COLL-1A2B/7", Balance: 0},
+			{AccountAddress: "klv1a", AssetID: KLVAssetID, Balance: 0},
+		},
+	}
+
+	t.Run("enabled index writes one row per address and asset", func(t *testing.T) {
+		t.Parallel()
+
+		arguments := createMockElasticProcessorArgs()
+		arguments.EnabledIndexes = map[string]struct{}{accountsIndex: {}, accountsKDAHistoryIndex: {}}
+		elasticDatabase := newTestElasticSearchDatabase(&imock.DatabaseWriterStub{}, arguments)
+
+		buffSlice := data.NewBufferSlice(data.DefaultMaxBulkSize)
+		require.NoError(t, elasticDatabase.indexAlteredAccounts(timestamp, block, buffSlice))
+
+		rows := kdaHistoryRows(t, buffSlice)
+		require.Len(t, rows, 2)
+		require.NotContains(t, rows, "klv1a-KLV_1234567890", "KLV balance is not in the KDA trie")
+		for _, row := range rows {
+			require.Equal(t, "klv1a", row.Address)
+			require.Equal(t, toMilliseconds(timestamp), row.Timestamp)
+		}
+		kfi := rows["klv1a-KFI_1234567890"]
+		require.Equal(t, "KFI", kfi.TokenIdentifier)
+		require.Equal(t, int64(100), kfi.Balance)
+		require.Equal(t, int64(20), kfi.FrozenBalance)
+		require.Equal(t, int64(5), kfi.UnfrozenBalance)
+		require.Contains(t, rows, "klv1a-COLL-1A2B/7_1234567890", "a balance that dropped to zero is still a history point")
+	})
+
+	t.Run("disabled index writes nothing", func(t *testing.T) {
+		t.Parallel()
+
+		arguments := createMockElasticProcessorArgs()
+		elasticDatabase := newTestElasticSearchDatabase(&imock.DatabaseWriterStub{}, arguments)
+
+		buffSlice := data.NewBufferSlice(data.DefaultMaxBulkSize)
+		require.NoError(t, elasticDatabase.indexAlteredAccounts(timestamp, block, buffSlice))
+		require.Empty(t, kdaHistoryRows(t, buffSlice))
+	})
+}
+
 func TestCalculateUnfrozenBalance(t *testing.T) {
 	t.Parallel()
 
@@ -1679,6 +1807,22 @@ func decodeAccountsHistoryBulk(t *testing.T, buff *bytes.Buffer) []data.AccountB
 	return records
 }
 
+// captureAccountsHistory returns a DatabaseWriterStub keeping a copy of every
+// accountshistory bulk it receives.
+func captureAccountsHistory() (*imock.DatabaseWriterStub, *[]*bytes.Buffer) {
+	historyBuffers := make([]*bytes.Buffer, 0)
+	dbWriter := &imock.DatabaseWriterStub{
+		DoBulkRequestCalled: func(buff *bytes.Buffer, index string) error {
+			if index == accountsHistoryIndex {
+				historyBuffers = append(historyBuffers, bytes.NewBuffer(buff.Bytes()))
+			}
+			return nil
+		},
+	}
+
+	return dbWriter, &historyBuffers
+}
+
 func TestElasticProcessor_SaveAccountsHistoryRecordsUnfrozenBalance(t *testing.T) {
 	t.Parallel()
 
@@ -1696,15 +1840,7 @@ func TestElasticProcessor_SaveAccountsHistoryRecordsUnfrozenBalance(t *testing.T
 		}, nil
 	}
 
-	historyBuffers := make([]*bytes.Buffer, 0)
-	dbWriter := &imock.DatabaseWriterStub{
-		DoBulkRequestCalled: func(buff *bytes.Buffer, index string) error {
-			if index == accountsHistoryIndex {
-				historyBuffers = append(historyBuffers, bytes.NewBuffer(buff.Bytes()))
-			}
-			return nil
-		},
-	}
+	dbWriter, historyBuffers := captureAccountsHistory()
 
 	arguments := createMockElasticProcessorArgs()
 	elasticDatabase := newTestElasticSearchDatabase(dbWriter, arguments)
@@ -1712,9 +1848,9 @@ func TestElasticProcessor_SaveAccountsHistoryRecordsUnfrozenBalance(t *testing.T
 
 	err := elasticDatabase.SaveAccounts(1234567890, []*data.Account{{UserAccount: userAccount, IsSender: true}})
 	require.NoError(t, err)
-	require.Len(t, historyBuffers, 1)
+	require.Len(t, *historyBuffers, 1)
 
-	records := decodeAccountsHistoryBulk(t, historyBuffers[0])
+	records := decodeAccountsHistoryBulk(t, (*historyBuffers)[0])
 	require.Len(t, records, 1)
 	require.Equal(t, address, records[0].Address)
 	require.Equal(t, int64(1000), records[0].Balance)
@@ -1885,4 +2021,807 @@ func TestElasticProcessor_SaveEpochInfo(t *testing.T) {
 		require.Equal(t, epochIndex, captured.Index)
 		require.Equal(t, "false", captured.Refresh)
 	})
+}
+
+// accountAtBlock drives an AccountsStub that reports one balance for the first
+// LoadAccount call and another for every later call, standing in for block N+1
+// committing while block N's indexing job waits in the queue.
+func accountAtBlock(address string, firstBalance, laterBalance int64) *mock.AccountsStub {
+	calls := int64(0)
+
+	return &mock.AccountsStub{
+		LoadAccountCalled: func(_ []byte) (state.AccountHandler, error) {
+			balance := laterBalance
+			if atomic.AddInt64(&calls, 1) == 1 {
+				balance = firstBalance
+			}
+
+			account := createTestAccountStub()
+			account.AddressBytesCalled = func() []byte { return []byte(address) }
+			account.GetBalanceCalled = func(_ []byte, _ bool) int64 { return balance }
+
+			return account, nil
+		},
+	}
+}
+
+// blockDataForAccounts builds a block with one transaction sent by each address.
+func blockDataForAccounts(t *testing.T, timestamp int64, addresses ...string) (*dataBlock.Block, *indexer.Pool) {
+	t.Helper()
+
+	header := &dataBlock.Block{Header: &dataBlock.BlockHeader{Nonce: 1, Timestamp: timestamp}}
+	pool := &indexer.Pool{Txs: map[string]nodeData.TransactionHandler{}}
+	for i, address := range addresses {
+		txHash := fmt.Sprintf("txhash%d", i)
+		header.TxHashes = append(header.TxHashes, []byte(txHash))
+		pool.Txs[txHash] = &transaction.Transaction{
+			RawData: &transaction.Transaction_Raw{
+				Nonce:  1,
+				Sender: []byte(address),
+				Data:   [][]byte{},
+			},
+		}
+	}
+
+	return header, pool
+}
+
+// TestElasticProcessor_PrepareBlockDataSnapshotsAccountsAtCommit covers CertiK KLR-68.
+// The indexing job is queued by CommitBlock and drained later by a single worker. The
+// worker used to resolve balances from the live state adapter, so a block that committed
+// in the meantime was recorded under the earlier block's timestamp. Resolving on the
+// commit goroutine pins the right state into the payload. A work item is retried forever
+// and re-sent unchanged, so every attempt must emit that same snapshot rather than
+// re-reading state that has drifted further.
+func TestElasticProcessor_PrepareBlockDataSnapshotsAccountsAtCommit(t *testing.T) {
+	address := "klv1d05ju9jaj6u99zph0ant9jh7gksf"
+	const timestamp = int64(1234567890)
+
+	dbWriter, historyBuffers := captureAccountsHistory()
+
+	arguments := createMockElasticProcessorArgs()
+	arguments.AccountsDB = accountAtBlock(address, 100, 70)
+	elasticDatabase := newTestElasticSearchDatabase(dbWriter, arguments)
+	elasticDatabase.kappsController = nil
+
+	header, pool := blockDataForAccounts(t, timestamp, address)
+
+	// on the commit goroutine: live state is still block N's committed state
+	prepared, err := elasticDatabase.PrepareBlockData(header, pool, nil)
+	require.NoError(t, err)
+	require.NotNil(t, prepared)
+	require.Len(t, prepared.Accounts, 1)
+
+	// later, on the worker: live state has moved on to block N+1
+	for attempt := 0; attempt < 3; attempt++ {
+		require.NoError(t, elasticDatabase.SaveTransactions(header, pool, prepared))
+	}
+
+	require.Len(t, *historyBuffers, 3)
+	for attempt, buff := range *historyBuffers {
+		records := decodeAccountsHistoryBulk(t, buff)
+		require.Len(t, records, 1)
+		require.Equal(t, address, records[0].Address)
+		require.Equal(t, int64(100), records[0].Balance, "attempt %d", attempt)
+		require.Equal(t, toMilliseconds(timestamp), records[0].Timestamp)
+	}
+}
+
+// With the accounts index disabled indexAlteredAccounts discards every document - the
+// accountskda ones included - so block commit must pay nothing.
+func TestElasticProcessor_PrepareBlockDataSkipsWhenAccountsIndexDisabled(t *testing.T) {
+	address := "klv1d05ju9jaj6u99zph0ant9jh7gksf"
+
+	loadCalls := int64(0)
+	arguments := createMockElasticProcessorArgs()
+	arguments.EnabledIndexes = map[string]struct{}{blockIndex: {}, txIndex: {}, accountsKDAIndex: {}}
+	arguments.AccountsDB = &mock.AccountsStub{
+		LoadAccountCalled: func(_ []byte) (state.AccountHandler, error) {
+			atomic.AddInt64(&loadCalls, 1)
+			return nil, errors.New("must not be called")
+		},
+	}
+	elasticDatabase := newTestElasticSearchDatabase(&imock.DatabaseWriterStub{}, arguments)
+
+	header, pool := blockDataForAccounts(t, 1234567890, address)
+
+	prepared, err := elasticDatabase.PrepareBlockData(header, pool, nil)
+	require.NoError(t, err)
+	require.Nil(t, prepared)
+	require.Equal(t, int64(0), atomic.LoadInt64(&loadCalls))
+}
+
+// eventsProcessor.prepare returns a typed-nil payload for an empty pool, which reaches
+// PrepareBlockData as a non-nil any. It must be treated as absent and resolved.
+func TestElasticProcessor_PrepareBlockDataResolvesTypedNilPayload(t *testing.T) {
+	address := "klv1d05ju9jaj6u99zph0ant9jh7gksf"
+
+	arguments := createMockElasticProcessorArgs()
+	arguments.AccountsDB = accountAtBlock(address, 100, 70)
+	elasticDatabase := newTestElasticSearchDatabase(&imock.DatabaseWriterStub{}, arguments)
+	elasticDatabase.kappsController = nil
+
+	header, pool := blockDataForAccounts(t, 1234567890, address)
+
+	prepared, err := elasticDatabase.PrepareBlockData(header, pool, (*data.PreparedBlockData)(nil))
+	require.NoError(t, err)
+	require.NotNil(t, prepared)
+	require.Len(t, prepared.Accounts, 1)
+	require.Equal(t, int64(100), prepared.Accounts[address].Balance)
+}
+
+// An account whose state cannot be read at commit is left out and its error returned,
+// without dropping the other accounts of the block. The worker must not retry the read:
+// by then live state may hold a later block, which is KLR-68 again.
+func TestElasticProcessor_PrepareBlockDataSkipsOnlyTheFailingAccount(t *testing.T) {
+	good := "klv1d05ju9jaj6u99zph0ant9jh7gksf"
+	bad := "klv1unreadableaccount"
+	errTrie := errors.New("transient trie error")
+
+	dbWriter, historyBuffers := captureAccountsHistory()
+
+	loadCalls := int64(0)
+	arguments := createMockElasticProcessorArgs()
+	arguments.AccountsDB = &mock.AccountsStub{
+		LoadAccountCalled: func(addr []byte) (state.AccountHandler, error) {
+			atomic.AddInt64(&loadCalls, 1)
+			account := createTestAccountStub()
+			account.AddressBytesCalled = func() []byte { return addr }
+			if string(addr) == bad {
+				account.GetUserKDACalled = func(_ []byte, _ []byte, _ bool) (*kapps.UserKDA, error) {
+					return nil, errTrie
+				}
+			}
+			return account, nil
+		},
+	}
+	elasticDatabase := newTestElasticSearchDatabase(dbWriter, arguments)
+	elasticDatabase.kappsController = nil
+
+	header, pool := blockDataForAccounts(t, 1234567890, good, bad)
+
+	prepared, err := elasticDatabase.PrepareBlockData(header, pool, nil)
+	require.ErrorIs(t, err, errTrie)
+	require.NotNil(t, prepared)
+	require.Len(t, prepared.Accounts, 1)
+	require.Contains(t, prepared.Accounts, good)
+
+	require.NoError(t, elasticDatabase.SaveTransactions(header, pool, prepared))
+	require.Len(t, *historyBuffers, 1)
+	records := decodeAccountsHistoryBulk(t, (*historyBuffers)[0])
+	require.Len(t, records, 1)
+	require.Equal(t, good, records[0].Address)
+	require.Equal(t, int64(2), atomic.LoadInt64(&loadCalls), "the worker must not re-read live state")
+}
+
+// With websocket subscribers on, eventsProcessor has already built the documents of the
+// accounts it dispatched: they are reused rather than built a second time on the commit
+// goroutine, and the websocket's map is left untouched.
+func TestElasticProcessor_resolveAlteredAccountsReusesBuiltDocuments(t *testing.T) {
+	dispatched := "klv1d05ju9jaj6u99zph0ant9jh7gksf"
+	notDispatched := "klv1someaddress"
+
+	builds := int64(0)
+	arguments := createMockElasticProcessorArgs()
+	arguments.AccountsDB = &mock.AccountsStub{
+		LoadAccountCalled: func(addr []byte) (state.AccountHandler, error) {
+			account := createTestAccountStub()
+			account.AddressBytesCalled = func() []byte { return addr }
+			account.GetUserKDACalled = func(_ []byte, _ []byte, _ bool) (*kapps.UserKDA, error) {
+				atomic.AddInt64(&builds, 1)
+				return &kapps.UserKDA{}, nil
+			}
+			return account, nil
+		},
+	}
+	elasticDatabase := newTestElasticSearchDatabase(&imock.DatabaseWriterStub{}, arguments)
+	elasticDatabase.kappsController = nil
+
+	built := map[string]*data.AccountInfo{dispatched: {Address: dispatched, Balance: 999}}
+	accountsInfo, _, err := elasticDatabase.resolveAlteredAccounts(
+		1234567890,
+		map[string][]*data.AlteredAccount{dispatched: {{IsSender: true}}, notDispatched: {{IsSender: true}}},
+		built,
+	)
+	require.NoError(t, err)
+	require.Len(t, accountsInfo, 2)
+	require.Same(t, built[dispatched], accountsInfo[dispatched])
+	require.Equal(t, int64(1), atomic.LoadInt64(&builds), "only the account not dispatched is built")
+	require.Len(t, built, 1)
+}
+
+// getKDAInfo reads the KDA and staking KApp accounts for every altered entry, and those
+// are the same two addresses for a whole block. Now that resolution happens on the
+// commit goroutine, loading them once per block rather than once per entry is what keeps
+// the cost off the critical path.
+func TestElasticProcessor_resolveAlteredAccountsLoadsKAppAccountsOncePerBlock(t *testing.T) {
+	address := "klv1d05ju9jaj6u99zph0ant9jh7gksf"
+
+	mustMarshal := func(obj interface{}) []byte {
+		raw, err := (&mock.MarshalizerMock{}).Marshal(obj)
+		require.NoError(t, err)
+		return raw
+	}
+
+	assetIDs := []string{"AAA-1111", "BBB-2222", "CCC-3333"}
+	kdaRecords := map[string][]byte{}
+	for _, assetID := range assetIDs {
+		key := string(kdautils.ToKDAKey([]byte(assetID), nil))
+		kdaRecords[key] = mustMarshal(&kapps.KDAData{Name: []byte(assetID), Precision: 6})
+	}
+
+	newApp := func(records map[string][]byte) state.AccountHandler {
+		return &mock.KAppAccountHandlerStub{
+			DataTrieTrackerCalled: func() state.DataTrieTracker {
+				return &mock.DataTrieTrackerStub{RetrieveValueCalled: func(key []byte) ([]byte, error) {
+					return records[string(key)], nil
+				}}
+			},
+		}
+	}
+	apps := map[string]state.AccountHandler{
+		string(kapps.KDAKAppAddress):     newApp(kdaRecords),
+		string(kapps.StakingKAppAddress): newApp(map[string][]byte{}),
+	}
+
+	kappLoads := int64(0)
+	arguments := createMockElasticProcessorArgs()
+	arguments.EnabledIndexes[accountsKDAIndex] = struct{}{}
+	arguments.KappsDB = &mock.AccountsStub{LoadAccountCalled: func(addr []byte) (state.AccountHandler, error) {
+		atomic.AddInt64(&kappLoads, 1)
+		app, ok := apps[string(addr)]
+		require.True(t, ok, "unexpected KApp address")
+		return app, nil
+	}}
+	arguments.AccountsDB = &mock.AccountsStub{
+		LoadAccountCalled: func(_ []byte) (state.AccountHandler, error) {
+			account := createTestAccountStub()
+			account.AddressBytesCalled = func() []byte { return []byte(address) }
+			account.GetUserKDACalled = func(_ []byte, _ []byte, _ bool) (*kapps.UserKDA, error) {
+				return &kapps.UserKDA{Balance: 42}, nil
+			}
+			return account, nil
+		},
+	}
+
+	elasticDatabase := newTestElasticSearchDatabase(&imock.DatabaseWriterStub{}, arguments)
+	elasticDatabase.kappsController = nil
+	elasticDatabase.marshalizer = &mock.MarshalizerMock{}
+
+	altered := make([]*data.AlteredAccount, 0, len(assetIDs))
+	for _, assetID := range assetIDs {
+		altered = append(altered, &data.AlteredAccount{
+			IsKDAOperation:  true,
+			TokenIdentifier: assetID,
+		})
+	}
+
+	accountsInfo, accountsKDA, err := elasticDatabase.resolveAlteredAccounts(
+		1234567890,
+		map[string][]*data.AlteredAccount{address: altered},
+		nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, accountsInfo, 1)
+	require.Len(t, accountsKDA, len(assetIDs))
+
+	// the KDA and staking accounts, once each - not once per altered entry
+	require.Equal(t, int64(2), atomic.LoadInt64(&kappLoads))
+}
+
+// TestElasticProcessor_resolveAlteredAccountsSkipPaths pins the routing of the paths that
+// are logged and skipped: a failed load must not drop the whole block, and an account
+// whose KApp state cannot be read is still indexed - only its KDA entries are skipped.
+func TestElasticProcessor_resolveAlteredAccountsSkipPaths(t *testing.T) {
+	errLoad := errors.New("cannot load account")
+
+	tests := []struct {
+		name          string
+		address       string
+		accountsDBErr error
+		numAccounts   int
+	}{
+		{
+			name:        "address that cannot be decoded is skipped",
+			address:     "not-an-address",
+			numAccounts: 0,
+		},
+		{
+			name:          "user account that cannot be loaded is skipped",
+			address:       "klv1someaddress",
+			accountsDBErr: errLoad,
+			numAccounts:   0,
+		},
+		{
+			name:        "kapp account that cannot be loaded is still indexed, without its KDA",
+			address:     hex.EncodeToString(kapps.KDAKAppAddress),
+			numAccounts: 1,
+		},
+		{
+			name:        "KDA entry is skipped when the kapp lookups cannot be loaded",
+			address:     "klv1someaddress",
+			numAccounts: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			arguments := createMockElasticProcessorArgs()
+			arguments.EnabledIndexes[accountsKDAIndex] = struct{}{}
+			arguments.AccountsDB = &mock.AccountsStub{
+				LoadAccountCalled: func(addr []byte) (state.AccountHandler, error) {
+					if tt.accountsDBErr != nil {
+						return nil, tt.accountsDBErr
+					}
+
+					account := createTestAccountStub()
+					account.AddressBytesCalled = func() []byte { return addr }
+					return account, nil
+				},
+			}
+			// both the KApp account of a KApp address and the KDA lookups come from here
+			arguments.KappsDB = &mock.AccountsStub{
+				LoadAccountCalled: func(_ []byte) (state.AccountHandler, error) {
+					return nil, errLoad
+				},
+			}
+
+			elasticDatabase := newTestElasticSearchDatabase(&imock.DatabaseWriterStub{}, arguments)
+			elasticDatabase.kappsController = nil
+			elasticDatabase.marshalizer = &mock.MarshalizerMock{}
+
+			accountsInfo, accountsKDA, err := elasticDatabase.resolveAlteredAccounts(
+				1234567890,
+				map[string][]*data.AlteredAccount{
+					tt.address: {{IsKDAOperation: true, TokenIdentifier: "AAA-1111"}},
+				},
+				nil,
+			)
+			require.NoError(t, err)
+			require.Len(t, accountsInfo, tt.numAccounts)
+			require.Empty(t, accountsKDA)
+		})
+	}
+}
+
+// A failed KApp load is memoised for the block too, so later KDA entries neither retry
+// it nor log it again.
+func TestElasticProcessor_resolveAlteredAccountsDoesNotRetryFailedKAppLoad(t *testing.T) {
+	kappLoads := int64(0)
+	arguments := createMockElasticProcessorArgs()
+	arguments.EnabledIndexes[accountsKDAIndex] = struct{}{}
+	arguments.AccountsDB = &mock.AccountsStub{
+		LoadAccountCalled: func(addr []byte) (state.AccountHandler, error) {
+			account := createTestAccountStub()
+			account.AddressBytesCalled = func() []byte { return addr }
+			return account, nil
+		},
+	}
+	arguments.KappsDB = &mock.AccountsStub{
+		LoadAccountCalled: func(_ []byte) (state.AccountHandler, error) {
+			atomic.AddInt64(&kappLoads, 1)
+			return nil, errors.New("cannot load account")
+		},
+	}
+
+	elasticDatabase := newTestElasticSearchDatabase(&imock.DatabaseWriterStub{}, arguments)
+	elasticDatabase.kappsController = nil
+
+	kdaEntries := []*data.AlteredAccount{
+		{IsKDAOperation: true, TokenIdentifier: "AAA-1111"},
+		{IsKDAOperation: true, TokenIdentifier: "BBB-2222"},
+	}
+	accountsInfo, accountsKDA, err := elasticDatabase.resolveAlteredAccounts(
+		1234567890,
+		map[string][]*data.AlteredAccount{"klv1someaddress1": kdaEntries, "klv1someaddress2": kdaEntries},
+		nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, accountsInfo, 2)
+	require.Empty(t, accountsKDA)
+	require.Equal(t, int64(1), atomic.LoadInt64(&kappLoads))
+}
+
+type proposalKappWithTrie struct {
+	state.KAppAccountHandler
+	trie nodeData.Trie
+}
+
+func (p *proposalKappWithTrie) DataTrie() nodeData.Trie {
+	return p.trie
+}
+
+type proposalVotersFixture struct {
+	marshalizer marshal.Marshalizer
+	adb         *state.AccountsDB
+	storage     map[string][]byte
+}
+
+func newProposalVotersFixture(t *testing.T) *proposalVotersFixture {
+	t.Helper()
+
+	cache, err := storageUnit.NewCache(storageUnit.CacheConfig{Type: storageUnit.LRUCache, Capacity: 10, Shards: 1})
+	require.NoError(t, err)
+	persist, err := memorydb.NewlruDB(100000)
+	require.NoError(t, err)
+	unit, err := storageUnit.NewStorageUnit(cache, persist)
+	require.NoError(t, err)
+
+	marshalizer := marshal.NewProtoMarshalizer()
+	hasher := &sha256.Sha256{}
+	storageManager, err := trie.NewTrieStorageManagerWithoutPruning(unit)
+	require.NoError(t, err)
+	tr, err := trie.NewTrie(storageManager, marshalizer, hasher, 5)
+	require.NoError(t, err)
+	adb, err := state.NewAccountsDB(tr, hasher, marshalizer, factory.NewKAppAccountCreator(), core.Normal)
+	require.NoError(t, err)
+
+	return &proposalVotersFixture{marshalizer: marshalizer, adb: adb, storage: make(map[string][]byte)}
+}
+
+func (f *proposalVotersFixture) put(t *testing.T, key []byte, msg any) {
+	t.Helper()
+
+	value, ok := msg.([]byte)
+	if !ok {
+		var err error
+		value, err = f.marshalizer.Marshal(msg)
+		require.NoError(t, err)
+	}
+	f.storage[string(key)] = value
+}
+
+func (f *proposalVotersFixture) putProposal(t *testing.T, proposalID uint64, proposal *kapps.ProposalData) {
+	t.Helper()
+
+	if proposal.Proposer == nil {
+		proposal.Proposer = voterAddress(900)
+	}
+	f.put(t, kdautils.ToProposalKey(proposalID), proposal)
+}
+
+func (f *proposalVotersFixture) putVoter(t *testing.T, proposalID uint64, address []byte, detail *kapps.ProposalData_VoteDetail) {
+	t.Helper()
+
+	f.put(t, kdautils.ToProposalVoterKey(proposalID, hex.EncodeToString(address)), detail)
+}
+
+func (f *proposalVotersFixture) save(t *testing.T) state.KAppAccountHandler {
+	t.Helper()
+
+	f.put(t, kdautils.ProposalControllerKey, &kapps.ProposalController{})
+
+	acnt, err := f.adb.LoadAccount(kapps.ProposalKAppAddress)
+	require.NoError(t, err)
+	app, ok := acnt.(state.KAppAccountHandler)
+	require.True(t, ok)
+	for key, value := range f.storage {
+		require.NoError(t, app.SetStorage([]byte(key), value))
+	}
+	require.NoError(t, f.adb.SaveAccount(app))
+
+	return app
+}
+
+func (f *proposalVotersFixture) commit(t *testing.T) state.KAppAccountHandler {
+	t.Helper()
+
+	f.save(t)
+	_, err := f.adb.Commit()
+	require.NoError(t, err)
+
+	reloaded, err := f.adb.LoadAccount(kapps.ProposalKAppAddress)
+	require.NoError(t, err)
+
+	return reloaded.(state.KAppAccountHandler)
+}
+
+func (f *proposalVotersFixture) processor(app state.KAppAccountHandler) *elasticProcessor {
+	arguments := createMockElasticProcessorArgs()
+	arguments.KappsDB = &mock.AccountsStub{LoadAccountCalled: func(_ []byte) (state.AccountHandler, error) {
+		return app, nil
+	}}
+	processor := newTestElasticSearchDatabase(&imock.DatabaseWriterStub{}, arguments)
+	processor.marshalizer = f.marshalizer
+
+	return processor
+}
+
+func voterAddress(index int) []byte {
+	address := make([]byte, 32)
+	address[0] = byte(index >> 16)
+	address[1] = byte(index >> 8)
+	address[2] = byte(index)
+
+	return address
+}
+
+func TestElasticProcessor_getProposalFillsVotersFromVoterKeys(t *testing.T) {
+	t.Parallel()
+
+	fixture := newProposalVotersFixture(t)
+	fixture.putProposal(t, 1, &kapps.ProposalData{Proposer: voterAddress(900), Votes: map[int32]int64{0: 30, 1: 20}})
+	fixture.putVoter(t, 1, voterAddress(1), &kapps.ProposalData_VoteDetail{Type: kapps.ProposalData_VoteDetail_Yes, Amount: 30, Timestamp: 111})
+	fixture.putVoter(t, 1, voterAddress(2), &kapps.ProposalData_VoteDetail{Type: kapps.ProposalData_VoteDetail_No, Amount: 20, Timestamp: 222})
+	app := fixture.commit(t)
+
+	proposal, err := fixture.processor(app).getProposal(app, 1)
+	require.NoError(t, err)
+	require.Len(t, proposal.Voters, 2)
+	require.Equal(t, map[int32]int64{0: 30, 1: 20}, proposal.Votes)
+
+	byAddress := make(map[string]*data.VotersInfo)
+	for _, voter := range proposal.Voters {
+		byAddress[voter.Address] = voter
+	}
+	yes := byAddress[string(voterAddress(1))]
+	require.NotNil(t, yes)
+	require.Equal(t, int32(kapps.ProposalData_VoteDetail_Yes), yes.Type)
+	require.Equal(t, int64(30), yes.Amount)
+	require.Equal(t, time.Duration(111*1000), yes.Timestamp)
+	no := byAddress[string(voterAddress(2))]
+	require.NotNil(t, no)
+	require.Equal(t, int32(kapps.ProposalData_VoteDetail_No), no.Type)
+	require.Equal(t, int64(20), no.Amount)
+	require.Equal(t, time.Duration(222*1000), no.Timestamp)
+}
+
+func TestElasticProcessor_getProposalKeepsInlineVotersWithoutWalkingTheTrie(t *testing.T) {
+	t.Parallel()
+
+	fixture := newProposalVotersFixture(t)
+	fixture.putProposal(t, 1, &kapps.ProposalData{Voters: map[string]*kapps.ProposalData_VoteDetail{
+		hex.EncodeToString(voterAddress(7)): {Type: kapps.ProposalData_VoteDetail_Yes, Amount: 5, Timestamp: 9},
+	}})
+	fixture.putVoter(t, 1, voterAddress(8), &kapps.ProposalData_VoteDetail{Amount: 99})
+	app := fixture.commit(t)
+
+	walked := false
+	wrapped := &proposalKappWithTrie{KAppAccountHandler: app, trie: &mock.TrieStub{
+		GetAllLeavesOnChannelCalled: func(_ []byte) (*nodeData.TrieIteratorChannels, error) {
+			walked = true
+			return nodeData.NewCompletedTrieIteratorChannels(), nil
+		},
+	}}
+
+	proposal, err := fixture.processor(app).getProposal(wrapped, 1)
+	require.NoError(t, err)
+	require.False(t, walked)
+	require.Len(t, proposal.Voters, 1)
+	require.Equal(t, string(voterAddress(7)), proposal.Voters[0].Address)
+	require.Equal(t, int64(5), proposal.Voters[0].Amount)
+}
+
+func TestElasticProcessor_getProposalVotersExcludeOtherProposals(t *testing.T) {
+	t.Parallel()
+
+	fixture := newProposalVotersFixture(t)
+	fixture.putProposal(t, 1, &kapps.ProposalData{})
+	fixture.putProposal(t, 12, &kapps.ProposalData{})
+	fixture.putVoter(t, 1, voterAddress(1), &kapps.ProposalData_VoteDetail{Amount: 1})
+	fixture.putVoter(t, 12, voterAddress(2), &kapps.ProposalData_VoteDetail{Amount: 2})
+	fixture.putVoter(t, 12, voterAddress(3), &kapps.ProposalData_VoteDetail{Amount: 3})
+	app := fixture.commit(t)
+	processor := fixture.processor(app)
+
+	first, err := processor.getProposal(app, 1)
+	require.NoError(t, err)
+	require.Len(t, first.Voters, 1)
+	require.Equal(t, string(voterAddress(1)), first.Voters[0].Address)
+
+	twelfth, err := processor.getProposal(app, 12)
+	require.NoError(t, err)
+	require.Len(t, twelfth.Voters, 2)
+}
+
+func TestElasticProcessor_getProposalReturnsErrorWhenVoterWalkFails(t *testing.T) {
+	t.Parallel()
+
+	fixture := newProposalVotersFixture(t)
+	fixture.putProposal(t, 1, &kapps.ProposalData{})
+	app := fixture.commit(t)
+	expectedErr := errors.New("walk failed")
+	processor := fixture.processor(app)
+
+	t.Run("walk cannot start", func(t *testing.T) {
+		wrapped := &proposalKappWithTrie{KAppAccountHandler: app, trie: &mock.TrieStub{
+			GetAllLeavesOnChannelCalled: func(_ []byte) (*nodeData.TrieIteratorChannels, error) {
+				return nil, expectedErr
+			},
+		}}
+
+		_, err := processor.getProposal(wrapped, 1)
+		require.ErrorIs(t, err, expectedErr)
+	})
+
+	t.Run("walk is interrupted", func(t *testing.T) {
+		wrapped := &proposalKappWithTrie{KAppAccountHandler: app, trie: &mock.TrieStub{
+			GetAllLeavesOnChannelCalled: func(_ []byte) (*nodeData.TrieIteratorChannels, error) {
+				return nodeData.NewFailedTrieIteratorChannels(expectedErr), nil
+			},
+		}}
+
+		_, err := processor.getProposal(wrapped, 1)
+		require.ErrorIs(t, err, expectedErr)
+	})
+}
+
+func TestElasticProcessor_getProposalReturnsErrorOnMalformedVoterRecord(t *testing.T) {
+	t.Parallel()
+
+	fixture := newProposalVotersFixture(t)
+	fixture.putProposal(t, 1, &kapps.ProposalData{})
+	fixture.putVoter(t, 1, voterAddress(1), &kapps.ProposalData_VoteDetail{Amount: 1})
+	fixture.put(t, kdautils.ToProposalVoterKey(1, hex.EncodeToString(voterAddress(2))), []byte{0xff, 0xff, 0xff})
+	app := fixture.commit(t)
+
+	_, err := fixture.processor(app).getProposal(app, 1)
+	require.Error(t, err)
+}
+
+type proposalVoterRead struct {
+	value []byte
+	err   error
+}
+
+type proposalTrackerWithReads struct {
+	state.DataTrieTracker
+	reads map[string]proposalVoterRead
+}
+
+func (p *proposalTrackerWithReads) RetrieveValue(key []byte) ([]byte, error) {
+	if read, ok := p.reads[string(key)]; ok {
+		return read.value, read.err
+	}
+
+	return p.DataTrieTracker.RetrieveValue(key)
+}
+
+type proposalKappWithTracker struct {
+	state.KAppAccountHandler
+	tracker state.DataTrieTracker
+}
+
+func (p *proposalKappWithTracker) DataTrieTracker() state.DataTrieTracker {
+	return p.tracker
+}
+
+func TestElasticProcessor_getProposalReturnsErrorWhenAVoterReadFails(t *testing.T) {
+	t.Parallel()
+
+	fixture := newProposalVotersFixture(t)
+	fixture.putProposal(t, 1, &kapps.ProposalData{})
+	fixture.putVoter(t, 1, voterAddress(1), &kapps.ProposalData_VoteDetail{Amount: 1})
+	fixture.putVoter(t, 1, voterAddress(2), &kapps.ProposalData_VoteDetail{Amount: 2})
+	app := fixture.commit(t)
+
+	expectedErr := errors.New("voter read failed")
+	wrapped := &proposalKappWithTracker{KAppAccountHandler: app, tracker: &proposalTrackerWithReads{
+		DataTrieTracker: app.DataTrieTracker(),
+		reads: map[string]proposalVoterRead{
+			string(kdautils.ToProposalVoterKey(1, hex.EncodeToString(voterAddress(2)))): {err: expectedErr},
+		},
+	}}
+
+	_, err := fixture.processor(app).getProposal(wrapped, 1)
+	require.ErrorIs(t, err, expectedErr)
+}
+
+func TestElasticProcessor_getProposalSkipsAVoterRemovedAfterTheWalk(t *testing.T) {
+	t.Parallel()
+
+	removedKey := kdautils.ToProposalVoterKey(1, hex.EncodeToString(voterAddress(2)))
+
+	newApp := func(t *testing.T) (*proposalVotersFixture, state.KAppAccountHandler) {
+		fixture := newProposalVotersFixture(t)
+		fixture.putProposal(t, 1, &kapps.ProposalData{})
+		fixture.putVoter(t, 1, voterAddress(1), &kapps.ProposalData_VoteDetail{Amount: 1})
+		fixture.putVoter(t, 1, voterAddress(2), &kapps.ProposalData_VoteDetail{Amount: 2})
+
+		return fixture, fixture.commit(t)
+	}
+
+	requireOnlyTheFirstVoter := func(t *testing.T, proposal *data.Proposal, err error) {
+		require.NoError(t, err)
+		require.Len(t, proposal.Voters, 1)
+		require.Equal(t, string(voterAddress(1)), proposal.Voters[0].Address)
+	}
+
+	reads := map[string]proposalVoterRead{
+		"absent from the data trie":           {},
+		"an empty value":                      {value: []byte{}},
+		"no data trie":                        {err: common.ErrNilTrie},
+		"a value shorter than its identifier": {err: common.ErrNegativeValue},
+	}
+
+	for name, read := range reads {
+		t.Run(name, func(t *testing.T) {
+			fixture, app := newApp(t)
+			wrapped := &proposalKappWithTracker{KAppAccountHandler: app, tracker: &proposalTrackerWithReads{
+				DataTrieTracker: app.DataTrieTracker(),
+				reads:           map[string]proposalVoterRead{string(removedKey): read},
+			}}
+
+			proposal, err := fixture.processor(app).getProposal(wrapped, 1)
+			requireOnlyTheFirstVoter(t, proposal, err)
+		})
+	}
+
+	t.Run("a delete still in the dirty cache", func(t *testing.T) {
+		fixture, app := newApp(t)
+		require.NoError(t, app.SetStorage(removedKey, nil))
+
+		_, readErr := app.DataTrieTracker().RetrieveValue(removedKey)
+		require.ErrorIs(t, readErr, common.ErrNegativeValue)
+
+		proposal, err := fixture.processor(app).getProposal(app, 1)
+		requireOnlyTheFirstVoter(t, proposal, err)
+	})
+}
+
+func TestElasticProcessor_getProposalReadsVotersOnlyFromACommittedAccount(t *testing.T) {
+	t.Parallel()
+
+	fixture := newProposalVotersFixture(t)
+	fixture.putProposal(t, 1, &kapps.ProposalData{})
+	fixture.putVoter(t, 1, voterAddress(1), &kapps.ProposalData_VoteDetail{Amount: 1})
+	uncommitted := fixture.save(t)
+
+	_, err := fixture.processor(uncommitted).getProposal(uncommitted, 1)
+	require.Error(t, err)
+
+	committed := fixture.commit(t)
+	proposal, err := fixture.processor(committed).getProposal(committed, 1)
+	require.NoError(t, err)
+	require.Len(t, proposal.Voters, 1)
+}
+
+func TestElasticProcessor_getProposalKeepsHeaviestVotersAboveTheIndexedLimit(t *testing.T) {
+	t.Parallel()
+
+	extra := 5
+	total := 10000 + extra
+
+	fixture := newProposalVotersFixture(t)
+	fixture.putProposal(t, 1, &kapps.ProposalData{})
+	for i := 0; i < total; i++ {
+		amount := int64(1000 + i)
+		if i < extra {
+			amount = 1
+		}
+		fixture.putVoter(t, 1, voterAddress(i), &kapps.ProposalData_VoteDetail{Amount: amount})
+	}
+	app := fixture.commit(t)
+
+	proposal, err := fixture.processor(app).getProposal(app, 1)
+	require.NoError(t, err)
+	require.Len(t, proposal.Voters, 10000)
+	for _, voter := range proposal.Voters {
+		require.Greater(t, voter.Amount, int64(1))
+	}
+}
+
+func TestCapProposalVotersIsStableWhenAmountsTie(t *testing.T) {
+	t.Parallel()
+
+	total := maxIndexedProposalVoters + 3
+	build := func() map[string]*kapps.ProposalData_VoteDetail {
+		voters := make(map[string]*kapps.ProposalData_VoteDetail, total)
+		for i := 0; i < total; i++ {
+			voters[hex.EncodeToString(voterAddress(i))] = &kapps.ProposalData_VoteDetail{Amount: 7}
+		}
+		return voters
+	}
+
+	first := capProposalVoters(build())
+	second := capProposalVoters(build())
+	require.Len(t, first, maxIndexedProposalVoters)
+	require.Equal(t, first, second)
+
+	for i := 0; i < maxIndexedProposalVoters; i++ {
+		require.Contains(t, first, hex.EncodeToString(voterAddress(i)))
+	}
+	for i := maxIndexedProposalVoters; i < total; i++ {
+		require.NotContains(t, first, hex.EncodeToString(voterAddress(i)))
+	}
 }

@@ -76,6 +76,19 @@ definitions:
           $ref: '#/definitions/api.Transaction'
         type: array
     type: object
+  api.EpochStartCheckpoint:
+    properties:
+      checkpoint:
+        type: string
+      epoch:
+        type: integer
+      hash:
+        type: string
+      nonce:
+        type: integer
+      prevHash:
+        type: string
+    type: object
   api.Events:
     properties:
       address:
@@ -297,6 +310,10 @@ definitions:
         type: integer
       fixAuditChangesV5:
         type: integer
+      fixAuditChangesV6:
+        type: integer
+      fixAuditChangesV7:
+        type: integer
       fixDelegationSameEpoch:
         type: integer
       fixMarketBuyOverflow:
@@ -387,11 +404,13 @@ definitions:
       rootHash:
         type: string
       timestamp:
-        $ref: '#/definitions/time.Duration'
+        format: int64
+        type: integer
       unfrozenBalance:
         type: integer
       updatedAt:
-        $ref: '#/definitions/time.Duration'
+        format: int64
+        type: integer
     type: object
   data.Event:
     properties:
@@ -430,7 +449,8 @@ definitions:
           $ref: '#/definitions/data.Event'
         type: array
       timestamp:
-        $ref: '#/definitions/time.Duration'
+        format: int64
+        type: integer
     type: object
   data.PermissionKey:
     properties:
@@ -541,7 +561,8 @@ definitions:
       status:
         type: string
       timestamp:
-        $ref: '#/definitions/time.Duration'
+        format: int64
+        type: integer
       version:
         type: integer
     type: object
@@ -1142,27 +1163,6 @@ definitions:
       ValidatorStatus:
         type: string
     type: object
-  time.Duration:
-    enum:
-    - -9223372036854775808
-    - 9223372036854775807
-    - 1
-    - 1000
-    - 1000000
-    - 1000000000
-    - 60000000000
-    - 3600000000000
-    format: int64
-    type: integer
-    x-enum-varnames:
-    - minDuration
-    - maxDuration
-    - Nanosecond
-    - Microsecond
-    - Millisecond
-    - Second
-    - Minute
-    - Hour
   transaction.BroadcastTXRequest:
     properties:
       tx:
@@ -1760,6 +1760,10 @@ paths:
           description: internal error
           schema:
             $ref: '#/definitions/shared.GenericAPIResponse'
+        "503":
+          description: request timed out
+          schema:
+            $ref: '#/definitions/shared.GenericAPIResponse'
       summary: returns the rewards available for a specific list of asset in an account
       tags:
       - Address
@@ -2023,6 +2027,41 @@ paths:
           schema:
             $ref: '#/definitions/shared.GenericAPIResponse'
       summary: returns the block info by nonce
+      tags:
+      - Block
+  /block/epoch-start/{epoch}:
+    get:
+      parameters:
+      - description: epoch
+        in: path
+        name: epoch
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: ok
+          schema:
+            allOf:
+            - $ref: '#/definitions/shared.GenericAPIResponse'
+            - properties:
+                data:
+                  properties:
+                    epochStart:
+                      $ref: '#/definitions/api.EpochStartCheckpoint'
+                  type: object
+              type: object
+        "400":
+          description: some error
+          schema:
+            $ref: '#/definitions/shared.GenericAPIResponse'
+        "500":
+          description: internal error
+          schema:
+            $ref: '#/definitions/shared.GenericAPIResponse'
+      summary: returns the header hashes of an epoch start block and of the previous
+        one, for --start-in-epoch-checkpoint
       tags:
       - Block
   /marketplace/{id}:
@@ -2400,6 +2439,10 @@ paths:
           description: bad address, missing account, or unavailable root
           schema:
             $ref: '#/definitions/shared.GenericAPIResponse'
+        "429":
+          description: too many historical proofs in flight
+          schema:
+            $ref: '#/definitions/shared.GenericAPIResponse'
         "500":
           description: internal error
           schema:
@@ -2436,6 +2479,10 @@ paths:
           description: bad request, missing account, or unavailable root
           schema:
             $ref: '#/definitions/shared.GenericAPIResponse'
+        "429":
+          description: too many historical proofs in flight
+          schema:
+            $ref: '#/definitions/shared.GenericAPIResponse'
         "500":
           description: internal error
           schema:
@@ -2468,6 +2515,10 @@ paths:
               type: object
         "400":
           description: bad request or unavailable root
+          schema:
+            $ref: '#/definitions/shared.GenericAPIResponse'
+        "429":
+          description: too many historical proofs in flight
           schema:
             $ref: '#/definitions/shared.GenericAPIResponse'
         "500":

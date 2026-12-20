@@ -101,6 +101,11 @@ func (sr *subslotBlock) doBlockJob() bool {
 		return false
 	}
 
+	if sr.BootStrapper().ReachedSyncUntil(header) {
+		log.Debug("created header reached the sync-until epoch, not proposing it", "epoch", header.GetEpoch())
+		return false
+	}
+
 	sentWithSuccess := sr.sendBlock(header)
 	if !sentWithSuccess {
 		return false
@@ -274,6 +279,12 @@ func (sr *subslotBlock) receivedBlockHeader(cnsDta *consensus.Message) bool {
 	}
 
 	if !sr.isHeaderSlotBoundToMessage(decodedHeader, cnsDta) {
+		return false
+	}
+
+	// a proposal is not final: leave it to the sync path, which stops the node once the block is
+	if sr.BootStrapper().ReachedSyncUntil(decodedHeader) {
+		log.Debug("received header reached the sync-until epoch, not processing it", "epoch", decodedHeader.GetEpoch())
 		return false
 	}
 

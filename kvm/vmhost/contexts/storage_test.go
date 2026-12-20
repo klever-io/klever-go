@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klever-io/klever-go/common"
 	"github.com/klever-io/klever-go/common/mock"
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/data/state"
@@ -478,6 +479,93 @@ func TestStorageContext_StorageProtection(t *testing.T) {
 	require.Len(t, storageCtx.GetStorageUpdates(address), 1)
 }
 
+func TestStorageContext_SetStorage_KeyLengthLimit(t *testing.T) {
+	t.Parallel()
+
+	address := []byte("account")
+	mockOutput := &contextmock.OutputContextMock{}
+	account := mockOutput.NewVMOutputAccount(address)
+	mockOutput.OutputAccountMock = account
+	mockOutput.OutputAccountIsNew = false
+
+	mockRuntime := &contextmock.RuntimeContextMock{}
+	mockMetering := &contextmock.MeteringContextMock{}
+	mockMetering.SetGasSchedule(config.MakeGasMapForTests())
+	mockMetering.BlockGasLimitMock = uint64(10_000_000)
+	mockMetering.GasLeftMock = 10_000_000
+
+	forkController := &mock.ForkControllerStub{}
+	host := &contextmock.VMHostMock{
+		OutputContext:         mockOutput,
+		MeteringContext:       mockMetering,
+		RuntimeContext:        mockRuntime,
+		ForkControllerContext: forkController,
+	}
+	bcHook := &contextmock.BlockchainHookStub{}
+
+	storageCtx, _ := NewStorageContext(host, bcHook, reservedTestPrefix)
+	storageCtx.SetAddress(address)
+
+	value := []byte("data")
+	keyAtLimit := bytes.Repeat([]byte("a"), common.MaxStorageKeyLength)
+	keyOverLimit := bytes.Repeat([]byte("b"), common.MaxStorageKeyLength+1)
+
+	storageStatus, err := storageCtx.SetStorage(keyOverLimit, value)
+	require.Nil(t, err)
+	require.Equal(t, vmhost.StorageAdded, storageStatus)
+	require.Len(t, storageCtx.GetStorageUpdates(address), 1)
+
+	forkController.FixAuditChangesV6Value = true
+
+	storageStatus, err = storageCtx.SetStorage(keyAtLimit, value)
+	require.Nil(t, err)
+	require.Equal(t, vmhost.StorageAdded, storageStatus)
+	require.Len(t, storageCtx.GetStorageUpdates(address), 2)
+
+	otherKeyOverLimit := bytes.Repeat([]byte("c"), common.MaxStorageKeyLength+1)
+	storageStatus, err = storageCtx.SetStorage(otherKeyOverLimit, value)
+	require.Equal(t, vmhost.StorageUnchanged, storageStatus)
+	require.True(t, errors.Is(err, vmhost.ErrStorageKeyTooLong))
+	rejectedUpdate, cached := storageCtx.GetStorageUpdates(address)[string(otherKeyOverLimit)]
+	require.False(t, cached && rejectedUpdate.Written)
+
+	storageStatus, err = storageCtx.SetStorage(keyOverLimit, value)
+	require.Nil(t, err)
+	require.Equal(t, vmhost.StorageUnchanged, storageStatus)
+
+	storageStatus, err = storageCtx.SetStorage(keyOverLimit, []byte("other"))
+	require.Equal(t, vmhost.StorageUnchanged, storageStatus)
+	require.True(t, errors.Is(err, vmhost.ErrStorageKeyTooLong))
+
+	storageStatus, err = storageCtx.SetStorage(keyOverLimit, []byte("d"))
+	require.Equal(t, vmhost.StorageUnchanged, storageStatus)
+	require.True(t, errors.Is(err, vmhost.ErrStorageKeyTooLong))
+	require.Equal(t, value, storageCtx.GetStorageUpdates(address)[string(keyOverLimit)].Data)
+
+	storageStatus, err = storageCtx.SetStorage(keyOverLimit, nil)
+	require.Nil(t, err)
+	require.Equal(t, vmhost.StorageDeleted, storageStatus)
+
+	timeLockKeyPrefix := string(storageCtx.GetVmProtectedPrefix(vmhost.TimeLockKeyPrefix))
+	userKeyAtLimit := common.MaxStorageKeyLength - len(timeLockKeyPrefix)
+	timeLockKeyAtLimit := vmhost.CustomStorageKey(timeLockKeyPrefix, bytes.Repeat([]byte("a"), userKeyAtLimit))
+	timeLockKeyBelowLimit := vmhost.CustomStorageKey(timeLockKeyPrefix, bytes.Repeat([]byte("b"), userKeyAtLimit-1))
+	timeLockKeyOverLimit := vmhost.CustomStorageKey(timeLockKeyPrefix, bytes.Repeat([]byte("c"), userKeyAtLimit+1))
+	require.Len(t, timeLockKeyAtLimit, common.MaxStorageKeyLength)
+
+	storageStatus, err = storageCtx.SetProtectedStorage(timeLockKeyBelowLimit, value)
+	require.Nil(t, err)
+	require.Equal(t, vmhost.StorageAdded, storageStatus)
+
+	storageStatus, err = storageCtx.SetProtectedStorage(timeLockKeyAtLimit, value)
+	require.Nil(t, err)
+	require.Equal(t, vmhost.StorageAdded, storageStatus)
+
+	storageStatus, err = storageCtx.SetProtectedStorage(timeLockKeyOverLimit, value)
+	require.Equal(t, vmhost.StorageUnchanged, storageStatus)
+	require.True(t, errors.Is(err, vmhost.ErrStorageKeyTooLong))
+}
+
 func TestStorageContext_GetStorageFromAddress(t *testing.T) {
 	t.Parallel()
 
@@ -621,4 +709,72 @@ func TestStorageContext_PopDiscardIfStackIsEmptyShouldNotPanic(t *testing.T) {
 	storageCtx.PopDiscard()
 
 	require.Equal(t, 0, len(storageCtx.stateStack))
+}
+
+func TestStorageContext_SetAddress_KeepsItsOwnCopy(t *testing.T) {
+	t.Parallel()
+
+	host := &contextmock.VMHostMock{}
+	storageCtx, _ := NewStorageContext(host, &contextmock.BlockchainHookStub{}, reservedTestPrefix)
+
+	t.Run("mutating the source leaves the address unchanged", func(t *testing.T) {
+		address := []byte("address")
+		storageCtx.SetAddress(address)
+		overwriteBytes(address)
+
+		require.Equal(t, []byte("address"), storageCtx.address)
+	})
+
+	t.Run("nil address stays nil", func(t *testing.T) {
+		storageCtx.SetAddress(nil)
+
+		require.Nil(t, storageCtx.address)
+	})
+
+	t.Run("empty address stays empty and not nil", func(t *testing.T) {
+		storageCtx.SetAddress([]byte{})
+
+		require.NotNil(t, storageCtx.address)
+		require.Empty(t, storageCtx.address)
+	})
+}
+
+func TestStorageContext_NestedWriteDoesNotReachTheStateStack(t *testing.T) {
+	t.Parallel()
+
+	address := []byte("account")
+	key := []byte("key")
+
+	mockMetering := &contextmock.MeteringContextMock{}
+	mockMetering.SetGasSchedule(config.MakeGasMapForTests())
+	mockMetering.BlockGasLimitMock = uint64(15000)
+	mockMetering.GasLeftMock = 20000
+
+	host := &contextmock.VMHostMock{
+		MeteringContext:       mockMetering,
+		RuntimeContext:        &contextmock.RuntimeContextMock{VMInput: &vmcommon.ContractCallInput{}},
+		ForkControllerContext: &mock.ForkControllerStub{},
+	}
+	outputCtx, _ := NewOutputContext(host)
+	host.OutputContext = outputCtx
+	storageCtx, _ := NewStorageContext(host, &contextmock.BlockchainHookStub{}, reservedTestPrefix)
+	storageCtx.SetAddress(address)
+
+	_, err := storageCtx.SetStorage(key, []byte("parent"))
+	require.NoError(t, err)
+	parentUpdate := storageCtx.GetStorageUpdates(address)[string(key)]
+
+	outputCtx.PushState()
+	_, err = storageCtx.SetStorage(key, []byte("child"))
+	require.NoError(t, err)
+
+	// The write replaces the shared entry instead of editing it.
+	require.Equal(t, []byte("parent"), parentUpdate.Data)
+	snapshotUpdate := outputCtx.stateStack[0].OutputAccounts[string(address)].StorageUpdates[string(key)]
+	require.Equal(t, []byte("parent"), snapshotUpdate.Data)
+
+	outputCtx.PopSetActiveState()
+	value, _, _, err := storageCtx.GetStorage(key)
+	require.NoError(t, err)
+	require.Equal(t, []byte("parent"), value)
 }

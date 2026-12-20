@@ -591,6 +591,7 @@ func TestEventsProcessor_SaveBlock_DispatchesAllEventsAndPreparesIndexer(t *test
 	require.NotNil(t, prepared)
 	require.NotEmpty(t, prepared.Txs)
 	require.NotNil(t, prepared.Altered)
+	require.NotEmpty(t, prepared.Accounts, "the dispatched account documents ride along so the indexer does not build them again")
 }
 
 // Regression: SaveBlock must not drain TransactionsPool.Txs — the work item
@@ -637,10 +638,10 @@ func TestEventsProcessor_SaveBlock_DoesNotMutatePool(t *testing.T) {
 	require.Len(t, pool.Txs, 2, "SaveBlock must not drain TransactionsPool.Txs — work item still reads it for ComputeSizeOfTxs")
 }
 
-// When ws is disabled and only the indexer is enabled, SaveBlock must NOT
-// prep on the commit goroutine — the worker re-preps via the fallback in
-// elasticProcessor.SaveTransactions, keeping commit-thread cost flat.
-func TestEventsProcessor_SaveBlock_IndexerOnlySkipsCommitThreadPrep(t *testing.T) {
+// When ws is disabled and only the indexer is enabled, eventsProcessor must not
+// prep itself: dataIndexer.SaveBlock preps through PrepareBlockData, still on the
+// commit goroutine, and only when the accounts index needs it.
+func TestEventsProcessor_SaveBlock_IndexerOnlyLeavesPrepToIndexer(t *testing.T) {
 	testQueue := saveAndRestoreEventQueue(t, false)
 
 	acc := createTestAccountStub()
@@ -680,7 +681,7 @@ func TestEventsProcessor_SaveBlock_IndexerOnlySkipsCommitThreadPrep(t *testing.T
 	default:
 	}
 
-	require.Nil(t, receivedPrepared, "Prepared must be nil when ws is disabled — worker re-preps on its own goroutine")
+	require.Nil(t, receivedPrepared, "Prepared must be nil when ws is disabled — the indexer preps through PrepareBlockData")
 }
 
 func TestEventsProcessor_SaveBlock_NoOpWhenNothingEnabled(t *testing.T) {
@@ -1407,3 +1408,50 @@ func BenchmarkEventsProcessor_SaveBlock_500tx_IndexerOnly(b *testing.B) {
 }
 func BenchmarkEventsProcessor_SaveBlock_50tx_Both(b *testing.B)  { benchSaveBlock(b, 50, true, true) }
 func BenchmarkEventsProcessor_SaveBlock_500tx_Both(b *testing.B) { benchSaveBlock(b, 500, true, true) }
+
+// TestDetachPreparedBlockData covers what the websocket path hands the indexer: its own
+// transaction structs. The hub marshals the prepared transactions on its own goroutines
+// while the indexer worker writes hasLogs, hasOperations, scAddresses and the status onto
+// the structs it was given, so the two must not share pointers.
+func TestDetachPreparedBlockData(t *testing.T) {
+	t.Parallel()
+
+	require.Nil(t, detachPreparedBlockData(nil), "a block without transactions has nothing to detach")
+
+	first := &data.Transaction{Hash: "aa", Sender: "s1"}
+	second := &data.Transaction{Hash: "bb", Sender: "s2"}
+	accounts := map[string]*data.AccountInfo{"s1": {Address: "s1"}}
+	kda := []*data.AccountKDA{{AccountAddress: "s1"}}
+	prepared := &data.PreparedBlockData{
+		Txs:         []*data.Transaction{first, second},
+		TxsMap:      map[string]*data.Transaction{"aa": first, "bb": second},
+		Altered:     &data.AlteredData{},
+		Accounts:    accounts,
+		AccountsKDA: kda,
+	}
+
+	detached := detachPreparedBlockData(prepared)
+
+	require.Len(t, detached.Txs, 2)
+	require.NotSame(t, first, detached.Txs[0], "the indexer must get its own struct")
+	require.NotSame(t, second, detached.Txs[1])
+	require.Same(t, detached.Txs[0], detached.TxsMap["aa"], "the map must point at the copies, not at the originals")
+	require.Same(t, detached.Txs[1], detached.TxsMap["bb"])
+	require.Same(t, prepared.Altered, detached.Altered, "altered data is read, not written, on the indexer path")
+	require.Equal(t, accounts, detached.Accounts, "the account snapshot resolved for the dispatch must reach the indexer")
+	require.Equal(t, kda, detached.AccountsKDA)
+
+	mapOnly := &data.Transaction{Hash: "cc", Sender: "s3"}
+	withMapOnly := detachPreparedBlockData(&data.PreparedBlockData{
+		Txs:    []*data.Transaction{first},
+		TxsMap: map[string]*data.Transaction{"aa": first, "cc": mapOnly},
+	})
+	require.NotSame(t, mapOnly, withMapOnly.TxsMap["cc"], "a transaction that exists only in the map must be copied too")
+	require.Equal(t, "s3", withMapOnly.TxsMap["cc"].Sender)
+
+	detached.Txs[0].SCAddresses = []string{"klv1contract"}
+	detached.Txs[0].HasLogs = true
+	require.Nil(t, first.SCAddresses, "a write on the indexer's copy must not reach the websocket's struct")
+	require.False(t, first.HasLogs)
+	require.Equal(t, "s1", detached.Txs[0].Sender, "the copy carries the prepared content")
+}

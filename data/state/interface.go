@@ -51,7 +51,7 @@ type UserAccountHandler interface {
 	SubFromBalance(value int64, assetID []byte, cdd bool, userKDA ...*kapps.UserKDA) error
 	SubFromBalanceWithNonce(value int64, assetID []byte, nonce []byte, cdd bool, userKDAopts ...*kapps.UserKDA) error
 	AddInternalKDA(assetID []byte, internalID []byte, data []byte) error
-	SubInternalKDA(assetID []byte, internalID []byte) ([]byte, error)
+	SubInternalKDA(assetID []byte, internalID []byte, forks core.ForkController) ([]byte, error)
 	AddToAllowance(value int64) error
 	GetBalance(assetID []byte, cdd bool) int64
 	GetBalanceWithNonce(assetID []byte, nonce []byte, cdd bool) int64
@@ -101,7 +101,7 @@ type KAppAccountHandler interface {
 	SetDataTrie(trie data.Trie)
 	DataTrie() data.Trie
 	DataTrieTracker() DataTrieTracker
-	GetStorage(key []byte) []byte
+	GetStorageWithError(key []byte) ([]byte, error)
 	SetStorage(key []byte, value []byte) error
 	AccountHandler
 }
@@ -147,6 +147,7 @@ type AccountsAdapter interface {
 	GetNumCheckpoints() uint32
 
 	RecreateTrie(rootHash []byte) error
+	IsRootHashAvailable(rootHash []byte) bool
 	PruneTrie(rootHash []byte, identifier data.TriePruningIdentifier)
 	CancelPrune(rootHash []byte, identifier data.TriePruningIdentifier)
 	SnapshotState(rootHash []byte, ctx context.Context)
@@ -262,6 +263,9 @@ type PeerAccountHandler interface {
 	SetConsecutiveProposerMisses(uint322 uint32)
 	AddToAccumulatedFees(value int64)
 	ResetAtNewEpoch()
+	// ClearEpochAccounting drops this epoch's fees and counters without folding
+	// them into the lifetime totals. ResetAtNewEpoch is the epoch boundary and does fold them in.
+	ClearEpochAccounting()
 	CopyFrom(old PeerAccountHandler) error
 	AccountHandler
 }
@@ -272,6 +276,10 @@ type AccountsCacher interface {
 	GetExistingKapp(address []byte) (KAppAccountHandler, error)
 	GetExistingPeer(address []byte) (PeerAccountHandler, error)
 	LoadUser(address []byte) (UserAccountHandler, error)
+	// CreatedUsers counts the user accounts LoadUser has created since the last ResetAll or SaveAll:
+	// accounts it loaded on a cache miss that the accounts state did not hold. Each is saved by
+	// SaveAll like any loaded account, so it is an account the transaction creates.
+	CreatedUsers() uint64
 	LoadKApp(address []byte) (KAppAccountHandler, error)
 	LoadKAppUncached(address []byte) (KAppAccountHandler, error)
 	LoadPeer(address []byte) (PeerAccountHandler, error)
@@ -285,6 +293,9 @@ type AccountsCacher interface {
 	/// Deprecated Update account has no effect now, only save account data prior AccountsCacher fork for backward compatibility
 	UpdatePeer(account AccountHandler) error
 	GetCode(codeHash []byte) []byte
+	// RemoveCode is the pre-FixAuditChangesV6 contract code removal, kept for replay. It
+	// decrements the shared code entry eagerly and is not idempotent: do not call it once
+	// the fork is active; clear the account's code and let the account save adjust it.
 	RemoveCode(address []byte) error
 	IsInterfaceNil() bool
 }

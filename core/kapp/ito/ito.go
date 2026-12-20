@@ -10,6 +10,7 @@ import (
 	"strconv"
 
 	"github.com/klever-io/klever-go/common"
+	"github.com/klever-io/klever-go/common/types"
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/core/kapp"
 	"github.com/klever-io/klever-go/core/process"
@@ -219,6 +220,12 @@ func (i *itoKapp) Buy(sender []byte, tc *transaction.BuyContract) (transaction.T
 		return status, err
 	}
 
+	// the payment currency's pause and transfer restriction apply as in a direct transfer
+	paymentCurrency, status, err := i.loadPaymentCurrency(ctx, currencyID)
+	if err != nil {
+		return status, err
+	}
+
 	if asset.Royalties == nil {
 		asset.Royalties = &kapps.RoyaltiesData{}
 	}
@@ -241,7 +248,12 @@ func (i *itoKapp) Buy(sender []byte, tc *transaction.BuyContract) (transaction.T
 	itoOwnerAmount := valueInt - royaltiesPercentAmount
 
 	//Compute ITO Percent Royalties
-	status, err = i.ComputeITOPercentBuyRoyalties(ctx, asset, ownerAcc, currencyID, valueInt, royaltiesPercentAmount)
+	status, err = i.ComputeITOPercentBuyRoyalties(ctx, asset, ownerAcc, currencyID, valueInt, royaltiesPercentAmount, paymentCurrency)
+	if err != nil {
+		return status, err
+	}
+
+	status, err = checkPaymentDestination(ctx, paymentCurrency, sender, ito.GetReceiverAddress(), itoOwnerAmount)
 	if err != nil {
 		return status, err
 	}
@@ -315,6 +327,13 @@ func (i *itoKapp) ValidateBuyContract(ctx kapp.KappContext, sender []byte, asset
 	if err != nil {
 		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldAssetNotFound, err.Error())
 		return nil, nil, nil, transaction.Transaction_KAPPError, err
+	}
+
+	// a paused asset cannot be minted to a buyer (see the KDA Mint); refused here, before the whitelist
+	// limit, the ITO minted amount or the payment are touched
+	if i.forkController.FixAuditChangesV6() && asset.GetAttributes().GetIsPaused() {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldAssetPaused, process.ErrAssetIsPaused.Error())
+		return nil, nil, nil, transaction.Transaction_AssetPaused, process.ErrAssetIsPaused
 	}
 
 	if !i.ValidAssetType(asset.AssetType) {
@@ -412,15 +431,17 @@ func (i *itoKapp) ComputeBuyITOWhitelist(ctx kapp.KappContext, sender []byte, it
 	return transaction.Transaction_Ok, nil
 }
 
-func (i *itoKapp) ComputeITOPercentBuyRoyalties(ctx kapp.KappContext, asset *kapps.KDAData, ownerAcc state.UserAccountHandler, currencyID []byte, valueInt int64, royaltiesPercentAmount int64) (transaction.Transaction_TXResultCode, error) {
+func (i *itoKapp) ComputeITOPercentBuyRoyalties(ctx kapp.KappContext, asset *kapps.KDAData, ownerAcc state.UserAccountHandler, currencyID []byte, valueInt int64, royaltiesPercentAmount int64, paymentCurrency *kapps.KDAData) (transaction.Transaction_TXResultCode, error) {
 	if royaltiesPercentAmount <= 0 {
 		return transaction.Transaction_Ok, nil
 	}
 
 	royaltiesITOPercentageToPay := royaltiesPercentAmount
-	for key, value := range asset.Royalties.SplitRoyalties {
+	// Split payouts become ordered back transfers visible to a calling contract.
+	for _, key := range types.OrderedKeys(asset.Royalties.SplitRoyalties, i.forkController.FixAuditChangesV6()) {
+		value := asset.Royalties.SplitRoyalties[key]
 		status, err := i.computeSplitRoyalties(ctx, key, currencyID, ownerAcc,
-			royaltiesPercentAmount, int64(value.PercentITOPercentage), &royaltiesITOPercentageToPay)
+			royaltiesPercentAmount, int64(value.PercentITOPercentage), &royaltiesITOPercentageToPay, paymentCurrency)
 		if err != nil {
 			return status, err
 		}
@@ -430,17 +451,25 @@ func (i *itoKapp) ComputeITOPercentBuyRoyalties(ctx kapp.KappContext, asset *kap
 		return transaction.Transaction_Ok, nil
 	}
 
+	// A receiver without an account used to fail the buy. Under FixAuditChangesV6 it is created
+	// like the fixed-royalty receiver and every other payee; before the fork the legacy loads
+	// are kept as they were.
 	var kdaOwner state.UserAccountHandler
 	var err error
-
-	switch i.forkController.KdaFpr() {
-	case true:
+	if i.forkController.FixAuditChangesV6() {
+		kdaOwner, err = i.LoadUserAccount(asset.Royalties.Address)
+	} else if i.forkController.KdaFpr() {
 		kdaOwner, err = i.GetExistingUserAccount(asset.Royalties.Address)
-	default:
+	} else {
 		kdaOwner, err = i.GetExistingUserAccount(asset.OwnerAddress)
 	}
 	if err != nil {
 		return transaction.Transaction_LoadAccountError, err
+	}
+
+	status, err := checkPaymentDestination(ctx, paymentCurrency, ownerAcc.AddressBytes(), kdaOwner.AddressBytes(), royaltiesITOPercentageToPay)
+	if err != nil {
+		return status, err
 	}
 
 	err = kdaOwner.AddToBalance(royaltiesITOPercentageToPay, currencyID, i.forkController.EnableSmartContracts())
@@ -488,9 +517,11 @@ func (i *itoKapp) ComputeITOFixedBuyRoyalties(ctx kapp.KappContext, asset *kapps
 	}
 
 	royaltiesITOFixedToPay := asset.Royalties.ITOFixed
-	for key, value := range asset.Royalties.SplitRoyalties {
+	// KLV-only payouts no contract can tell apart, so sorting changes receipt order only and needs no fork gate.
+	for _, key := range types.OrderedKeys(asset.Royalties.SplitRoyalties, true) {
+		value := asset.Royalties.SplitRoyalties[key]
 		status, err := i.computeSplitRoyalties(ctx, key, kdautils.KLVIdentifier, ownerAcc,
-			asset.Royalties.ITOFixed, int64(value.PercentITOFixed), &royaltiesITOFixedToPay)
+			asset.Royalties.ITOFixed, int64(value.PercentITOFixed), &royaltiesITOFixedToPay, nil)
 		if err != nil {
 			return status, err
 		}
@@ -530,7 +561,7 @@ func (i *itoKapp) ComputeITOFixedBuyRoyalties(ctx kapp.KappContext, asset *kapps
 	return transaction.Transaction_Ok, nil
 }
 
-func (i *itoKapp) computeSplitRoyalties(ctx kapp.KappContext, address string, assetID []byte, acntSrc state.UserAccountHandler, value int64, percentage int64, royaltiesToPay *int64) (transaction.Transaction_TXResultCode, error) {
+func (i *itoKapp) computeSplitRoyalties(ctx kapp.KappContext, address string, assetID []byte, acntSrc state.UserAccountHandler, value int64, percentage int64, royaltiesToPay *int64, paymentCurrency *kapps.KDAData) (transaction.Transaction_TXResultCode, error) {
 	decodedAddress, err := hex.DecodeString(address)
 	if err != nil {
 		return transaction.Transaction_LoadAccountError, err
@@ -559,6 +590,11 @@ func (i *itoKapp) computeSplitRoyalties(ctx kapp.KappContext, address string, as
 	}
 	*royaltiesToPay -= splitToPay
 
+	status, err := checkPaymentDestination(ctx, paymentCurrency, acntSrc.AddressBytes(), decodedAddress, splitToPay)
+	if err != nil {
+		return status, err
+	}
+
 	err = splitRoyalty.AddToBalance(splitToPay, assetID, i.forkController.EnableSmartContracts())
 	if err != nil {
 		return transaction.Transaction_BalanceError, err
@@ -582,6 +618,44 @@ func (i *itoKapp) computeSplitRoyalties(ctx kapp.KappContext, address string, as
 	))
 
 	return transaction.Transaction_Ok, nil
+}
+
+// loadPaymentCurrency returns the payment currency under FixAuditChangesV6, refusing the buy while it is
+// paused, and nil before the fork. From FixAuditChangesV7 it also refuses a currency that is not KLV or a
+// fungible asset, for packs priced before the fork (see checkPackCurrency).
+func (i *itoKapp) loadPaymentCurrency(ctx kapp.KappContext, currencyID []byte) (*kapps.KDAData, transaction.Transaction_TXResultCode, error) {
+	if !i.forkController.FixAuditChangesV6() {
+		return nil, transaction.Transaction_Ok, nil
+	}
+
+	_, currency, err := i.KAppController.GetKDAKApp().GetKDA(currencyID)
+	if err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldAssetNotFound, err.Error())
+		return nil, transaction.Transaction_KAPPError, err
+	}
+
+	if code, err := i.checkPackCurrency(ctx, currency); err != nil {
+		return nil, code, err
+	}
+
+	if currency.GetAttributes().GetIsPaused() {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldAssetPaused, process.ErrAssetIsPaused.Error())
+		return nil, transaction.Transaction_AssetPaused, process.ErrAssetIsPaused
+	}
+
+	return currency, transaction.Transaction_Ok, nil
+}
+
+// checkPaymentDestination refuses paying amount to destination when a direct transfer from the buyer would be
+// refused. A nil currency (before FixAuditChangesV6) or an amount of zero is never refused. A refusal fails
+// the transaction, which undoes any destination already paid.
+func checkPaymentDestination(ctx kapp.KappContext, currency *kapps.KDAData, buyer []byte, destination []byte, amount int64) (transaction.Transaction_TXResultCode, error) {
+	if currency == nil || amount <= 0 || currency.IsTransferAllowed(buyer, destination) {
+		return transaction.Transaction_Ok, nil
+	}
+
+	ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldTransferNotAllowed, process.ErrKDATransferNotAllowed.Error())
+	return transaction.Transaction_KDATransferNotAllowed, process.ErrKDATransferNotAllowed
 }
 
 func (i *itoKapp) BuyITOMint(ctx kapp.KappContext, itoKapp state.KAppAccountHandler, ito *kapps.ITOData, assetID []byte, sender []byte, tc *transaction.BuyContract) (transaction.Transaction_TXResultCode, error) {
@@ -622,7 +696,7 @@ func (i *itoKapp) Config(sender []byte, tc *transaction.ConfigITOContract) (tran
 		return transaction.Transaction_AssetTypeInvalid, common.ErrInvalidValue
 	}
 
-	if !bytes.Equal(asset.OwnerAddress, sender) && !bytes.Equal(asset.AdminAddress, sender) {
+	if !asset.IsOwnerOrAdmin(sender) {
 		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidPermission, common.ErrAccNotOwner.Error())
 		return transaction.Transaction_AccountNotOwner, common.ErrAccNotOwner
 	}
@@ -790,7 +864,9 @@ func (i *itoKapp) Config(sender []byte, tc *transaction.ConfigITOContract) (tran
 			return transaction.Transaction_ParameterInvalid, common.ErrInvalidValue
 		}
 
-		for key, packInfo := range tc.GetPackInfo() {
+		packs := tc.GetPackInfo()
+		for _, key := range types.OrderedKeys(packs, i.forkController.FixAuditChangesV7()) {
+			packInfo := packs[key]
 			if len(packInfo.GetPacks()) > core.MaxPackItems {
 				return transaction.Transaction_ParameterInvalid, common.ErrInvalidValue
 			}
@@ -801,19 +877,14 @@ func (i *itoKapp) Config(sender []byte, tc *transaction.ConfigITOContract) (tran
 			}
 
 			//validate if provided pack asset exists
-			_, _, err := i.KAppController.GetKDAKApp().GetKDA([]byte(key))
+			code, err := i.loadPackCurrency(ctx, key, false)
 			if err != nil {
-				return transaction.Transaction_KAPPError, err
+				return code, err
 			}
 
 			newPacks := make([]*kapps.Pack, len(packInfo.Packs))
 			for index, pack := range packInfo.Packs {
-				invalidPrice := pack.Price < 0
-				if !i.forkController.KdaFpr() {
-					invalidPrice = pack.Price <= 0
-				}
-
-				if pack.Amount <= 0 || invalidPrice {
+				if pack.Amount <= 0 || i.isInvalidPackPrice(pack.Price) {
 					return transaction.Transaction_ParameterInvalid, common.ErrInvalidValue
 				}
 
@@ -839,7 +910,10 @@ func (i *itoKapp) Config(sender []byte, tc *transaction.ConfigITOContract) (tran
 		}
 
 		whitelistData := make(map[string]*kapps.WhitelistData)
-		for hexKey, value := range tc.GetWhitelistInfo() {
+		// From FixAuditChangesV7 the entries are checked in key order, so the first refusal is the same on every node.
+		whitelistInfo := tc.GetWhitelistInfo()
+		for _, hexKey := range types.OrderedKeys(whitelistInfo, i.forkController.FixAuditChangesV7()) {
+			value := whitelistInfo[hexKey]
 			decodedAddress, err := hex.DecodeString(hexKey)
 			if err != nil {
 				return transaction.Transaction_AccountError, process.ErrInvalidWhitelistAddr
@@ -1046,10 +1120,9 @@ func (i *itoKapp) processPackData(ctx kapp.KappContext, key string, packData *tr
 	}
 
 	// validate if provided pack asset exists
-	_, _, err := i.KAppController.GetKDAKApp().GetKDA([]byte(key))
+	code, err := i.loadPackCurrency(ctx, key, true)
 	if err != nil {
-		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldAssetNotFound, err.Error())
-		return nil, transaction.Transaction_KAPPError, err
+		return nil, code, err
 	}
 
 	newPacks := make([]*kapps.Pack, len(packData.Packs))
@@ -1070,6 +1143,44 @@ func (i *itoKapp) processPackData(ctx kapp.KappContext, key string, packData *tr
 	})
 
 	return &kapps.PackData{Packs: newPacks}, transaction.Transaction_Ok, nil
+}
+
+// isInvalidPackPrice reports whether ConfigITO or the SetITOPrices trigger must reject a
+// pack price. KdaFpr relaxed both paths to accept a zero price, which SetPrices never
+// did; FixAuditChangesV6 rejects it again so all three paths agree.
+func (i *itoKapp) isInvalidPackPrice(price int64) bool {
+	if !i.forkController.KdaFpr() || i.forkController.FixAuditChangesV6() {
+		return price <= 0
+	}
+
+	return price < 0
+}
+
+// loadPackCurrency refuses a pack priced in a currency that does not exist, and from
+// FixAuditChangesV7 one that is not KLV or a fungible asset (see checkPackCurrency). SetPrices
+// and the SetITOPrices trigger add a receipt for a missing currency; ConfigITO never has.
+func (i *itoKapp) loadPackCurrency(ctx kapp.KappContext, key string, receiptIfMissing bool) (transaction.Transaction_TXResultCode, error) {
+	_, currency, err := i.KAppController.GetKDAKApp().GetKDA([]byte(key))
+	if err != nil {
+		if receiptIfMissing {
+			ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldAssetNotFound, err.Error())
+		}
+		return transaction.Transaction_KAPPError, err
+	}
+
+	return i.checkPackCurrency(ctx, currency)
+}
+
+// checkPackCurrency refuses, from FixAuditChangesV7, a pack currency that is not KLV or a
+// fungible asset. GetKDA also finds an NFT or SFT collection, whose bare key holds no balance,
+// so a pack priced in one could never be paid (KLC-2876).
+func (i *itoKapp) checkPackCurrency(ctx kapp.KappContext, currency *kapps.KDAData) (transaction.Transaction_TXResultCode, error) {
+	if !i.forkController.FixAuditChangesV7() || currency.GetAssetType() == kapps.KDAData_Fungible {
+		return transaction.Transaction_Ok, nil
+	}
+
+	ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidAssetType, common.ErrAssetTypeInvalid.Error())
+	return transaction.Transaction_AssetTypeInvalid, common.ErrAssetTypeInvalid
 }
 
 func (i *itoKapp) SetPrices(sender []byte, tc *transaction.SetITOPricesContract) (transaction.Transaction_TXResultCode, error) {
@@ -1102,9 +1213,10 @@ func (i *itoKapp) SetPrices(sender []byte, tc *transaction.SetITOPricesContract)
 		return transaction.Transaction_ITOKAPPError, err
 	}
 
-	newPackData := make(map[string]*kapps.PackData, len(tc.GetPackInfo()))
-	for key, packData := range tc.GetPackInfo() {
-		processedPack, code, err := i.processPackData(ctx, key, packData)
+	packs := tc.GetPackInfo()
+	newPackData := make(map[string]*kapps.PackData, len(packs))
+	for _, key := range types.OrderedKeys(packs, i.forkController.FixAuditChangesV7()) {
+		processedPack, code, err := i.processPackData(ctx, key, packs[key])
 		if err != nil {
 			return code, err
 		}
@@ -1159,9 +1271,11 @@ func (i *itoKapp) SetITOPrices(triggerContract *transaction.ITOTriggerContract, 
 		return transaction.Transaction_AccountError, common.ErrInvalidValue
 	}
 
-	newPackData := make(map[string]*kapps.PackData, len(triggerContract.GetPackInfo()))
+	packs := triggerContract.GetPackInfo()
+	newPackData := make(map[string]*kapps.PackData, len(packs))
 
-	for key, packData := range triggerContract.GetPackInfo() {
+	for _, key := range types.OrderedKeys(packs, i.forkController.FixAuditChangesV7()) {
+		packData := packs[key]
 		if len(packData.GetPacks()) > core.MaxPackItems {
 			ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldITOConfigError, common.ErrInvalidValue.Error())
 			return transaction.Transaction_ParameterInvalid, common.ErrInvalidValue
@@ -1174,33 +1288,15 @@ func (i *itoKapp) SetITOPrices(triggerContract *transaction.ITOTriggerContract, 
 		}
 
 		//validate if provided pack asset exists
-		_, _, err := i.KAppController.GetKDAKApp().GetKDA([]byte(key))
+		code, err := i.loadPackCurrency(ctx, key, true)
 		if err != nil {
-			ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldAssetNotFound, err.Error())
-			return transaction.Transaction_KAPPError, err
+			return code, err
 		}
 
-		newPacks := make([]*kapps.Pack, len(packData.Packs))
-		for index, pack := range packData.Packs {
-			invalidPrice := pack.Price < 0
-			if !i.forkController.KdaFpr() {
-				invalidPrice = pack.Price <= 0
-			}
-
-			if pack.Amount <= 0 || invalidPrice || (ito.MaxAmount > 0 && pack.Amount > ito.MaxAmount) {
-				ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidPrice, common.ErrInvalidValue.Error())
-				return transaction.Transaction_ParameterInvalid, common.ErrInvalidValue
-			}
-
-			newPacks[index] = &kapps.Pack{
-				Amount: pack.Amount,
-				Price:  pack.Price,
-			}
+		newPacks, code, err := i.triggerPacks(ctx, ito, packData)
+		if err != nil {
+			return code, err
 		}
-
-		sort.SliceStable(newPacks, func(i, j int) bool {
-			return newPacks[i].Amount < newPacks[j].Amount
-		})
 
 		newPackData[key] = &kapps.PackData{Packs: newPacks}
 	}
@@ -1210,10 +1306,32 @@ func (i *itoKapp) SetITOPrices(triggerContract *transaction.ITOTriggerContract, 
 	return transaction.Transaction_Ok, nil
 }
 
+// triggerPacks validates the packs of one SetITOPrices trigger currency and returns them sorted by amount.
+func (i *itoKapp) triggerPacks(ctx kapp.KappContext, ito *kapps.ITOData, packData *transaction.PackInfo) ([]*kapps.Pack, transaction.Transaction_TXResultCode, error) {
+	newPacks := make([]*kapps.Pack, len(packData.Packs))
+	for index, pack := range packData.Packs {
+		if pack.Amount <= 0 || i.isInvalidPackPrice(pack.Price) || (ito.MaxAmount > 0 && pack.Amount > ito.MaxAmount) {
+			ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidPrice, common.ErrInvalidValue.Error())
+			return nil, transaction.Transaction_ParameterInvalid, common.ErrInvalidValue
+		}
+
+		newPacks[index] = &kapps.Pack{
+			Amount: pack.Amount,
+			Price:  pack.Price,
+		}
+	}
+
+	sort.SliceStable(newPacks, func(i, j int) bool {
+		return newPacks[i].Amount < newPacks[j].Amount
+	})
+
+	return newPacks, transaction.Transaction_Ok, nil
+}
+
 func (i *itoKapp) UpdateStatus(triggerContract *transaction.ITOTriggerContract, kdaKapp state.KAppAccountHandler, ito *kapps.ITOData, asset *kapps.KDAData, sender []byte) (transaction.Transaction_TXResultCode, error) {
 	ctx := i.KAppController.GetCurrentKAppContext()
 
-	if !bytes.Equal(asset.OwnerAddress, sender) && !bytes.Equal(asset.AdminAddress, sender) {
+	if !asset.IsOwnerOrAdmin(sender) {
 		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidPermission, common.ErrAccNotOwner.Error())
 		return transaction.Transaction_AccountNotOwner, common.ErrAccNotOwner
 	}
@@ -1266,7 +1384,7 @@ func (i *itoKapp) UpdateStatus(triggerContract *transaction.ITOTriggerContract, 
 func (i *itoKapp) UpdateReceiverAddress(triggerContract *transaction.ITOTriggerContract, ito *kapps.ITOData, asset *kapps.KDAData, sender []byte) (transaction.Transaction_TXResultCode, error) {
 	ctx := i.KAppController.GetCurrentKAppContext()
 
-	if !bytes.Equal(asset.OwnerAddress, sender) && !bytes.Equal(asset.AdminAddress, sender) {
+	if !asset.IsOwnerOrAdmin(sender) {
 		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidPermission, common.ErrAccNotOwner.Error())
 		return transaction.Transaction_AccountNotOwner, common.ErrAccNotOwner
 	}
@@ -1284,7 +1402,7 @@ func (i *itoKapp) UpdateReceiverAddress(triggerContract *transaction.ITOTriggerC
 func (i *itoKapp) UpdateMaxAmount(triggerContract *transaction.ITOTriggerContract, ito *kapps.ITOData, asset *kapps.KDAData, sender []byte) (transaction.Transaction_TXResultCode, error) {
 	ctx := i.KAppController.GetCurrentKAppContext()
 
-	if !bytes.Equal(asset.OwnerAddress, sender) && !bytes.Equal(asset.AdminAddress, sender) {
+	if !asset.IsOwnerOrAdmin(sender) {
 		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidPermission, common.ErrAccNotOwner.Error())
 		return transaction.Transaction_AccountNotOwner, common.ErrAccNotOwner
 	}
@@ -1307,7 +1425,7 @@ func (i *itoKapp) UpdateMaxAmount(triggerContract *transaction.ITOTriggerContrac
 func (i *itoKapp) UpdateDefaultLimitPerAddress(triggerContract *transaction.ITOTriggerContract, ito *kapps.ITOData, asset *kapps.KDAData, sender []byte) (transaction.Transaction_TXResultCode, error) {
 	ctx := i.KAppController.GetCurrentKAppContext()
 
-	if !bytes.Equal(asset.OwnerAddress, sender) && !bytes.Equal(asset.AdminAddress, sender) {
+	if !asset.IsOwnerOrAdmin(sender) {
 		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidPermission, common.ErrAccNotOwner.Error())
 		return transaction.Transaction_AccountNotOwner, common.ErrAccNotOwner
 	}
@@ -1325,7 +1443,7 @@ func (i *itoKapp) UpdateDefaultLimitPerAddress(triggerContract *transaction.ITOT
 func (i *itoKapp) UpdateTimes(triggerContract *transaction.ITOTriggerContract, ito *kapps.ITOData, asset *kapps.KDAData, sender []byte) (transaction.Transaction_TXResultCode, error) {
 	ctx := i.KAppController.GetCurrentKAppContext()
 
-	if !bytes.Equal(asset.OwnerAddress, sender) && !bytes.Equal(asset.AdminAddress, sender) {
+	if !asset.IsOwnerOrAdmin(sender) {
 		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidPermission, common.ErrAccNotOwner.Error())
 		return transaction.Transaction_AccountNotOwner, common.ErrAccNotOwner
 	}
@@ -1346,7 +1464,7 @@ func (i *itoKapp) UpdateTimes(triggerContract *transaction.ITOTriggerContract, i
 func (i *itoKapp) AddToWhitelist(triggerContract *transaction.ITOTriggerContract, ito *kapps.ITOData, asset *kapps.KDAData, sender []byte, whitelistData map[string]*kapps.WhitelistData) (transaction.Transaction_TXResultCode, error) {
 	ctx := i.KAppController.GetCurrentKAppContext()
 
-	if !bytes.Equal(asset.OwnerAddress, sender) && !bytes.Equal(asset.AdminAddress, sender) {
+	if !asset.IsOwnerOrAdmin(sender) {
 		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidPermission, common.ErrAccNotOwner.Error())
 		return transaction.Transaction_AccountNotOwner, common.ErrAccNotOwner
 	}
@@ -1358,7 +1476,10 @@ func (i *itoKapp) AddToWhitelist(triggerContract *transaction.ITOTriggerContract
 
 	newWhitelistAdditions := int32(0)
 
-	for hexKey, value := range triggerContract.GetWhitelistInfo() {
+	// From FixAuditChangesV7 the entries are checked in key order, as in Config, so the first refusal is the same on every node.
+	whitelistInfo := triggerContract.GetWhitelistInfo()
+	for _, hexKey := range types.OrderedKeys(whitelistInfo, i.forkController.FixAuditChangesV7()) {
+		value := whitelistInfo[hexKey]
 		decodedAddress, err := hex.DecodeString(hexKey)
 		if err != nil {
 			return transaction.Transaction_AccountError, process.ErrInvalidWhitelistAddr
@@ -1391,7 +1512,7 @@ func (i *itoKapp) AddToWhitelist(triggerContract *transaction.ITOTriggerContract
 func (i *itoKapp) RemoveFromWhitelist(triggerContract *transaction.ITOTriggerContract, ito *kapps.ITOData, asset *kapps.KDAData, sender []byte, whitelistData map[string]*kapps.WhitelistData) (transaction.Transaction_TXResultCode, error) {
 	ctx := i.KAppController.GetCurrentKAppContext()
 
-	if !bytes.Equal(asset.OwnerAddress, sender) && !bytes.Equal(asset.AdminAddress, sender) {
+	if !asset.IsOwnerOrAdmin(sender) {
 		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidPermission, common.ErrAccNotOwner.Error())
 		return transaction.Transaction_AccountNotOwner, common.ErrAccNotOwner
 	}
@@ -1436,7 +1557,7 @@ func (i *itoKapp) RemoveFromWhitelist(triggerContract *transaction.ITOTriggerCon
 func (i *itoKapp) UpdateWhitelistTimes(triggerContract *transaction.ITOTriggerContract, ito *kapps.ITOData, asset *kapps.KDAData, sender []byte) (transaction.Transaction_TXResultCode, error) {
 	ctx := i.KAppController.GetCurrentKAppContext()
 
-	if !bytes.Equal(asset.OwnerAddress, sender) && !bytes.Equal(asset.AdminAddress, sender) {
+	if !asset.IsOwnerOrAdmin(sender) {
 		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidPermission, common.ErrAccNotOwner.Error())
 		return transaction.Transaction_AccountNotOwner, common.ErrAccNotOwner
 	}
@@ -1457,7 +1578,7 @@ func (i *itoKapp) UpdateWhitelistTimes(triggerContract *transaction.ITOTriggerCo
 func (i *itoKapp) UpdateWhitelistStatus(triggerContract *transaction.ITOTriggerContract, ito *kapps.ITOData, asset *kapps.KDAData, sender []byte) (transaction.Transaction_TXResultCode, error) {
 	ctx := i.KAppController.GetCurrentKAppContext()
 
-	if !bytes.Equal(asset.OwnerAddress, sender) && !bytes.Equal(asset.AdminAddress, sender) {
+	if !asset.IsOwnerOrAdmin(sender) {
 		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidPermission, common.ErrAccNotOwner.Error())
 		return transaction.Transaction_AccountNotOwner, common.ErrAccNotOwner
 	}

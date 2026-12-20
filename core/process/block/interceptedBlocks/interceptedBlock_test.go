@@ -1,6 +1,7 @@
 package interceptedBlocks_test
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"testing"
@@ -29,6 +30,7 @@ import (
 	"github.com/klever-io/klever-go/tools/check"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 var testMarshalizer = &mock.MarshalizerMock{}
@@ -57,7 +59,7 @@ func createDefaultBlockArgument() *interceptedBlocks.ArgInterceptedBlock {
 }
 
 func createMockBlock() *block.Block {
-	return &block.Block{
+	blk := &block.Block{
 		Header: &block.BlockHeader{
 			Slot:            hdrSlot,
 			Nonce:           hdrNonce,
@@ -67,14 +69,39 @@ func createMockBlock() *block.Block {
 			RandSeed:        []byte("rand seed"),
 			ChainID:         []byte("chain ID"),
 			SoftwareVersion: []byte("version"),
+			TxCount:         2,
 		},
 		PubKeysBitmap: []byte{1},
 		Signature:     []byte("signature"),
 		TxHashes: [][]byte{
-			[]byte("hash1"),
-			[]byte("hash2"),
+			testHasher.Compute("hash1"),
+			testHasher.Compute("hash2"),
 		},
+		TxResults: []uint32{0, 0},
 	}
+	_ = blk.UpdateTxRootHash(testHasher)
+
+	return blk
+}
+
+func createInterceptedBlock(t *testing.T, blk *block.Block, arg *interceptedBlocks.ArgInterceptedBlock) *interceptedBlocks.InterceptedBlock {
+	t.Helper()
+
+	buff, err := testMarshalizer.Marshal(blk)
+	require.NoError(t, err)
+	arg.BlockBuff = buff
+
+	inBlk, err := interceptedBlocks.NewInterceptedBlock(arg)
+	require.NoError(t, err)
+
+	return inBlk
+}
+
+func assertBodyNotMatchingHeader(t *testing.T, err error, expected error) {
+	t.Helper()
+
+	assert.ErrorIs(t, err, process.ErrBlockBodyNotMatchingHeader)
+	assert.ErrorIs(t, err, expected)
 }
 
 func createMockKeyGen() crypto.KeyGenerator {
@@ -150,20 +177,229 @@ func TestInterceptedBlock_CheckValidityNilPubKeyBitmapShouldErr(t *testing.T) {
 	assert.Equal(t, process.ErrNilPubKeysBitmap, err)
 }
 
-func TestInterceptedBlock_ContainsNilHashShouldErr(t *testing.T) {
+func TestInterceptedBlock_TxHashWithWrongLengthShouldErr(t *testing.T) {
+	t.Parallel()
+
+	for _, length := range []int{0, testHasher.Size() - 1, testHasher.Size() + 1} {
+		t.Run(fmt.Sprintf("length %d", length), func(t *testing.T) {
+			blk := createMockBlock()
+			blk.TxHashes[1] = make([]byte, length)
+
+			inBlk := createInterceptedBlock(t, blk, createDefaultBlockArgument())
+
+			assertBodyNotMatchingHeader(t, inBlk.CheckValidity(), process.ErrInvalidTxHashLength)
+		})
+	}
+}
+
+func TestInterceptedBlock_TxHashesSplitAtWrongWidthShouldErr(t *testing.T) {
 	t.Parallel()
 
 	blk := createMockBlock()
-	blk.TxHashes[1] = nil
-	buff, _ := testMarshalizer.Marshal(blk)
+	resplit := createMockBlock()
+	joined := append(append([]byte{}, resplit.TxHashes[0]...), resplit.TxHashes[1]...)
+	resplit.TxHashes = [][]byte{joined[:testHasher.Size()-1], joined[testHasher.Size()-1:]}
+
+	txRootHash, err := resplit.ComputeRootHash(testHasher)
+	require.NoError(t, err)
+	require.Equal(t, blk.GetTxRootHash(), txRootHash)
+
+	inBlk := createInterceptedBlock(t, blk, createDefaultBlockArgument())
+	inResplit := createInterceptedBlock(t, resplit, createDefaultBlockArgument())
+	require.Equal(t, inBlk.Hash(), inResplit.Hash())
+
+	assert.NoError(t, inBlk.CheckValidity())
+	assertBodyNotMatchingHeader(t, inResplit.CheckValidity(), process.ErrInvalidTxHashLength)
+}
+
+func TestInterceptedBlock_TxCountNotMatchingTxHashesShouldErr(t *testing.T) {
+	t.Parallel()
+
+	t.Run("fewer tx hashes than the header count", func(t *testing.T) {
+		t.Parallel()
+
+		blk := createMockBlock()
+		blk.TxHashes = blk.TxHashes[:1]
+		blk.TxResults = blk.TxResults[:1]
+
+		inBlk := createInterceptedBlock(t, blk, createDefaultBlockArgument())
+
+		assertBodyNotMatchingHeader(t, inBlk.CheckValidity(), process.ErrInvalidTXCount)
+	})
+
+	t.Run("more tx hashes than the header count", func(t *testing.T) {
+		t.Parallel()
+
+		blk := createMockBlock()
+		blk.TxHashes = append(blk.TxHashes, testHasher.Compute("hash3"))
+		blk.TxResults = append(blk.TxResults, 0)
+
+		inBlk := createInterceptedBlock(t, blk, createDefaultBlockArgument())
+
+		assertBodyNotMatchingHeader(t, inBlk.CheckValidity(), process.ErrInvalidTXCount)
+	})
+}
+
+func TestInterceptedBlock_TxRootHashNotMatchingTxHashesShouldErr(t *testing.T) {
+	t.Parallel()
+
+	blk := createMockBlock()
+	reordered := createMockBlock()
+	reordered.TxHashes[0], reordered.TxHashes[1] = reordered.TxHashes[1], reordered.TxHashes[0]
+
+	inBlk := createInterceptedBlock(t, blk, createDefaultBlockArgument())
+	inReordered := createInterceptedBlock(t, reordered, createDefaultBlockArgument())
+	require.Equal(t, inBlk.Hash(), inReordered.Hash())
+
+	assert.NoError(t, inBlk.CheckValidity())
+	assertBodyNotMatchingHeader(t, inReordered.CheckValidity(), process.ErrTxRootHashDoesNotMatch)
+}
+
+func TestInterceptedBlock_BodyIsCheckedAfterTheSignature(t *testing.T) {
+	t.Parallel()
+
+	blk := createMockBlock()
+	blk.Header.TxRootHash = testHasher.Compute("another root")
+	expectedErr := errors.New("expected err")
 
 	arg := createDefaultBlockArgument()
-	arg.BlockBuff = buff
-	inBlk, _ := interceptedBlocks.NewInterceptedBlock(arg)
+	arg.HeaderSigVerifier = &cMock.HeaderSigVerifierStub{
+		VerifySignatureCalled: func(header data.HeaderHandler) error {
+			return expectedErr
+		},
+	}
+	inBlk := createInterceptedBlock(t, blk, arg)
 
-	err := inBlk.CheckValidity()
+	assert.Equal(t, expectedErr, inBlk.CheckValidity())
+}
 
-	assert.Equal(t, process.ErrNilTxHash, err)
+func TestInterceptedBlock_EmptyBlockTxRootHash(t *testing.T) {
+	t.Parallel()
+
+	createEmptyBlock := func(txRootHash []byte) *block.Block {
+		blk := createMockBlock()
+		blk.Header.TxCount = 0
+		blk.TxHashes = nil
+		blk.TxResults = nil
+		blk.Header.TxRootHash = txRootHash
+
+		return blk
+	}
+
+	t.Run("nil root", func(t *testing.T) {
+		t.Parallel()
+
+		inBlk := createInterceptedBlock(t, createEmptyBlock(nil), createDefaultBlockArgument())
+
+		assert.NoError(t, inBlk.CheckValidity())
+	})
+
+	t.Run("empty hash root", func(t *testing.T) {
+		t.Parallel()
+
+		inBlk := createInterceptedBlock(t, createEmptyBlock(testHasher.EmptyHash()), createDefaultBlockArgument())
+
+		assert.NoError(t, inBlk.CheckValidity())
+	})
+
+	t.Run("arbitrary root should err", func(t *testing.T) {
+		t.Parallel()
+
+		inBlk := createInterceptedBlock(t, createEmptyBlock(testHasher.Compute("another root")), createDefaultBlockArgument())
+
+		err := inBlk.CheckValidity()
+		assert.ErrorIs(t, err, process.ErrTxRootHashInvalidForEmptyBlock)
+		assert.False(t, errors.Is(err, process.ErrBlockBodyNotMatchingHeader))
+	})
+}
+
+func TestInterceptedBlock_TxResultsCountNotMatchingTxHashes(t *testing.T) {
+	t.Parallel()
+
+	activeFromHeaderEpoch := func() *interceptedBlocks.ArgInterceptedBlock {
+		arg := createDefaultBlockArgument()
+		activationEpoch := hdrEpoch
+		arg.ForkController = &mock.ForkControllerStub{FixAuditChangesV5Epoch: &activationEpoch}
+
+		return arg
+	}
+
+	t.Run("missing tx results should err", func(t *testing.T) {
+		t.Parallel()
+
+		blk := createMockBlock()
+		blk.TxResults = nil
+
+		inBlk := createInterceptedBlock(t, blk, activeFromHeaderEpoch())
+
+		assertBodyNotMatchingHeader(t, inBlk.CheckValidity(), process.ErrInvalidTXResultsCount)
+	})
+
+	t.Run("more tx results than tx hashes should err", func(t *testing.T) {
+		t.Parallel()
+
+		blk := createMockBlock()
+		blk.TxResults = append(blk.TxResults, 0)
+
+		inBlk := createInterceptedBlock(t, blk, activeFromHeaderEpoch())
+
+		assertBodyNotMatchingHeader(t, inBlk.CheckValidity(), process.ErrInvalidTXResultsCount)
+	})
+
+	beforeTheFork := func() *interceptedBlocks.ArgInterceptedBlock {
+		arg := createDefaultBlockArgument()
+		activationEpoch := hdrEpoch + 1
+		arg.ForkController = &mock.ForkControllerStub{FixAuditChangesV5Epoch: &activationEpoch}
+
+		return arg
+	}
+
+	t.Run("header epoch before the fork accepts an empty list", func(t *testing.T) {
+		t.Parallel()
+
+		blk := createMockBlock()
+		blk.TxResults = nil
+
+		inBlk := createInterceptedBlock(t, blk, beforeTheFork())
+
+		assert.NoError(t, inBlk.CheckValidity())
+	})
+
+	t.Run("header epoch before the fork rejects more tx results than tx hashes", func(t *testing.T) {
+		t.Parallel()
+
+		blk := createMockBlock()
+		blk.TxResults = append(blk.TxResults, 0)
+
+		inBlk := createInterceptedBlock(t, blk, beforeTheFork())
+
+		assertBodyNotMatchingHeader(t, inBlk.CheckValidity(), process.ErrInvalidTXResultsCount)
+	})
+
+	t.Run("header epoch before the fork rejects fewer tx results than tx hashes", func(t *testing.T) {
+		t.Parallel()
+
+		blk := createMockBlock()
+		blk.TxResults = blk.TxResults[:1]
+
+		inBlk := createInterceptedBlock(t, blk, beforeTheFork())
+
+		assertBodyNotMatchingHeader(t, inBlk.CheckValidity(), process.ErrInvalidTXResultsCount)
+	})
+
+	t.Run("header epoch before the fork rejects tx results on a block without tx hashes", func(t *testing.T) {
+		t.Parallel()
+
+		blk := createMockBlock()
+		blk.Header.TxCount = 0
+		blk.Header.TxRootHash = nil
+		blk.TxHashes = nil
+		blk.TxResults = []uint32{0}
+
+		inBlk := createInterceptedBlock(t, blk, beforeTheFork())
+
+		assertBodyNotMatchingHeader(t, inBlk.CheckValidity(), process.ErrInvalidTXResultsCount)
+	})
 }
 
 func TestInterceptedBlock_CheckValidityLeaderSignatureNotCorrectShouldErr(t *testing.T) {
@@ -234,7 +470,7 @@ func TestInterceptedBlock_Getters(t *testing.T) {
 	hash := testHasher.Compute(string(header))
 
 	assert.Equal(t, hash, inBlk.Hash())
-	assert.Equal(t, createMockBlock(), inBlk.Block())
+	assert.True(t, proto.Equal(createMockBlock(), inBlk.Block()))
 }
 
 //------- IsInterfaceNil
@@ -664,7 +900,174 @@ func newRealHeaderIntegrityVerifier(t *testing.T) process.HeaderIntegrityVerifie
 		[]config.VersionByEpochs{{StartEpoch: 0, Version: "version"}},
 		"version",
 		cache,
+		&mock.ForkControllerStub{},
 	)
 	require.NoError(t, err)
 	return verifier
+}
+
+func TestInterceptedBlock_UnknownFieldsOutsideTheHeaderShouldBeDropped(t *testing.T) {
+	t.Parallel()
+
+	marshalizer := &mock.ProtoMarshalizerMock{}
+	blk := createMockBlock()
+	originalBuff, err := marshalizer.Marshal(blk)
+	require.NoError(t, err)
+	originalHeaderBuff, err := marshalizer.Marshal(blk.Header)
+	require.NoError(t, err)
+
+	originalArg := createDefaultBlockArgument()
+	originalArg.Marshalizer = marshalizer
+	originalArg.BlockBuff = originalBuff
+	originalBlk, err := interceptedBlocks.NewInterceptedBlock(originalArg)
+	require.NoError(t, err)
+
+	arg := createDefaultBlockArgument()
+	arg.Marshalizer = marshalizer
+	arg.BlockBuff = mock.AppendUnknownField(originalBuff, 99, 4096)
+	inBlk, err := interceptedBlocks.NewInterceptedBlock(arg)
+	require.NoError(t, err)
+
+	assert.Equal(t, testHasher.Compute(string(originalHeaderBuff)), inBlk.Hash())
+	assert.Equal(t, originalBlk.Hash(), inBlk.Hash())
+
+	reencoded, err := marshalizer.Marshal(inBlk.Block())
+	require.NoError(t, err)
+	assert.True(t, bytes.Equal(originalBuff, reencoded), "re-encoded block must match the original encoding")
+
+	require.NoError(t, originalBlk.CheckValidity())
+	assert.NoError(t, inBlk.CheckValidity())
+}
+
+func TestInterceptedBlock_RealBLSUnknownFieldInsideTheSignedHeaderShouldFailTheSignature(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, 1, consensus.GetPBFTThreshold(1))
+
+	marshalizer := &mock.ProtoMarshalizerMock{}
+	hasher := &blake2b.Blake2b{}
+	keyGen := signing.NewKeyGenerator(mcl.NewSuiteBLS12())
+	singleSigner := singlesig.NewBlsSigner()
+	lowLevelSigner := &llsig.BlsMultiSigner{Hasher: &blake2b.Blake2b{HashSize: multisig.BlsHashSize}}
+
+	privateKey, publicKey := keyGen.GeneratePair()
+	pubKeyBytes, err := publicKey.ToByteArray()
+	require.NoError(t, err)
+	validator, err := sharding.NewValidator([]byte("owner-0"), pubKeyBytes, 1, 0)
+	require.NoError(t, err)
+
+	nodesCoordinator := &mock.NodesCoordinatorMock{
+		ComputeValidatorsGroupCalled: func(_ []byte, _ uint64, _ uint32) ([]sharding.Validator, error) {
+			return []sharding.Validator{validator}, nil
+		},
+	}
+
+	header := &block.BlockHeader{
+		Nonce:           1,
+		Slot:            1,
+		Epoch:           0,
+		ParentHash:      []byte("parent"),
+		PrevRandSeed:    []byte("previous-rand-seed"),
+		ChainID:         []byte("chain"),
+		SoftwareVersion: []byte("version"),
+	}
+	genuine := &block.Block{Header: header}
+
+	header.RandSeed, err = singleSigner.Sign(privateKey, header.PrevRandSeed)
+	require.NoError(t, err)
+	leaderSignedBytes, err := marshalizer.Marshal(genuine.GetBlockHeader())
+	require.NoError(t, err)
+	genuine.ProducerSignature, err = singleSigner.Sign(privateKey, leaderSignedBytes)
+	require.NoError(t, err)
+
+	headerHash, err := tools.CalculateHash(marshalizer, hasher, genuine.GetBlockHeader())
+	require.NoError(t, err)
+
+	multiSigner, err := multisig.NewBLSMultisig(lowLevelSigner, []string{string(pubKeyBytes)}, privateKey, keyGen, 0)
+	require.NoError(t, err)
+	_, err = multiSigner.CreateSignatureShare(headerHash, nil)
+	require.NoError(t, err)
+	genuine.Signature, err = multiSigner.AggregateSigs([]byte{0x01})
+	require.NoError(t, err)
+	genuine.PubKeysBitmap = []byte{0x01}
+
+	hdrSigVerifier, err := headerCheck.NewHeaderSigVerifier(&headerCheck.ArgsHeaderSigVerifier{
+		Marshalizer:             marshalizer,
+		Hasher:                  hasher,
+		NodesCoordinator:        nodesCoordinator,
+		MultiSigVerifier:        multiSigner,
+		SingleSigVerifier:       singleSigner,
+		KeyGen:                  keyGen,
+		FallbackHeaderValidator: &mock.FallBackHeaderValidatorStub{},
+	})
+	require.NoError(t, err)
+
+	newArg := func(blockBuff []byte) *interceptedBlocks.ArgInterceptedBlock {
+		arg := createDefaultBlockArgument()
+		arg.Marshalizer = marshalizer
+		arg.Hasher = hasher
+		arg.BlockBuff = blockBuff
+		arg.HeaderSigVerifier = hdrSigVerifier
+		arg.HeaderIntegrityVerifier = newRealHeaderIntegrityVerifier(t)
+		return arg
+	}
+
+	genuineBuff, err := marshalizer.Marshal(genuine)
+	require.NoError(t, err)
+	genuineBlk, err := interceptedBlocks.NewInterceptedBlock(newArg(genuineBuff))
+	require.NoError(t, err)
+	require.NoError(t, genuineBlk.CheckValidity())
+
+	altered := &block.Block{}
+	require.NoError(t, marshalizer.Unmarshal(altered, genuineBuff))
+	headerBuff, err := marshalizer.Marshal(altered.Header)
+	require.NoError(t, err)
+	require.NoError(t, marshalizer.Unmarshal(altered.Header, mock.AppendUnknownField(headerBuff, 99, 4096)))
+	alteredBuff, err := marshalizer.Marshal(altered)
+	require.NoError(t, err)
+	alteredBuff = mock.AppendUnknownField(alteredBuff, 98, 64)
+
+	inBlk, err := interceptedBlocks.NewInterceptedBlock(newArg(alteredBuff))
+	require.NoError(t, err)
+	assert.NotEqual(t, genuineBlk.Hash(), inBlk.Hash())
+	assert.ErrorIs(t, inBlk.CheckValidity(), crypto.ErrSigNotValid)
+}
+
+func TestInterceptedBlock_UnknownFieldInsideTheHeaderFailsFromActivation(t *testing.T) {
+	t.Parallel()
+
+	marshalizer := &mock.ProtoMarshalizerMock{}
+	blk := createMockBlock()
+	blk.Header.ChainID = []byte("chain")
+	headerBuff, err := marshalizer.Marshal(blk.Header)
+	require.NoError(t, err)
+	require.NoError(t, marshalizer.Unmarshal(blk.Header, mock.AppendUnknownField(headerBuff, 99, 4096)))
+	blockBuff, err := marshalizer.Marshal(blk)
+	require.NoError(t, err)
+
+	checkValidity := func(activation uint32) error {
+		cache, errCache := storageUnit.NewCache(storageUnit.CacheConfig{Type: storageUnit.LRUCache, Capacity: 10})
+		require.NoError(t, errCache)
+		verifier, errVerifier := headerCheck.NewHeaderIntegrityVerifier(
+			[]byte("chain"),
+			[]config.VersionByEpochs{{StartEpoch: 0, Version: "version"}},
+			"version",
+			cache,
+			&mock.ForkControllerStub{FixAuditChangesV7Epoch: &activation},
+		)
+		require.NoError(t, errVerifier)
+
+		arg := createDefaultBlockArgument()
+		arg.Marshalizer = marshalizer
+		arg.BlockBuff = blockBuff
+		arg.HeaderIntegrityVerifier = verifier
+		inBlk, errBlk := interceptedBlocks.NewInterceptedBlock(arg)
+		require.NoError(t, errBlk)
+		require.NotEmpty(t, inBlk.HeaderHandler().GetHeaderUnknownFields())
+
+		return inBlk.CheckValidity()
+	}
+
+	require.NoError(t, checkValidity(hdrEpoch+1))
+	require.ErrorIs(t, checkValidity(hdrEpoch), process.ErrHeaderUnknownFields)
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/klever-io/klever-go/data/retriever/factory/storageResolversContainers"
 	"github.com/klever-io/klever-go/data/retriever/requestHandlers"
 	"github.com/klever-io/klever-go/factory"
+	storageFactory "github.com/klever-io/klever-go/storage/factory"
 	"github.com/klever-io/klever-go/storage/pathmanager"
 	"github.com/klever-io/klever-go/storage/timecache"
 )
@@ -70,6 +71,7 @@ func (sesb *storageEpochStartBootstrap) Bootstrap() (Parameters, error) {
 	// TODO: Check if it will be needed
 	// defer sesb.closeTrieComponents()
 
+	sesb.warnCheckpointNotChecked("import-db does not fetch the epoch start blocks from peers")
 	if !sesb.generalConfig.StartInEpoch {
 		return sesb.fromLocalStorage()
 	}
@@ -108,7 +110,7 @@ func (sesb *storageEpochStartBootstrap) Bootstrap() (Parameters, error) {
 		return Parameters{}, err
 	}
 
-	sesb.prevEpochStartMeta, err = sesb.epochStartMetaBlockSyncer.SyncPrevEpochStartMeta(timeToWait, sesb.epochStartMeta.GetEpoch()-1)
+	sesb.prevEpochStartMeta, err = syncPrevEpochStartMeta(sesb.epochStartMetaBlockSyncer, sesb.epochStartMeta, timeToWait)
 	if err != nil {
 		return Parameters{}, err
 	}
@@ -202,7 +204,7 @@ func (sesb *storageEpochStartBootstrap) createStorageRequestHandler() error {
 	return err
 }
 
-func (sesb *storageEpochStartBootstrap) createStorageResolvers() error {
+func (sesb *storageEpochStartBootstrap) createStorageResolvers() (err error) {
 	dataPacker, err := partitioning.NewSimpleDataPacker(sesb.marshalizer)
 	if err != nil {
 		return err
@@ -214,6 +216,13 @@ func (sesb *storageEpochStartBootstrap) createStorageResolvers() error {
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if err != nil {
+			// the resolvers were never built: release the import source's files and locks
+			log.LogIfError(sesb.store.CloseAll())
+			sesb.store = nil
+		}
+	}()
 
 	resolversContainerFactoryArgs := storageResolversContainers.FactoryArgs{
 		GeneralConfig:            sesb.generalConfig,
@@ -265,11 +274,17 @@ func (sesb *storageEpochStartBootstrap) createStoreForStorageResolvers(mesn Manu
 		return nil, err
 	}
 
-	return sesb.createStorageService(
+	storageServiceCreator, err := storageFactory.NewImportSourceStorageServiceFactory(
+		&sesb.generalConfig,
 		pathManager,
 		mesn,
 		sesb.importDbConfig.ImportDBStartInEpoch,
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	return storageServiceCreator.CreateForMeta()
 }
 
 func (sesb *storageEpochStartBootstrap) requestAndProcessFromStorage() (Parameters, error) {

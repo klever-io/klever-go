@@ -549,6 +549,14 @@ func WithBootstrapSlotIndex(bootstrapSlotIndex uint64) Option {
 	}
 }
 
+// WithStartEpoch sets up the epoch the Node started in
+func WithStartEpoch(startEpoch uint32) Option {
+	return func(n *Node) error {
+		n.startEpoch = startEpoch
+		return nil
+	}
+}
+
 // WithRequestedItemsHandler sets up a requested items handler for the Node
 func WithRequestedItemsHandler(requestedItemsHandler retriever.RequestedItemsHandler) Option {
 	return func(n *Node) error {
@@ -746,7 +754,7 @@ func WithProposalController(controller kapps.ActiveProposalController) Option {
 			return common.ErrNilProposalController
 		}
 
-		n.proposalController = controller
+		n.proposalController.Set(controller)
 
 		return nil
 	}

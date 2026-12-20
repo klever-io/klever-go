@@ -18,15 +18,18 @@ import (
 	"github.com/klever-io/klever-go/network/p2p"
 	"github.com/klever-io/klever-go/network/p2p/data"
 	"github.com/klever-io/klever-go/network/p2p/libp2p"
+	"github.com/klever-io/klever-go/network/p2p/libp2p/p2pkey"
 	"github.com/klever-io/klever-go/network/p2p/message"
 	"github.com/klever-io/klever-go/network/p2p/mock"
 	"github.com/klever-io/klever-go/tools/check"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	pubsub_pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/connmgr"
+	libp2pCrypto "github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/peerstore"
+	p2pConnMgr "github.com/libp2p/go-libp2p/p2p/net/connmgr"
 	mocknet "github.com/libp2p/go-libp2p/p2p/net/mock"
 	rate "github.com/libp2p/go-libp2p/x/rate"
 	"github.com/multiformats/go-multiaddr"
@@ -88,8 +91,18 @@ func createMockNetworkArgs() libp2p.ArgsNetworkMessenger {
 				Type: p2p.NilListSharder,
 			},
 		},
-		SyncTimer: &libp2p.LocalSyncTimer{},
+		SyncTimer:     &libp2p.LocalSyncTimer{},
+		P2pPrivateKey: createP2pPrivateKey(),
 	}
+}
+
+func createP2pPrivateKey() libp2pCrypto.PrivKey {
+	sk, err := p2pkey.Generate()
+	if err != nil {
+		panic(err)
+	}
+
+	return sk
 }
 
 func createMockNetworkOf2() (mocknet.Mocknet, p2p.Messenger, p2p.Messenger) {
@@ -161,6 +174,38 @@ func TestNewNetworkMessenger_NilSyncTimerShouldErr(t *testing.T) {
 	assert.True(t, errors.Is(err, p2p.ErrNilSyncTimer))
 }
 
+func TestNewNetworkMessenger_NilP2pPrivateKeyShouldErr(t *testing.T) {
+	arg := createMockNetworkArgs()
+	arg.P2pPrivateKey = nil
+	mes, err := libp2p.NewNetworkMessenger(arg)
+
+	assert.True(t, check.IfNil(mes))
+	assert.True(t, errors.Is(err, p2p.ErrNilP2pPrivateKey))
+}
+
+func TestNewNetworkMessenger_TypedNilP2pPrivateKeyShouldErr(t *testing.T) {
+	arg := createMockNetworkArgs()
+	var typedNil *libp2pCrypto.Secp256k1PrivateKey
+	arg.P2pPrivateKey = typedNil
+	mes, err := libp2p.NewNetworkMessenger(arg)
+
+	assert.True(t, check.IfNil(mes))
+	assert.True(t, errors.Is(err, p2p.ErrNilP2pPrivateKey))
+}
+
+func TestNewNetworkMessenger_UsesProvidedP2pPrivateKey(t *testing.T) {
+	arg := createMockNetworkArgs()
+	mes, err := libp2p.NewNetworkMessenger(arg)
+	require.Nil(t, err)
+	defer func() {
+		_ = mes.Close()
+	}()
+
+	expectedID, err := peer.IDFromPrivateKey(arg.P2pPrivateKey)
+	require.Nil(t, err)
+	assert.Equal(t, core.PeerID(expectedID), mes.ID())
+}
+
 func TestNewNetworkMessenger_WithDeactivatedKadDiscovererShouldWork(t *testing.T) {
 	arg := createMockNetworkArgs()
 	mes, err := libp2p.NewNetworkMessenger(arg)
@@ -210,33 +255,141 @@ func TestNewNetworkMessenger_WithKadDiscovererListSharderShouldWork(t *testing.T
 	_ = mes.Close()
 }
 
+// shardingConfig returns a valid sharding section for the given sharder type, small enough for
+// tests that only care about which connection manager the messenger picks.
+func shardingConfig(sharderType string) config.ShardingConfig {
+	return config.ShardingConfig{
+		Type:                    sharderType,
+		TargetPeerCount:         10,
+		MaxIntraShardValidators: 2,
+		MaxCrossShardValidators: 2,
+		MaxIntraShardObservers:  2,
+		MaxCrossShardObservers:  2,
+	}
+}
+
+var allSharderTypes = []string{p2p.NilListSharder, p2p.ListsSharder, p2p.OneListSharder}
+
 func TestNewNetworkMessenger_SeedNodeUsesNullConnMgr(t *testing.T) {
+	// Seeds run the no-op connection manager whatever sharder they are configured with.
+	for _, sharderType := range allSharderTypes {
+		t.Run(sharderType, func(t *testing.T) {
+			arg := createMockNetworkArgs()
+			arg.IsSeedNode = true
+			arg.P2pConfig.Sharding = shardingConfig(sharderType)
+
+			mes, err := libp2p.NewNetworkMessenger(arg)
+			require.NoError(t, err)
+			require.False(t, check.IfNil(mes))
+			defer func() { _ = mes.Close() }()
+
+			_, isNull := mes.Host().ConnManager().(connmgr.NullConnMgr)
+			assert.True(t, isNull, "seed node should use NullConnMgr to avoid trimming the peers it serves")
+		})
+	}
+}
+
+func TestNewNetworkMessenger_ConnectionManagerValidationSkippedForSeeds(t *testing.T) {
+	invalid := config.ConnectionManagerConfig{LowWater: 300, HighWater: 300}
+
+	t.Run("seed ignores p2p.connectionManager", func(t *testing.T) {
+		arg := createMockNetworkArgs()
+		arg.IsSeedNode = true
+		arg.P2pConfig.ConnectionManager = invalid
+
+		mes, err := libp2p.NewNetworkMessenger(arg)
+		require.NoError(t, err)
+		defer func() { _ = mes.Close() }()
+	})
+	t.Run("regular node still rejects it", func(t *testing.T) {
+		arg := createMockNetworkArgs()
+		arg.P2pConfig.ConnectionManager = invalid
+
+		mes, err := libp2p.NewNetworkMessenger(arg)
+		require.Error(t, err)
+		require.True(t, check.IfNil(mes))
+	})
+}
+
+func TestNewNetworkMessenger_RegularNodeUsesBasicConnMgrWithDefaults(t *testing.T) {
+	// Every regular node, NilListSharder included, runs a BasicConnMgr with klever-go's watermarks
+	// (not libp2p's 160/192), so idle unknown peers cannot hold the inbound ResourceManager slots.
+	for _, sharderType := range allSharderTypes {
+		t.Run(sharderType, func(t *testing.T) {
+			arg := createMockNetworkArgs() // IsSeedNode defaults to false
+			arg.P2pConfig.Sharding = shardingConfig(sharderType)
+
+			mes, err := libp2p.NewNetworkMessenger(arg)
+			require.NoError(t, err)
+			require.False(t, check.IfNil(mes))
+			defer func() { _ = mes.Close() }()
+
+			cm, isBasic := mes.Host().ConnManager().(*p2pConnMgr.BasicConnMgr)
+			require.True(t, isBasic, "regular nodes must run a trimming BasicConnMgr, got %T", mes.Host().ConnManager())
+			info := cm.GetInfo()
+			assert.Equal(t, 100, info.LowWater)
+			assert.Equal(t, 300, info.HighWater)
+			assert.Equal(t, time.Minute, info.GracePeriod)
+		})
+	}
+}
+
+func TestNewNetworkMessenger_RegularNodeConnMgrUsesConfiguredWatermarks(t *testing.T) {
 	arg := createMockNetworkArgs()
-	arg.IsSeedNode = true
+	arg.P2pConfig.ConnectionManager = config.ConnectionManagerConfig{
+		LowWater:         40,
+		HighWater:        50,
+		GracePeriodInSec: 30,
+	}
 
 	mes, err := libp2p.NewNetworkMessenger(arg)
 	require.NoError(t, err)
-	require.False(t, check.IfNil(mes))
 	defer func() { _ = mes.Close() }()
 
-	_, isNull := mes.Host().ConnManager().(connmgr.NullConnMgr)
-	assert.True(t, isNull, "seed node should use NullConnMgr to avoid the libp2p default 160/192 peer cap")
+	cm, isBasic := mes.Host().ConnManager().(*p2pConnMgr.BasicConnMgr)
+	require.True(t, isBasic)
+	info := cm.GetInfo()
+	assert.Equal(t, 40, info.LowWater)
+	assert.Equal(t, 50, info.HighWater)
+	assert.Equal(t, 30*time.Second, info.GracePeriod)
 }
 
-func TestNewNetworkMessenger_RegularNodeKeepsDefaultConnMgr(t *testing.T) {
-	arg := createMockNetworkArgs() // IsSeedNode defaults to false
+func TestNetworkMessenger_SetPeerShardResolverConcurrentWithReadsIsRaceFree(t *testing.T) {
+	// SetPeerShardResolver is called once the node's components are up, while the peer protector
+	// loop and GetConnectedPeersInfo read the resolver from other goroutines. This test only
+	// catches a regression when run with -race; without it, the unsynchronized access passes.
+	_, mes1, mes2 := createMockNetworkOf2()
+	defer func() {
+		_ = mes1.Close()
+		_ = mes2.Close()
+	}()
 
-	mes, err := libp2p.NewNetworkMessenger(arg)
-	require.NoError(t, err)
-	require.False(t, check.IfNil(mes))
-	defer func() { _ = mes.Close() }()
+	resolver := &mock.PeerShardResolverStub{
+		GetPeerInfoCalled: func(_ core.PeerID) core.P2PPeerInfo {
+			return core.P2PPeerInfo{PeerType: core.ValidatorPeer}
+		},
+	}
 
-	_, isNull := mes.Host().ConnManager().(connmgr.NullConnMgr)
-	assert.False(t, isNull, "regular node should keep the libp2p default BasicConnMgr")
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			assert.NoError(t, mes1.SetPeerShardResolver(resolver))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			_ = mes1.GetConnectedPeersInfo()
+		}
+	}()
+	wg.Wait()
 }
 
-func TestNewNetworkMessenger_EmptyStrategyUsesLibp2pAutoScaleRM(t *testing.T) {
-	// Empty Strategy → libp2p's auto-scaled default, independent of IsSeedNode.
+func TestNewNetworkMessenger_EmptyStrategyNeverProducesNullRM(t *testing.T) {
+	// Empty Strategy → "scaled" 4096 MiB on regular nodes (in-code default, see
+	// TestBuildResourceManager_InCodeDefault) and libp2p's auto-scaled default on seeds; never Null.
 	// (The seed-binary policy of using "null" lives in config/seednode/config.yaml.)
 	for _, isSeed := range []bool{false, true} {
 		isSeed := isSeed
@@ -250,7 +403,7 @@ func TestNewNetworkMessenger_EmptyStrategyUsesLibp2pAutoScaleRM(t *testing.T) {
 			defer func() { _ = mes.Close() }()
 
 			_, isNull := mes.Host().Network().ResourceManager().(*network.NullResourceManager)
-			assert.False(t, isNull, "empty strategy should produce libp2p's default ResourceManager (not Null) regardless of IsSeedNode")
+			assert.False(t, isNull, "empty strategy must produce a bounded ResourceManager (not Null) regardless of IsSeedNode")
 		})
 	}
 }
@@ -596,7 +749,7 @@ func TestLibp2pMessenger_UnregisterAllTopicValidatorShouldWork(t *testing.T) {
 }
 
 func TestLibp2pMessenger_BroadcastDataLargeMessageShouldNotCallSend(t *testing.T) {
-	msg := make([]byte, libp2p.MaxSendBuffSize+1)
+	msg := make([]byte, p2p.MaxSendBuffSize+1)
 	mes, _ := libp2p.NewNetworkMessenger(createMockNetworkArgs())
 	mes.SetLoadBalancer(&mock.ChannelLoadBalancerStub{
 		GetChannelOrDefaultCalled: func(pipe string) chan *p2p.SendableData {
@@ -650,6 +803,55 @@ func TestLibp2pMessenger_BroadcastDataBetween2PeersShouldWork(t *testing.T) {
 	_ = mes2.Close()
 }
 
+// The fast bootstrap quorum counts one vote per gossip author, so a production messenger must
+// only deliver gossip signed by the key of the peer it names as its author.
+func TestNetworkMessenger_GossipShouldBeSignedByItsAuthor(t *testing.T) {
+	sender, err := libp2p.NewNetworkMessenger(createMockNetworkArgs())
+	require.NoError(t, err)
+	receiver, err := libp2p.NewNetworkMessenger(createMockNetworkArgs())
+	require.NoError(t, err)
+	defer func() {
+		_ = sender.Close()
+		_ = receiver.Close()
+	}()
+
+	require.NoError(t, sender.ConnectToPeer(getConnectableAddress(receiver)))
+	require.NoError(t, sender.CreateTopic("test", false))
+	require.NoError(t, receiver.CreateTopic("test", false))
+
+	type delivery struct {
+		message           p2p.MessageP2P
+		fromConnectedPeer core.PeerID
+	}
+	chanDelivered := make(chan delivery, 1)
+	err = receiver.RegisterMessageProcessor("test", &mock.MessageProcessorStub{
+		ProcessMessageCalled: func(message p2p.MessageP2P, fromConnectedPeer core.PeerID) error {
+			select {
+			case chanDelivered <- delivery{message: message, fromConnectedPeer: fromConnectedPeer}:
+			default:
+			}
+			return nil
+		},
+	})
+	require.NoError(t, err)
+
+	// resend until the topic subscriptions have propagated, instead of sleeping a fixed time
+	timeout := time.After(timeoutWaitResponses)
+	for {
+		sender.Broadcast("test", []byte("signed gossip"))
+		select {
+		case delivered := <-chanDelivered:
+			assert.NotEmpty(t, delivered.message.Signature(), "production gossip must be signed")
+			assert.Equal(t, sender.ID(), delivered.message.Peer())
+			assert.Equal(t, sender.ID(), delivered.fromConnectedPeer)
+			return
+		case <-timeout:
+			require.Fail(t, "the gossip never reached the receiver")
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
 func TestLibp2pMessenger_BroadcastOnChannelBlockingShouldLimitNumberOfGoRoutines(t *testing.T) {
 	if testing.Short() {
 		t.Skip("this test does not perform well in TC with race detector on")
@@ -696,8 +898,33 @@ func TestLibp2pMessenger_BroadcastOnChannelBlockingShouldLimitNumberOfGoRoutines
 	_ = mes.Close()
 }
 
+func TestLibp2pMessenger_BroadcastOnChannelBlockingReleasesSlotOnPanic(t *testing.T) {
+	closed := make(chan *p2p.SendableData)
+	close(closed)
+
+	mes, _ := libp2p.NewNetworkMessenger(createMockNetworkArgs())
+	mes.SetLoadBalancer(&mock.ChannelLoadBalancerStub{
+		CollectOneElementFromChannelsCalled: func() *p2p.SendableData {
+			return nil
+		},
+		GetChannelOrDefaultCalled: func(pipe string) chan *p2p.SendableData {
+			return closed
+		},
+	})
+
+	// Each send panics on the closed channel. A caller that recovers must not have spent a
+	// throttler slot, or after BroadcastGoRoutines panics every broadcast is refused.
+	for i := 0; i < libp2p.BroadcastGoRoutines+1; i++ {
+		assert.Panics(t, func() {
+			_ = mes.BroadcastOnChannelBlocking("test", "test", []byte("test message"))
+		})
+	}
+
+	_ = mes.Close()
+}
+
 func TestLibp2pMessenger_BroadcastDataBetween2PeersWithLargeMsgShouldWork(t *testing.T) {
-	msg := make([]byte, libp2p.MaxSendBuffSize)
+	msg := make([]byte, p2p.MaxSendBuffSize)
 
 	_, mes1, mes2 := createMockNetworkOf2()
 
@@ -866,6 +1093,11 @@ func TestLibp2pMessenger_PeerAddressConnectedPeerShouldWork(t *testing.T) {
 func TestLibp2pMessenger_PeerAddressNotConnectedShouldReturnFromPeerstore(t *testing.T) {
 	netw := mocknet.New()
 	mes, _ := libp2p.NewMockMessenger(createMockNetworkArgs(), netw)
+	originalHost := mes.Host()
+	defer func() {
+		_ = mes.Close()
+		_ = originalHost.Close()
+	}()
 
 	networkHandler := &mock.NetworkStub{
 		ConnsCalled: func() []network.Conn {
@@ -1178,6 +1410,45 @@ func TestLibp2pMessenger_SendDirectWithMockNetToConnectedPeerShouldWork(t *testi
 	_ = mes2.Close()
 }
 
+func TestLibp2pMessenger_SendDirectWithMockNetLargestPayloadShouldWork(t *testing.T) {
+	framed, err := (&commonMock.ProtoMarshalizerMock{}).Marshal(&data.TopicMessage{
+		Version:   libp2p.CurrentTopicMessageVersion,
+		Payload:   make([]byte, p2p.MaxSendBuffSize),
+		Timestamp: time.Now().Unix(),
+	})
+	require.Nil(t, err)
+	frameSize := len(framed) - p2p.MaxSendBuffSize
+
+	largestPayload := bytes.Repeat([]byte{65}, p2p.MaxSendBuffSize-frameSize)
+
+	_, mes1, mes2 := createMockNetworkOf2()
+	_ = mes1.ConnectToPeer(mes2.Addresses()[0])
+
+	wg := &sync.WaitGroup{}
+	chanDone := make(chan bool)
+	wg.Add(1)
+
+	go func() {
+		wg.Wait()
+		chanDone <- true
+	}()
+
+	prepareMessengerForMatchDataReceive(mes2, largestPayload, wg)
+
+	time.Sleep(time.Second)
+
+	err = mes1.SendToConnectedPeer("test", largestPayload, mes2.ID())
+	assert.Nil(t, err)
+
+	waitDoneWithTimeout(t, chanDone, timeoutWaitResponses)
+
+	err = mes1.SendToConnectedPeer("test", append(largestPayload, 65), mes2.ID())
+	assert.True(t, errors.Is(err, p2p.ErrMessageTooLarge))
+
+	_ = mes1.Close()
+	_ = mes2.Close()
+}
+
 func TestLibp2pMessenger_SendDirectWithRealNetToConnectedPeerShouldWork(t *testing.T) {
 	msg := []byte("test message")
 
@@ -1376,7 +1647,8 @@ func TestNetworkMessenger_PreventReprocessingShouldWork(t *testing.T) {
 				Type: p2p.NilListSharder,
 			},
 		},
-		SyncTimer: &libp2p.LocalSyncTimer{},
+		SyncTimer:     &libp2p.LocalSyncTimer{},
+		P2pPrivateKey: createP2pPrivateKey(),
 	}
 
 	mes, _ := libp2p.NewNetworkMessenger(args)
@@ -1439,7 +1711,8 @@ func TestNetworkMessenger_PubsubCallbackNotMessageNotValidShouldNotCallHandler(t
 				Type: p2p.NilListSharder,
 			},
 		},
-		SyncTimer: &libp2p.LocalSyncTimer{},
+		SyncTimer:     &libp2p.LocalSyncTimer{},
+		P2pPrivateKey: createP2pPrivateKey(),
 	}
 
 	mes, _ := libp2p.NewNetworkMessenger(args)
@@ -1509,7 +1782,8 @@ func TestNetworkMessenger_PubsubCallbackReturnsFalseIfHandlerErrors(t *testing.T
 				Type: p2p.NilListSharder,
 			},
 		},
-		SyncTimer: &libp2p.LocalSyncTimer{},
+		SyncTimer:     &libp2p.LocalSyncTimer{},
+		P2pPrivateKey: createP2pPrivateKey(),
 	}
 
 	mes, _ := libp2p.NewNetworkMessenger(args)
@@ -1572,7 +1846,8 @@ func TestNetworkMessenger_PubsubCallbackRecoversFromHandlerPanic(t *testing.T) {
 				Type: p2p.NilListSharder,
 			},
 		},
-		SyncTimer: &libp2p.LocalSyncTimer{},
+		SyncTimer:     &libp2p.LocalSyncTimer{},
+		P2pPrivateKey: createP2pPrivateKey(),
 	}
 
 	mes, _ := libp2p.NewNetworkMessenger(args)
@@ -1663,7 +1938,8 @@ func TestNetworkMessenger_DirectMessageHandlerRecoversFromPanic(t *testing.T) {
 				Type: p2p.NilListSharder,
 			},
 		},
-		SyncTimer: &libp2p.LocalSyncTimer{},
+		SyncTimer:     &libp2p.LocalSyncTimer{},
+		P2pPrivateKey: createP2pPrivateKey(),
 	}
 
 	mes, _ := libp2p.NewNetworkMessenger(args)
@@ -1740,7 +2016,8 @@ func TestNetworkMessenger_UnjoinAllTopicsShouldWork(t *testing.T) {
 				Type: p2p.NilListSharder,
 			},
 		},
-		SyncTimer: &libp2p.LocalSyncTimer{},
+		SyncTimer:     &libp2p.LocalSyncTimer{},
+		P2pPrivateKey: createP2pPrivateKey(),
 	}
 
 	mes, _ := libp2p.NewNetworkMessenger(args)
@@ -1838,6 +2115,11 @@ func TestNetworkMessenger_GetConnectedPeersInfo(t *testing.T) {
 		"unknown",
 	}
 	mes, _ := libp2p.NewMockMessenger(createMockNetworkArgs(), netw)
+	originalHost := mes.Host()
+	defer func() {
+		_ = mes.Close()
+		_ = originalHost.Close()
+	}()
 	mes.SetHost(&mock.ConnectableHostStub{
 		NetworkCalled: func() network.Network {
 			return &mock.NetworkStub{

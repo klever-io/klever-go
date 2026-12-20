@@ -6,12 +6,17 @@ import (
 
 	"github.com/klever-io/klever-go/common"
 	"github.com/klever-io/klever-go/common/mock"
+	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/core/kapp"
 	kdafeespool "github.com/klever-io/klever-go/core/kapp/kdaFeesPool"
 	"github.com/klever-io/klever-go/core/process"
 	"github.com/klever-io/klever-go/core/process/kda/kdautils"
+	txProcess "github.com/klever-io/klever-go/core/process/transaction"
+	"github.com/klever-io/klever-go/crypto/hashing/sha256"
 	"github.com/klever-io/klever-go/data/state"
+	"github.com/klever-io/klever-go/data/state/factory"
 	"github.com/klever-io/klever-go/data/transaction"
+	"github.com/klever-io/klever-go/data/trie"
 	"github.com/klever-io/klever-go/kapps"
 	"github.com/klever-io/klever-go/kvm/mock/stub"
 	"github.com/klever-io/klever-go/tools/marshal"
@@ -173,6 +178,50 @@ func TestUpdatePool(t *testing.T) {
 		code, err := kapp.UpdatePool(poolID, assetOwner, sender, info)
 		require.Equal(t, transaction.Transaction_AccountNotOwner, code)
 		require.Equal(t, common.ErrAccNotOwner, err)
+	})
+
+	t.Run("NewPoolWithoutAssetOwner", func(t *testing.T) {
+		args := createMockArgsKDAFeesPool()
+		kapp, err := kdafeespool.NewKDAFeesPoolKApp(args)
+		require.NoError(t, err)
+
+		poolData := make(map[string][]byte)
+		kappAcc := &mock.KAppAccountHandlerStub{
+			GetStorageCalled: func(key []byte) []byte {
+				return poolData[string(key)]
+			},
+		}
+
+		cacher := &mock.AccountsCacherStub{
+			LoadKAppCalled: func(address []byte) (state.KAppAccountHandler, error) {
+				return kappAcc, nil
+			},
+		}
+		_ = kapp.SetAccountsCacher(cacher)
+
+		receipts := &mock.ReceiptsContextStub{}
+		kappContext := &mock.KAppContextStub{
+			ReceiptsValue: receipts,
+		}
+		controller := &mock.KappsControllerMock{}
+		controller.SetCurrentKAppContext(kappContext)
+		_ = kapp.SetKAppController(controller)
+
+		poolID := []byte("pool-id")
+		adminAddress := make([]byte, 32)
+		copy(adminAddress, []byte("admin-address"))
+		info := &transaction.KDAPoolInfo{
+			Active:       true,
+			AdminAddress: adminAddress,
+			FRatioKLV:    1000,
+			FRatioKDA:    100,
+		}
+
+		for _, sender := range [][]byte{nil, {}} {
+			code, err := kapp.UpdatePool(poolID, nil, sender, info)
+			require.Equal(t, transaction.Transaction_AccountNotOwner, code)
+			require.Equal(t, common.ErrAccNotOwner, err)
+		}
 	})
 
 	t.Run("InvalidFRatioKLV", func(t *testing.T) {
@@ -484,6 +533,127 @@ func TestChangePoolOwner(t *testing.T) {
 		// Verify receipt was added
 		require.Len(t, receipts.Get(), 1)
 	})
+}
+
+// TestChangePoolOwnerMovesDefaultAdmin pins KLC-2817: a pool admin left at the former
+// owner follows the asset to its new owner, so the former owner can neither withdraw
+// from nor reconfigure the pool after the transfer.
+func TestChangePoolOwnerMovesDefaultAdmin(t *testing.T) {
+	t.Parallel()
+
+	addr := func(s string) []byte {
+		b := make([]byte, 32)
+		copy(b, s)
+		return b
+	}
+	oldOwner := addr("old-owner")
+	newOwner := addr("new-owner")
+	thirdAdmin := addr("third-admin")
+	assetID := []byte("asset-id")
+	errReachedReceiver := fmt.Errorf("withdraw passed the permission check")
+
+	tests := []struct {
+		name          string
+		fixV7         bool
+		admin         []byte
+		wantAdmin     []byte
+		wantFormerRun bool // whether the former owner still passes the permission checks
+	}{
+		{name: "DefaultAdminFollowsOwner", fixV7: true, admin: oldOwner, wantAdmin: newOwner, wantFormerRun: false},
+		{name: "DeliberateAdminStays", fixV7: true, admin: thirdAdmin, wantAdmin: thirdAdmin, wantFormerRun: false},
+		{name: "GateOffKeepsFormerOwnerAsAdmin", fixV7: false, admin: oldOwner, wantAdmin: oldOwner, wantFormerRun: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			args := createMockArgsKDAFeesPool()
+			marshalizer := &marshal.JSONMarshalizer{}
+			args.Marshalizer = marshalizer
+			args.ForkController = mock.NewForkControllerStub().SetFork("FixAuditChangesV7", tt.fixV7)
+			kapp, err := kdafeespool.NewKDAFeesPoolKApp(args)
+			require.NoError(t, err)
+
+			poolBytes, err := marshalizer.Marshal(&kdafeespool.KDAFeesPoolData{
+				OwnerAddress: oldOwner,
+				KDA:          assetID,
+				AdminAddress: tt.admin,
+				KLVBalance:   100,
+				Active:       true,
+				FRatioKLV:    1,
+				FRatioKDA:    1,
+			})
+			require.NoError(t, err)
+			storage := map[string][]byte{string(assetID): poolBytes}
+
+			kappAcc := &mock.KAppAccountHandlerStub{
+				GetStorageCalled: func(key []byte) []byte {
+					return storage[string(key)]
+				},
+				SetStorageCalled: func(key []byte, value []byte) error {
+					storage[string(key)] = value
+					return nil
+				},
+			}
+			cacher := &mock.AccountsCacherStub{
+				LoadKAppCalled: func(address []byte) (state.KAppAccountHandler, error) {
+					return kappAcc, nil
+				},
+				LoadUserCalled: func(address []byte) (state.UserAccountHandler, error) {
+					return nil, errReachedReceiver
+				},
+			}
+			_ = kapp.SetAccountsCacher(cacher)
+
+			receipts := &mock.ReceiptsContextStub{}
+			controller := &mock.KappsControllerMock{}
+			controller.SetCurrentKAppContext(&mock.KAppContextStub{ReceiptsValue: receipts})
+			_ = kapp.SetKAppController(controller)
+
+			code, err := kapp.ChangePoolOwner(assetID, oldOwner, newOwner)
+			require.NoError(t, err)
+			require.Equal(t, transaction.Transaction_Ok, code)
+
+			saved := &kdafeespool.KDAFeesPoolData{}
+			require.NoError(t, marshalizer.Unmarshal(saved, storage[string(assetID)]))
+			require.Equal(t, newOwner, saved.OwnerAddress)
+			require.Equal(t, tt.wantAdmin, saved.AdminAddress)
+
+			// the receipt is unchanged: the indexer refetches the whole pool from state
+			require.Len(t, receipts.Get(), 1)
+			require.Equal(t, [][]byte{
+				{byte(txProcess.UpdateKDAPool), 0},
+				assetID,
+			}, receipts.Get()[0].Data)
+
+			// the former owner tries to empty the pool
+			_, err = kapp.Withdraw(oldOwner, &transaction.WithdrawContract{
+				AssetID:    assetID,
+				Amount:     100,
+				CurrencyID: kdautils.KLVIdentifier,
+			})
+			if tt.wantFormerRun {
+				require.ErrorIs(t, err, errReachedReceiver)
+			} else {
+				require.ErrorIs(t, err, common.ErrAssetPoolInvalidAddress)
+			}
+
+			// and to rewrite its ratios
+			code, err = kapp.UpdatePool(assetID, newOwner, oldOwner, &transaction.KDAPoolInfo{
+				Active:    true,
+				FRatioKLV: 5,
+				FRatioKDA: 7,
+			})
+			if tt.wantFormerRun {
+				require.NoError(t, err)
+				require.Equal(t, transaction.Transaction_Ok, code)
+			} else {
+				require.ErrorIs(t, err, common.ErrAccNotOwner)
+				require.Equal(t, transaction.Transaction_AccountNotOwner, code)
+			}
+		})
+	}
 }
 
 func TestGetPoolOwner(t *testing.T) {
@@ -869,7 +1039,7 @@ func TestValidate(t *testing.T) {
 		require.NoError(t, err)
 
 		cacher := &mock.AccountsCacherStub{
-			LoadKAppCalled: func(address []byte) (state.KAppAccountHandler, error) {
+			LoadKAppUncachedCalled: func(address []byte) (state.KAppAccountHandler, error) {
 				return &mock.KAppAccountHandlerStub{}, nil
 			},
 		}
@@ -907,7 +1077,7 @@ func TestValidate(t *testing.T) {
 		}
 
 		cacher := &mock.AccountsCacherStub{
-			LoadKAppCalled: func(address []byte) (state.KAppAccountHandler, error) {
+			LoadKAppUncachedCalled: func(address []byte) (state.KAppAccountHandler, error) {
 				return kappAcc, nil
 			},
 		}
@@ -946,7 +1116,7 @@ func TestValidate(t *testing.T) {
 		}
 
 		cacher := &mock.AccountsCacherStub{
-			LoadKAppCalled: func(address []byte) (state.KAppAccountHandler, error) {
+			LoadKAppUncachedCalled: func(address []byte) (state.KAppAccountHandler, error) {
 				return kappAcc, nil
 			},
 		}
@@ -985,7 +1155,7 @@ func TestValidate(t *testing.T) {
 		}
 
 		cacher := &mock.AccountsCacherStub{
-			LoadKAppCalled: func(address []byte) (state.KAppAccountHandler, error) {
+			LoadKAppUncachedCalled: func(address []byte) (state.KAppAccountHandler, error) {
 				return kappAcc, nil
 			},
 		}
@@ -1449,6 +1619,9 @@ func newSwapTestKApp(
 		LoadKAppCalled: func(_ []byte) (state.KAppAccountHandler, error) {
 			return kappAcc, nil
 		},
+		LoadKAppUncachedCalled: func(_ []byte) (state.KAppAccountHandler, error) {
+			return kappAcc, nil
+		},
 	}
 	require.NoError(t, feesPool.SetAccountsCacher(cacher))
 
@@ -1709,5 +1882,394 @@ func TestValidateRejectsWhateverSwapWouldReject(t *testing.T) {
 
 			require.NoError(t, err)
 		})
+	}
+}
+
+// swapShareSender records what a share swap debits and credits; balance is what it holds
+// of the fee asset.
+func swapShareSender(balance int64, debited *int64, credited *int64, subCalled *bool) *mock.UserAccountHandlerStub {
+	return &mock.UserAccountHandlerStub{
+		AddressBytesCalled: func() []byte { return []byte("sender") },
+		GetBalanceCalled:   func(_ []byte, _ bool) int64 { return balance },
+		SubFromBalanceCalled: func(value int64, _ []byte, _ bool, _ ...*kapps.UserKDA) error {
+			*subCalled = true
+			*debited = value
+			return nil
+		},
+		AddToBalanceCalled: func(value int64, _ []byte, _ bool, _ ...*kapps.UserKDA) error {
+			*credited = value
+			return nil
+		},
+	}
+}
+
+func TestSwapBandwidthFeeSwapsOnlyTheBandwidthShare(t *testing.T) {
+	t.Parallel()
+
+	// FRatioKDA 100 over FRatioKLV 1000: the quote is a tenth of the KLV amount
+	const (
+		bandwidthFee = int64(1000)
+		totalFee     = int64(3000)
+		overpay      = int64(5)
+	)
+	signed := totalFee/10 + overpay
+
+	tests := []struct {
+		name          string
+		bandwidthFee  int64
+		totalFee      int64
+		amount        int64
+		senderBalance int64
+		kda           *kapps.KDAData
+		wantDebit     int64
+		wantErr       error
+	}{
+		{
+			name:          "the bandwidth share is swapped at the pool's ratio",
+			bandwidthFee:  bandwidthFee,
+			totalFee:      totalFee,
+			amount:        signed,
+			senderBalance: signed,
+			wantDebit:     bandwidthFee / 10,
+		},
+		{
+			name:          "a fractional bandwidth share is rounded up",
+			bandwidthFee:  bandwidthFee + 5,
+			totalFee:      totalFee,
+			amount:        signed,
+			senderBalance: signed,
+			wantDebit:     bandwidthFee/10 + 1,
+		},
+		{
+			// rounded down it would cost nothing, and a failed transaction would go free
+			name:          "a bandwidth share below one KDA unit costs one unit",
+			bandwidthFee:  5,
+			totalFee:      totalFee,
+			amount:        signed,
+			senderBalance: signed,
+			wantDebit:     1,
+		},
+		{
+			// 1.5 KDA rounds up to 2, but the whole fee of 1.9 KDA was signed as 1
+			name:          "the rounded-up share is capped at the signed amount",
+			bandwidthFee:  15,
+			totalFee:      19,
+			amount:        1,
+			senderBalance: 1,
+			wantDebit:     1,
+		},
+		{
+			name:          "a signed amount below the whole fee is refused",
+			bandwidthFee:  bandwidthFee,
+			totalFee:      totalFee,
+			amount:        totalFee/10 - 1,
+			senderBalance: signed,
+			wantErr:       common.ErrAssetPoolAmountError,
+		},
+		{
+			name:          "a pool that cannot cover the whole fee is refused",
+			bandwidthFee:  bandwidthFee,
+			totalFee:      swapTestInitialKLVBalance + 1,
+			amount:        swapTestInitialKLVBalance,
+			senderBalance: swapTestInitialKLVBalance,
+			wantErr:       common.ErrAssetPoolOutOfFunds,
+		},
+		{
+			name:          "a sender holding less than the signed amount is refused",
+			bandwidthFee:  bandwidthFee,
+			totalFee:      totalFee,
+			amount:        signed,
+			senderBalance: signed - 1,
+			wantErr:       state.ErrInsufficientFunds,
+		},
+		{
+			name:          "a negative bandwidth fee is refused",
+			bandwidthFee:  -1,
+			totalFee:      totalFee,
+			amount:        signed,
+			senderBalance: signed,
+			wantErr:       common.ErrAssetPoolInvalidAmount,
+		},
+		{
+			name:          "a bandwidth fee above the whole fee is refused",
+			bandwidthFee:  totalFee + 1,
+			totalFee:      totalFee,
+			amount:        signed,
+			senderBalance: signed,
+			wantErr:       common.ErrAssetPoolInvalidAmount,
+		},
+		{
+			name:          "a paused asset cannot pay the bandwidth share",
+			bandwidthFee:  bandwidthFee,
+			totalFee:      totalFee,
+			amount:        signed,
+			senderBalance: signed,
+			kda:           &kapps.KDAData{Attributes: &kapps.AttributesData{IsPaused: true}},
+			wantErr:       process.ErrAssetIsPaused,
+		},
+		{
+			name:          "a sender without the transfer role cannot pay the bandwidth share",
+			bandwidthFee:  bandwidthFee,
+			totalFee:      totalFee,
+			amount:        signed,
+			senderBalance: signed,
+			kda: &kapps.KDAData{
+				Properties: &kapps.PropertiesData{LimitTransfer: true},
+				Attributes: &kapps.AttributesData{},
+			},
+			wantErr: process.ErrKDATransferNotAllowed,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			kda := test.kda
+			if kda == nil {
+				kda = &kapps.KDAData{}
+			}
+
+			forkStub := mock.NewForkControllerStub()
+			feesPool, readPool, _ := newSwapTestKApp(t, forkStub, kda, nil)
+
+			var debited, credited int64
+			subCalled := false
+			sender := swapShareSender(test.senderBalance, &debited, &credited, &subCalled)
+
+			feeHandler := &KDAFeeHandlerStub{kda: []byte("asset-id"), amount: test.amount}
+			err := feesPool.SwapBandwidthFee(sender, test.bandwidthFee, test.totalFee, feeHandler)
+
+			pool := readPool()
+			if test.wantErr != nil {
+				require.ErrorIs(t, err, test.wantErr)
+				require.False(t, subCalled, "a refused fee payment must not debit the sender")
+				require.Equal(t, int64(0), pool.KDABalance)
+				require.Equal(t, swapTestInitialKLVBalance, pool.KLVBalance)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, test.wantDebit, debited)
+			require.Equal(t, test.bandwidthFee, credited)
+			require.Equal(t, test.wantDebit, pool.KDABalance)
+			require.Equal(t, swapTestInitialKLVBalance-test.bandwidthFee, pool.KLVBalance)
+		})
+	}
+}
+
+func TestSwapKAppFeeTakesTheRestOfTheSignedAmount(t *testing.T) {
+	t.Parallel()
+
+	const bandwidthFee = int64(1000)
+	bandwidthKDA := bandwidthFee / 10
+
+	tests := []struct {
+		name         string
+		bandwidthFee int64
+		kappFee      int64
+		amount       int64
+		wantDebit    int64
+		wantCredit   int64
+		wantErr      error
+	}{
+		{
+			name:       "the rest of the signed amount, excess included, pays the KApp fee",
+			kappFee:    2000,
+			amount:     bandwidthKDA + 200 + 5,
+			wantDebit:  200 + 5,
+			wantCredit: 2000,
+		},
+		{
+			name:      "an excess with no KApp fee still goes to the pool",
+			kappFee:   0,
+			amount:    bandwidthKDA + 5,
+			wantDebit: 5,
+		},
+		{
+			name:    "nothing left and no KApp fee swaps nothing",
+			kappFee: 0,
+			amount:  bandwidthKDA,
+		},
+		{
+			// 100.5 KDA of bandwidth rounds up to 101, leaving 198 for a KApp fee quoted
+			// at 199.3: the whole fee of 299.8 KDA is covered, so nothing is refused
+			name:         "a rest one unit short of the KApp fee's own quote pays it",
+			bandwidthFee: bandwidthFee + 5,
+			kappFee:      1993,
+			amount:       299,
+			wantDebit:    198,
+			wantCredit:   1993,
+		},
+		{
+			name:    "a signed amount below the whole fee's quote is refused",
+			kappFee: 2000,
+			amount:  bandwidthKDA + 199,
+			wantErr: common.ErrAssetPoolAmountError,
+		},
+		{
+			name:    "a pool that cannot cover the KApp fee is refused",
+			kappFee: swapTestInitialKLVBalance + 1,
+			amount:  bandwidthKDA + swapTestInitialKLVBalance,
+			wantErr: common.ErrAssetPoolOutOfFunds,
+		},
+		{
+			name:    "a negative KApp fee is refused",
+			kappFee: -1,
+			amount:  bandwidthKDA,
+			wantErr: common.ErrAssetPoolInvalidAmount,
+		},
+		{
+			name:    "a signed amount below the bandwidth share is refused",
+			kappFee: 2000,
+			amount:  bandwidthKDA - 1,
+			wantErr: common.ErrAssetPoolAmountError,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			forkStub := mock.NewForkControllerStub()
+			feesPool, readPool, _ := newSwapTestKApp(t, forkStub, &kapps.KDAData{}, nil)
+
+			var debited, credited int64
+			subCalled := false
+			sender := swapShareSender(test.amount, &debited, &credited, &subCalled)
+
+			bw := test.bandwidthFee
+			if bw == 0 {
+				bw = bandwidthFee
+			}
+
+			feeHandler := &KDAFeeHandlerStub{kda: []byte("asset-id"), amount: test.amount}
+			err := feesPool.SwapKAppFee(sender, bw, test.kappFee, feeHandler)
+
+			pool := readPool()
+			if test.wantErr != nil {
+				require.ErrorIs(t, err, test.wantErr)
+				require.False(t, subCalled, "a refused fee payment must not debit the sender")
+				require.Equal(t, int64(0), pool.KDABalance)
+				require.Equal(t, swapTestInitialKLVBalance, pool.KLVBalance)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, test.wantDebit != 0 || test.wantCredit != 0, subCalled)
+			require.Equal(t, test.wantDebit, debited)
+			require.Equal(t, test.wantCredit, credited)
+			require.Equal(t, test.wantDebit, pool.KDABalance)
+			require.Equal(t, swapTestInitialKLVBalance-test.wantCredit, pool.KLVBalance)
+		})
+	}
+}
+
+func createAccountsDB(marshalizer marshal.Marshalizer, accountFactory state.AccountFactory) *state.AccountsDB {
+	hasher := &sha256.Sha256{}
+	trieStorageManager, _ := trie.NewTrieStorageManagerWithoutPruning(mock.NewMemDbMock())
+	tr, _ := trie.NewTrie(trieStorageManager, marshalizer, hasher, 5)
+	adb, _ := state.NewAccountsDB(tr, hasher, marshalizer, accountFactory, core.Normal)
+	return adb
+}
+
+// processingCacher is the real accounts cacher, except that it does not save the swap's stub sender.
+type processingCacher struct {
+	state.AccountsCacher
+}
+
+func (processingCacher) SaveUser(_ state.AccountHandler) error {
+	return nil
+}
+
+// newPoolKApp wires a fee pool over a real accounts cacher, with klvBalance already saved.
+func newPoolKApp(t *testing.T, klvBalance int64) (kapp.KDAFeesPoolKapp, state.AccountsCacher, *state.AccountsDB) {
+	t.Helper()
+
+	marshalizer := marshal.NewProtoMarshalizer()
+	kappsDB := createAccountsDB(marshalizer, factory.NewKAppAccountCreator())
+	accCacher, err := state.NewAccountsCacher(state.ArgsAcccountCacher{
+		Accounts: createAccountsDB(marshalizer, factory.NewAccountCreator()),
+		Kapps:    kappsDB,
+		Peers:    createAccountsDB(marshalizer, factory.NewPeerAccountCreator()),
+	})
+	require.NoError(t, err)
+	accCacher.ResetAll(true)
+	cacher := processingCacher{AccountsCacher: accCacher}
+
+	args := createMockArgsKDAFeesPool()
+	args.Marshalizer = marshalizer
+	feesPool, err := kdafeespool.NewKDAFeesPoolKApp(args)
+	require.NoError(t, err)
+	require.NoError(t, feesPool.SetAccountsCacher(cacher))
+
+	asset := &kapps.KDAData{}
+	require.NoError(t, feesPool.SetKAppController(&mock.KappsControllerMock{
+		KDAKapp: &stub.KDAKappStub{
+			GetKDACalled: func(_ []byte) (state.KAppAccountHandler, *kapps.KDAData, error) {
+				return nil, asset, nil
+			},
+			GetKDAUncachedCalled: func(_ []byte) (*kapps.KDAData, error) {
+				return asset, nil
+			},
+		},
+	}))
+
+	pool, err := marshalizer.Marshal(&kdafeespool.KDAFeesPoolData{
+		OwnerAddress: []byte("owner"),
+		KDA:          []byte("asset-id"),
+		Active:       true,
+		KLVBalance:   klvBalance,
+		FRatioKLV:    1000,
+		FRatioKDA:    100,
+	})
+	require.NoError(t, err)
+
+	app, err := cacher.LoadKApp(kapps.KDAFeesPoolKAppAddress)
+	require.NoError(t, err)
+	require.NoError(t, app.SetStorage([]byte("asset-id"), pool))
+	require.NoError(t, cacher.SaveAll())
+	_, err = kappsDB.Commit()
+	require.NoError(t, err)
+
+	return feesPool, cacher, kappsDB
+}
+
+func TestValidate_ConcurrentWithSwap(t *testing.T) {
+	t.Parallel()
+
+	feesPool, cacher, kappsDB := newPoolKApp(t, swapTestInitialKLVBalance)
+	feeHandler := &KDAFeeHandlerStub{kda: []byte("asset-id"), amount: swapTestQuote}
+
+	// block processing swaps the pool while admission reads it; the assertion is a clean -race run
+	done := make(chan error, 1)
+	go func() {
+		for i := 0; i < 200; i++ {
+			cacher.ResetAll(true)
+			err := feesPool.Swap(&mock.UserAccountHandlerStub{}, swapTestKLVFee, feeHandler)
+			if err == nil {
+				err = cacher.SaveAll()
+			}
+			if err == nil && i%20 == 0 {
+				_, err = kappsDB.Commit()
+			}
+			if err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+
+	for {
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+			return
+		default:
+			require.NoError(t, feesPool.Validate([]byte("sender"), swapTestKLVFee, feeHandler))
+		}
 	}
 }
