@@ -2854,6 +2854,15 @@ const docTemplatenode = `{
                 "address": {
                     "type": "string"
                 },
+                "algorithm": {
+                    "type": "integer"
+                },
+                "algorithmName": {
+                    "type": "string"
+                },
+                "keyId": {
+                    "type": "string"
+                },
                 "weight": {
                     "type": "integer"
                 }
@@ -2996,6 +3005,13 @@ const docTemplatenode = `{
                 "resultCode": {
                     "type": "string"
                 },
+                "scAddresses": {
+                    "description": "SCAddresses lists every smart contract that took part in the transaction: the\ncontract it invoked and every contract that emitted an event while it ran, distinct,\nbech32 encoded and sorted. It is derived from the transaction's logs, so a contract\nthat ran without emitting an event is not listed. Nil when nothing qualifies, and\nthen absent from the document.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "searchOrder": {
                     "type": "integer"
                 },
@@ -3008,6 +3024,12 @@ const docTemplatenode = `{
                         "type": "string"
                     }
                 },
+                "signatures": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/data.TxSignature"
+                    }
+                },
                 "status": {
                     "type": "string"
                 },
@@ -3017,6 +3039,26 @@ const docTemplatenode = `{
                 },
                 "version": {
                     "type": "integer"
+                }
+            }
+        },
+        "data.TxSignature": {
+            "type": "object",
+            "properties": {
+                "algorithm": {
+                    "type": "integer"
+                },
+                "algorithmName": {
+                    "type": "string"
+                },
+                "keyId": {
+                    "type": "string"
+                },
+                "publicKey": {
+                    "type": "string"
+                },
+                "signature": {
+                    "type": "string"
                 }
             }
         },

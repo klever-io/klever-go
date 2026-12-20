@@ -470,6 +470,7 @@ func (cm *commonProcessor) BuildTransaction(
 		Receipts:     receipts,
 		ChainID:      string(tx.RawData.ChainID),
 		Signature:    signatures,
+		Signatures:   ConvertSignatureEnvelope(tx.Signatures),
 	}
 }
 
@@ -2214,9 +2215,12 @@ func (cm *commonProcessor) convertUpdateAccountPermissionContract(updateAccountP
 	for _, p := range updateAccountPermissionContract.Permissions {
 		keys := make([]data.AccKey, 0)
 		for _, k := range p.Signers {
+			address, algorithm := signerIdentity(cm.addressPubkeyConverter, k.Address, uint32(k.Algorithm)) // #nosec G115
 			keys = append(keys, data.AccKey{
-				Address: cm.addressPubkeyConverter.Encode(k.Address),
-				Weight:  k.Weight,
+				Address:         address,
+				Weight:          k.Weight,
+				SignerAlgorithm: algorithm,
+				PublicKey:       hex.EncodeToString(k.PublicKey),
 			})
 		}
 		permissions = append(permissions, data.AccPermission{

@@ -51,9 +51,11 @@ func convertPermissions(
 	for _, p := range perms {
 		keys := make([]data.PermissionKey, 0, len(p.Signers))
 		for _, k := range p.Signers {
+			address, algorithm := signerIdentity(addressPubkeyConverter, k.Address, k.Algorithm)
 			keys = append(keys, data.PermissionKey{
-				Address: addressPubkeyConverter.Encode(k.Address),
-				Weight:  k.Weight,
+				Address:         address,
+				Weight:          k.Weight,
+				SignerAlgorithm: algorithm,
 			})
 		}
 		permissions = append(permissions, data.Permissions{

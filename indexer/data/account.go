@@ -10,6 +10,8 @@ import (
 type PermissionKey struct {
 	Address string `json:"address"`
 	Weight  int64  `json:"weight"`
+	// a signer that is not ed25519 is shown by its algorithm and key id, with an empty address
+	*SignerAlgorithm
 }
 
 type Permissions struct {

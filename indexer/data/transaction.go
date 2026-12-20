@@ -26,6 +26,7 @@ type Transaction struct {
 	Version       uint32                   `json:"version,omitempty"`
 	ChainID       string                   `json:"chainID,omitempty"`
 	Signature     []string                 `json:"signature,omitempty"`
+	Signatures    []TxSignature            `json:"signatures,omitempty"`
 	SearchOrder   uint32                   `json:"searchOrder"`
 	Receipts      []map[string]interface{} `json:"receipts"`
 	Contracts     []*TXContract            `json:"contract"`
@@ -442,6 +443,27 @@ type ConfigMarketplaceContract struct {
 type AccKey struct {
 	Address string `json:"address"`
 	Weight  int64  `json:"weight"`
+	// a signer that is not ed25519 is shown by its algorithm and key id, with an empty address,
+	// and with the public key it registers (KLC-3131)
+	*SignerAlgorithm
+	PublicKey string `json:"publicKey,omitempty"`
+}
+
+// SignerAlgorithm names a permission signer that is not ed25519: its address is a key id, not a
+// public key (KLC-3131). Absent for an ed25519 signer, whose address is its public key.
+type SignerAlgorithm struct {
+	Algorithm     uint32 `json:"algorithm"`
+	AlgorithmName string `json:"algorithmName"`
+	KeyID         string `json:"keyId"`
+}
+
+// TxSignature is one signer of a transaction's signature envelope (field 9), hex encoded
+type TxSignature struct {
+	Algorithm     uint32 `json:"algorithm"`
+	AlgorithmName string `json:"algorithmName"`
+	KeyID         string `json:"keyId"`
+	Signature     string `json:"signature"`
+	PublicKey     string `json:"publicKey,omitempty"`
 }
 
 type AccPermission struct {

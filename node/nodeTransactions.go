@@ -428,6 +428,9 @@ func (n *Node) DecodeTransaction(tx *transaction.Transaction) (*indexerData.Tran
 		ResultCode:   tx.ResultCode.String(),
 		Version:      tx.RawData.Version,
 		ChainID:      string(tx.RawData.ChainID),
+		// both signature fields, as sent: the legacy one (field 2) and the envelope (field 9)
+		Signature:  hexStrings(tx.Signature),
+		Signatures: indexer.ConvertSignatureEnvelope(tx.Signatures),
 	}
 
 	err = cp.DecodeContract(decodedTX, tx, nil, nil, nil, time.Now().Unix())
@@ -443,6 +446,18 @@ func (n *Node) DecodeTransaction(tx *transaction.Transaction) (*indexerData.Tran
 	decodedTX.Hash = hex.EncodeToString(hash)
 
 	return decodedTX, nil
+}
+
+// hexStrings hex encodes each value; nil when there is none
+func hexStrings(values [][]byte) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	encoded := make([]string, 0, len(values))
+	for _, v := range values {
+		encoded = append(encoded, hex.EncodeToString(v))
+	}
+	return encoded
 }
 
 // quietPubkeyConverter returns an empty string for wrong-size input instead of

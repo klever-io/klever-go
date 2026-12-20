@@ -465,6 +465,12 @@ definitions:
     properties:
       address:
         type: string
+      algorithm:
+        type: integer
+      algorithmName:
+        type: string
+      keyId:
+        type: string
       weight:
         type: integer
     type: object
@@ -559,6 +565,16 @@ definitions:
         type: array
       resultCode:
         type: string
+      scAddresses:
+        description: |-
+          SCAddresses lists every smart contract that took part in the transaction: the
+          contract it invoked and every contract that emitted an event while it ran, distinct,
+          bech32 encoded and sorted. It is derived from the transaction's logs, so a contract
+          that ran without emitting an event is not listed. Nil when nothing qualifies, and
+          then absent from the document.
+        items:
+          type: string
+        type: array
       searchOrder:
         type: integer
       sender:
@@ -567,6 +583,10 @@ definitions:
         items:
           type: string
         type: array
+      signatures:
+        items:
+          $ref: '#/definitions/data.TxSignature'
+        type: array
       status:
         type: string
       timestamp:
@@ -574,6 +594,19 @@ definitions:
         type: integer
       version:
         type: integer
+    type: object
+  data.TxSignature:
+    properties:
+      algorithm:
+        type: integer
+      algorithmName:
+        type: string
+      keyId:
+        type: string
+      publicKey:
+        type: string
+      signature:
+        type: string
     type: object
   kapps.AttributesData:
     properties:
