@@ -11,6 +11,7 @@ import (
 	"github.com/klever-io/klever-go/crypto/signing/ed25519"
 	"github.com/klever-io/klever-go/network/api/models"
 	"github.com/klever-io/klever-go/tools"
+	"github.com/klever-io/klever-go/tools/check"
 	"github.com/spf13/cobra"
 )
 
@@ -72,6 +73,11 @@ func subAccount() []*cobra.Command {
 		Args:    cobra.NoArgs,
 		Short:   "export-sk print hex encoded private key from pem file",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// the default key file is allowed to be absent, which leaves no key to export
+			if check.IfNil(privateKey) {
+				return fmt.Errorf("no key loaded from %s", walletPemFile)
+			}
+
 			sk, err := privateKey.ToByteArray()
 			if err != nil {
 				return err

@@ -20,9 +20,21 @@ func LoadKey(pemFile string, skIndex int, converter core.PubkeyConverter, pwd st
 		return nil, nil, "", err
 	}
 
-	encodedSk, pkString, err := tools.LoadSkPkFromPemFile(pemFile, skIndex, pwd)
-	if err != nil {
+	// An empty path names no key file. The loader would resolve it to the working
+	// directory and fail to read it, which is not what `--key-file ""` asks for.
+	if pemFile == "" {
 		return nil, nil, "", nil
+	}
+
+	encodedSk, pkString, err := tools.LoadSkPkFromPemFile(pemFile, skIndex, pwd)
+	// An absent file is not a failure here: the caller decides what it means. Matched by
+	// type only, so a file that is there but cannot be read or decrypted is never taken
+	// for a missing one.
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil, "", nil
+	}
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("loading key file %s: %w", pemFile, err)
 	}
 
 	skBytes, err := hex.DecodeString(string(encodedSk))

@@ -154,9 +154,13 @@ var rootCmd = &cobra.Command{
 
 		if len(multiSign) > 0 {
 			for _, signKey := range multiSign {
-				skPK, _, _, err := utils.LoadKey(signKey, 0, walletPubKeyConverter, pwd, pwdFilePath)
+				skPK, _, addr, err := utils.LoadKey(signKey, 0, walletPubKeyConverter, pwd, pwdFilePath)
 				if err != nil {
 					return err
+				}
+				// LoadKey reports an absent file as no key and no error
+				if len(addr) == 0 {
+					return fmt.Errorf("multi-sign key file %s not found", signKey)
 				}
 
 				suite := ed25519.NewEd25519()
