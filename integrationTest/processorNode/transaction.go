@@ -13,6 +13,7 @@ import (
 	"github.com/klever-io/klever-go/core/process/dataValidators"
 	procTx "github.com/klever-io/klever-go/core/process/transaction"
 	"github.com/klever-io/klever-go/core/versioning"
+	"github.com/klever-io/klever-go/crypto"
 	disabledSig "github.com/klever-io/klever-go/crypto/signing/disabled/singlesig"
 	"github.com/klever-io/klever-go/data/api"
 	"github.com/klever-io/klever-go/data/retriever"
@@ -345,6 +346,38 @@ func (n *ProcessorNode) commonTransactionValidation(
 		txSingleSigner = &disabledSig.DisabledSingleSig{}
 	}
 
+	txValidator, intTx, err := n.newAdmissionSites(tx, whiteListerVerifiedTxs, whiteListRequest, txSingleSigner)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	err = txValidator.CheckDup(intTx.Hash())
+	if err != nil {
+		return nil, nil, err
+	}
+
+	err = intTx.CheckValidity()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if checkSignature {
+		err = intTx.CheckTXSignature()
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	return txValidator, intTx, nil
+}
+
+// newAdmissionSites builds the tx validator and the intercepted form of a transaction
+func (n *ProcessorNode) newAdmissionSites(
+	tx *transaction.Transaction,
+	whiteListerVerifiedTxs process.WhiteListHandler,
+	whiteListRequest process.WhiteListHandler,
+	txSingleSigner crypto.SingleSigner,
+) (process.TxValidator, *procTx.InterceptedTransaction, error) {
 	txValidator, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
 		Accounts:             n.AccountsAdapter,
 		TxStorer:             n.Store.GetStorer(retriever.TransactionUnit),
@@ -357,7 +390,6 @@ func (n *ProcessorNode) commonTransactionValidation(
 		FeeHandler:           n.EconomicsData,
 		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
 	})
-
 	if err != nil {
 		return nil, nil, err
 	}
@@ -388,24 +420,23 @@ func (n *ProcessorNode) commonTransactionValidation(
 		return nil, nil, err
 	}
 
-	err = txValidator.CheckDup(intTx.Hash())
-	if err != nil {
-		return nil, nil, err
-	}
-
-	err = intTx.CheckValidity()
-	if err != nil {
-		return nil, nil, err
-	}
-
-	if checkSignature {
-		err = intTx.CheckTXSignature()
-		if err != nil {
-			return nil, nil, err
-		}
-	}
-
 	return txValidator, intTx, nil
+}
+
+// AdmissionVerdicts runs the two admission sites on a transaction separately and returns each
+// one's verdict: the interceptor's checks, which read no state, and the tx validator's, against
+// the committed state. ValidateTransaction stops at the first of them that refuses.
+func (n *ProcessorNode) AdmissionVerdicts(tx *transaction.Transaction) (interceptor error, validator error, err error) {
+	txValidator, intTx, err := n.newAdmissionSites(tx, n.WhiteListerVerifiedTxs, n.WhiteListHandler, n.TxSingleSigner)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	interceptor = intTx.CheckValidity()
+	if interceptor == nil {
+		interceptor = intTx.CheckTXSignature()
+	}
+	return interceptor, txValidator.CheckTxValidity(intTx), nil
 }
 
 // ValidateTransaction will validate a transaction

@@ -394,11 +394,18 @@ const defaultFeePerPQSignature = 1_000_000
 // addToEveryPool puts a transaction straight into every node's pool, past admission
 func addToEveryPool(t *testing.T, nodes []*processorNode.ProcessorNode, tx *transaction.Transaction) {
 	t.Helper()
-	poolHash, err := tools.CalculateHash(nodes[0].InternalMarshalizer, nodes[0].Hasher, tx.GetRaw())
-	require.NoError(t, err)
+	key := poolKey(t, nodes[0], tx)
 	for _, n := range nodes {
-		n.DataPool.Transactions().AddData(poolHash, tx, 100, "0")
+		n.DataPool.Transactions().AddData(key, tx, 100, "0")
 	}
+}
+
+// poolKey is the key a transaction has in a node's pool
+func poolKey(t *testing.T, node *processorNode.ProcessorNode, tx *transaction.Transaction) []byte {
+	t.Helper()
+	key, err := tools.CalculateHash(node.InternalMarshalizer, node.Hasher, tx.GetRaw())
+	require.NoError(t, err)
+	return key
 }
 
 // KLC-2924: the fee for post-quantum signatures comes from the permission in state when the
