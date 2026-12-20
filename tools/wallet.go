@@ -20,6 +20,16 @@ type key struct {
 	pkBytes []byte
 }
 
+// maxBackupAttempts bounds the search for a backup name that is still free
+const maxBackupAttempts = 1000
+
+// renameFile and nowUnix are variables only so that tests can make the backup rename fail and
+// put several backups in the same second
+var (
+	renameFile = os.Rename
+	nowUnix    = func() int64 { return time.Now().Unix() }
+)
+
 func CreateWallet(walletPemFile string, pwd string, keyGen crypto.KeyGenerator, pubkeyConverter core.PubkeyConverter) ([]byte, string, error) {
 	walletKey, err := generateKey(keyGen)
 	if err != nil {
@@ -107,7 +117,13 @@ func generateFile(walletPemFile string) (*os.File, error) {
 
 	filename := filepath.Join(dir, file)
 	filename = filepath.Clean(filename)
-	backupFileIfExists(filename)
+	err = BackupFileIfExists(filename, func(suffix string) string {
+		return filename + suffix
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	err = os.Remove(filename)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
@@ -122,14 +138,62 @@ func generateFolder(absPath string) error {
 	return os.MkdirAll(absPath, common.DefaultDirPermission)
 }
 
-func backupFileIfExists(filename string) {
-	if _, err := os.Stat(filename); err != nil {
-		if os.IsNotExist(err) {
-			return
-		}
+// BackupFileIfExists moves filename out of the way to a backup name that no file has yet, so that
+// a new file can be written at filename without losing the one that was there. It does nothing
+// if filename does not exist.
+//
+// backupName builds the backup path from a suffix. The suffix is "_<unix seconds>", then
+// "_<unix seconds>_1", "_<unix seconds>_2" and so on while the name is taken. An existing backup
+// is never replaced. If an error is returned, filename is still in place or is at the backup path
+// the error names.
+func BackupFileIfExists(filename string, backupName func(suffix string) string) error {
+	_, err := os.Stat(filename)
+	if os.IsNotExist(err) {
+		return nil
 	}
-	//if we reached here the file probably exists, make a timestamped backup
-	_ = os.Rename(filename, fmt.Sprintf("%s_%d", filename, time.Now().Unix()))
+	if err != nil {
+		return fmt.Errorf("could not check %s before backing it up: %w", filename, err)
+	}
+
+	timestamp := nowUnix()
+	for attempt := 0; attempt < maxBackupAttempts; attempt++ {
+		suffix := fmt.Sprintf("_%d", timestamp)
+		if attempt > 0 {
+			suffix = fmt.Sprintf("%s_%d", suffix, attempt)
+		}
+		candidate := backupName(suffix)
+
+		// os.Rename replaces an existing target, so the name is reserved first: O_EXCL lets a single
+		// caller, in this or in any other process, create it, and the rename below then replaces
+		// nothing but that empty placeholder
+		placeholder, errReserve := os.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, common.FileModeUserReadWrite)
+		if os.IsExist(errReserve) {
+			continue
+		}
+		if errReserve != nil {
+			return fmt.Errorf("could not back up %s: reserving %s: %w", filename, candidate, errReserve)
+		}
+
+		// closed before the rename, as Windows does not replace a file that is open
+		err = placeholder.Close()
+		if err == nil {
+			err = renameFile(filename, candidate)
+		}
+		if err != nil {
+			// a rename can report an error after it moved the file (a retried request on a network
+			// file system), so the candidate is removed only while it is still the empty placeholder
+			info, errStat := os.Lstat(candidate)
+			if errStat == nil && info.Mode().IsRegular() && info.Size() == 0 {
+				_ = os.Remove(candidate)
+			}
+
+			return fmt.Errorf("could not back up %s to %s: %w", filename, candidate, err)
+		}
+
+		return nil
+	}
+
+	return fmt.Errorf("could not back up %s: no free backup name after %d attempts", filename, maxBackupAttempts)
 }
 
 func PemFromSK(skBytes []byte, walletPemFile string, pwd string, keyGen crypto.KeyGenerator, pubkeyConverter core.PubkeyConverter) (string, error) {
