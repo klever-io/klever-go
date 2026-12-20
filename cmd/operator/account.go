@@ -73,12 +73,7 @@ func subAccount() []*cobra.Command {
 		Args:    cobra.NoArgs,
 		Short:   "export-sk print hex encoded private key from pem file",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			// the default key file is allowed to be absent, which leaves no key to export
-			if check.IfNil(privateKey) {
-				return fmt.Errorf("no key loaded from %s", walletPemFile)
-			}
-
-			sk, err := privateKey.ToByteArray()
+			sk, err := loadedSecretKey()
 			if err != nil {
 				return err
 			}
@@ -411,4 +406,14 @@ func init() {
 	}
 	cmdAccount.AddCommand(subAccount()...)
 	rootCmd.AddCommand(cmdAccount)
+}
+
+// loadedSecretKey returns the bytes of the key the command loaded. The default key file is
+// allowed to be absent, which leaves no key.
+func loadedSecretKey() ([]byte, error) {
+	if check.IfNil(privateKey) {
+		return nil, fmt.Errorf("no key loaded from %s", walletPemFile)
+	}
+
+	return privateKey.ToByteArray()
 }

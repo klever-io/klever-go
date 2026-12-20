@@ -161,39 +161,47 @@ func BackupFileIfExists(filename string, backupName func(suffix string) string) 
 		if attempt > 0 {
 			suffix = fmt.Sprintf("%s_%d", suffix, attempt)
 		}
-		candidate := backupName(suffix)
 
-		// os.Rename replaces an existing target, so the name is reserved first: O_EXCL lets a single
-		// caller, in this or in any other process, create it, and the rename below then replaces
-		// nothing but that empty placeholder
-		placeholder, errReserve := os.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, common.FileModeUserReadWrite)
-		if os.IsExist(errReserve) {
-			continue
+		moved, errMove := moveToFreeName(filename, filepath.Clean(backupName(suffix)))
+		if moved || errMove != nil {
+			return errMove
 		}
-		if errReserve != nil {
-			return fmt.Errorf("could not back up %s: reserving %s: %w", filename, candidate, errReserve)
-		}
-
-		// closed before the rename, as Windows does not replace a file that is open
-		err = placeholder.Close()
-		if err == nil {
-			err = renameFile(filename, candidate)
-		}
-		if err != nil {
-			// a rename can report an error after it moved the file (a retried request on a network
-			// file system), so the candidate is removed only while it is still the empty placeholder
-			info, errStat := os.Lstat(candidate)
-			if errStat == nil && info.Mode().IsRegular() && info.Size() == 0 {
-				_ = os.Remove(candidate)
-			}
-
-			return fmt.Errorf("could not back up %s to %s: %w", filename, candidate, err)
-		}
-
-		return nil
 	}
 
 	return fmt.Errorf("could not back up %s: no free backup name after %d attempts", filename, maxBackupAttempts)
+}
+
+// moveToFreeName renames filename to candidate if no file has that name yet. It reports false and
+// no error when the name is taken, so that the caller can try the next one.
+func moveToFreeName(filename string, candidate string) (bool, error) {
+	// os.Rename replaces an existing target, so the name is reserved first: O_EXCL lets a single
+	// caller, in this or in any other process, create it, and the rename below then replaces
+	// nothing but that empty placeholder
+	placeholder, err := os.OpenFile(filepath.Clean(candidate), os.O_CREATE|os.O_EXCL|os.O_WRONLY, common.FileModeUserReadWrite)
+	if os.IsExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("could not back up %s: reserving %s: %w", filename, candidate, err)
+	}
+
+	// closed before the rename, as Windows does not replace a file that is open
+	err = placeholder.Close()
+	if err == nil {
+		err = renameFile(filename, candidate)
+	}
+	if err != nil {
+		// a rename can report an error after it moved the file (a retried request on a network
+		// file system), so the candidate is removed only while it is still the empty placeholder
+		info, errStat := os.Lstat(candidate)
+		if errStat == nil && info.Mode().IsRegular() && info.Size() == 0 {
+			_ = os.Remove(candidate)
+		}
+
+		return false, fmt.Errorf("could not back up %s to %s: %w", filename, candidate, err)
+	}
+
+	return true, nil
 }
 
 func PemFromSK(skBytes []byte, walletPemFile string, pwd string, keyGen crypto.KeyGenerator, pubkeyConverter core.PubkeyConverter) (string, error) {
