@@ -61,6 +61,9 @@ var marshalizer = marshal.NewProtoMarshalizer()
 // only fires in the tests that target it explicitly.
 const testChronologySlotIndex = int64(1000)
 
+// mockAccountsRootHash is the user-accounts root of createMockMetaArguments
+var mockAccountsRootHash = []byte("mock accounts root hash")
+
 func createMockMetaArguments() blproc.ArgMetaProcessor {
 	mdp := initDataPool([]byte("tx_hash"))
 
@@ -73,6 +76,10 @@ func createMockMetaArguments() blproc.ArgMetaProcessor {
 	accountsDb[state.UserAccountsState] = &mock.AccountsStub{
 		CommitCalled: func() ([]byte, error) {
 			return nil, nil
+		},
+		// a healthy trie always has a root; the stub's default error now fails the block
+		RootHashCalled: func() ([]byte, error) {
+			return mockAccountsRootHash, nil
 		},
 	}
 	accountsDb[state.PeerAccountsState] = &mock.AccountsStub{
@@ -2552,6 +2559,7 @@ func TestMetaProcessor_CreateBlockCreateHeaderProcessBlock(t *testing.T) {
 	headerHandler := mp.CreateNewHeader(slot, nonce)
 	headerHandler.SetParentHash(hash)
 	headerHandler.SetKAppsTrieRoot(kappsRootHash)
+	headerHandler.SetTrieRoot(mockAccountsRootHash)
 
 	err = mp.ProcessBlock(headerHandler, func() time.Duration { return time.Second })
 	assert.Nil(t, err)
@@ -5389,4 +5397,97 @@ func TestMetaProcessor_CheckStateAvailableShouldErrWhenValidatorsStateWasPruned(
 	rootHash, err = peerAccounts.RootHash()
 	require.NoError(t, err)
 	assert.Equal(t, block3.GetValidatorsTrieRoot(), rootHash)
+}
+
+// rootHashFailingAccounts keeps the wrapped adapter working and fails only RootHash
+type rootHashFailingAccounts struct {
+	state.AccountsAdapter
+	err error
+}
+
+func (a *rootHashFailingAccounts) RootHash() ([]byte, error) {
+	return nil, a.err
+}
+
+func TestMetaProcessor_CreateBlockRootHashFailure(t *testing.T) {
+	t.Parallel()
+
+	expectedErr := errors.New("root hash failed")
+	accountsRoot := []byte("accounts root hash")
+
+	tests := []struct {
+		name        string
+		prepare     func(arguments *blproc.ArgMetaProcessor)
+		errContains string
+	}{
+		{
+			name: "accounts trie root hash fails",
+			prepare: func(arguments *blproc.ArgMetaProcessor) {
+				arguments.AccountsDB[state.UserAccountsState] = &mock.AccountsStub{
+					RootHashCalled: func() ([]byte, error) { return nil, expectedErr },
+				}
+			},
+			errContains: "applyHeader: accounts trie root hash",
+		},
+		{
+			name: "kapps trie root hash fails",
+			prepare: func(arguments *blproc.ArgMetaProcessor) {
+				arguments.AccountsDB[state.UserAccountsState] = &mock.AccountsStub{
+					RootHashCalled: func() ([]byte, error) { return accountsRoot, nil },
+				}
+				arguments.AccountsDB[state.KAppAccountsState] = &rootHashFailingAccounts{
+					AccountsAdapter: arguments.AccountsDB[state.KAppAccountsState],
+					err:             expectedErr,
+				}
+			},
+			errContains: "applyHeader: kapps trie root hash",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			arguments := createMockMetaArguments()
+			tt.prepare(&arguments)
+
+			mp, err := blproc.NewMetaProcessor(arguments)
+			require.NoError(t, err)
+			pc, _ := kapps.NewProposalController(arguments.ForkController)
+			_ = mp.SetProposalController(pc)
+
+			blk := &block.Block{Header: &block.BlockHeader{Nonce: 1, Slot: 1}}
+			created, err := mp.CreateBlock(blk, func() bool { return true })
+
+			require.ErrorIs(t, err, expectedErr)
+			require.ErrorContains(t, err, tt.errContains)
+			assert.Nil(t, created, "no header is built when a trie root cannot be computed")
+		})
+	}
+}
+
+func TestMetaProcessor_CreateBlockStampsComputedTrieRoots(t *testing.T) {
+	t.Parallel()
+
+	accountsRoot := []byte("accounts root hash")
+
+	arguments := createMockMetaArguments()
+	arguments.AccountsDB[state.UserAccountsState] = &mock.AccountsStub{
+		RootHashCalled: func() ([]byte, error) { return accountsRoot, nil },
+	}
+
+	mp, err := blproc.NewMetaProcessor(arguments)
+	require.NoError(t, err)
+	pc, _ := kapps.NewProposalController(arguments.ForkController)
+	_ = mp.SetProposalController(pc)
+
+	created, err := mp.CreateBlock(&block.Block{Header: &block.BlockHeader{Nonce: 1, Slot: 1}}, func() bool { return true })
+	require.NoError(t, err)
+
+	kAppsRoot, err := arguments.AccountsDB[state.KAppAccountsState].RootHash()
+	require.NoError(t, err)
+
+	assert.Equal(t, accountsRoot, created.GetTrieRoot())
+	assert.Equal(t, kAppsRoot, created.GetKAppsTrieRoot())
+	assert.NotEmpty(t, created.GetKAppsTrieRoot())
 }

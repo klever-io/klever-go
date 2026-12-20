@@ -557,3 +557,51 @@ func Test_CheckStateAvailable(t *testing.T) {
 		})
 	}
 }
+
+func newStateRootTestProcessor(rootHash func() ([]byte, error)) *baseProcessor {
+	return &baseProcessor{
+		accountsDB: map[state.AccountsDbIdentifier]state.AccountsAdapter{
+			state.UserAccountsState: &mock.AccountsStub{RootHashCalled: rootHash},
+			state.KAppAccountsState: &mock.AccountsStub{RootHashCalled: rootHash},
+		},
+	}
+}
+
+func Test_verifyStateRoot(t *testing.T) {
+	t.Parallel()
+
+	computedRoot := make([]byte, 32)
+	computedRoot[0] = 7
+	otherRoot := make([]byte, 32)
+	otherRoot[0] = 1
+
+	failingRootHash := func() ([]byte, error) { return nil, errors.New("root hash failed") }
+	healthyRootHash := func() ([]byte, error) { return computedRoot, nil }
+
+	tests := []struct {
+		name       string
+		rootHash   func() ([]byte, error)
+		headerRoot []byte
+		want       bool
+	}{
+		// a trie whose root cannot be computed matches no header root (KLC-3113)
+		{name: "root hash fails, nil header root", rootHash: failingRootHash, headerRoot: nil, want: false},
+		{name: "root hash fails, empty header root", rootHash: failingRootHash, headerRoot: []byte{}, want: false},
+		{name: "root hash fails, 32-byte header root", rootHash: failingRootHash, headerRoot: otherRoot, want: false},
+		{name: "healthy trie, matching header root", rootHash: healthyRootHash, headerRoot: computedRoot, want: true},
+		{name: "healthy trie, different header root", rootHash: healthyRootHash, headerRoot: otherRoot, want: false},
+		{name: "healthy trie, nil header root", rootHash: healthyRootHash, headerRoot: nil, want: false},
+		{name: "healthy trie, empty header root", rootHash: healthyRootHash, headerRoot: []byte{}, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			bp := newStateRootTestProcessor(tt.rootHash)
+
+			assert.Equal(t, tt.want, bp.verifyStateRootAccount(tt.headerRoot), "verifyStateRootAccount")
+			assert.Equal(t, tt.want, bp.verifyStateRootKApp(tt.headerRoot), "verifyStateRootKApp")
+		})
+	}
+}
