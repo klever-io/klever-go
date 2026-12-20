@@ -239,31 +239,71 @@ func TestUpdatePeerListStatus_VersionEnforcement(t *testing.T) {
 		return peerAcc
 	}
 
-	t.Run("outdated validator is demoted to observer", func(t *testing.T) {
-		v := setupValidatorsKApp(t)
-		val := &ValidatorData{SelfStake: minSelf, AttestedVersion: "v1.8.0"}
-		peerAcc := newPeer(t, state.List_eligible)
+	newTracker := func() *electionTracker {
+		return &electionTracker{
+			params:            kapp.ElectionParams{Randomness: []byte("rand"), MinNodes: 1, NodesToShuffle: 1},
+			seen:              make(map[string]struct{}),
+			candidates:        make(map[string]electedDemotion),
+			versionCandidates: make(map[string][]byte),
+		}
+	}
+	owner := []byte("owner")
 
-		v.updatePeerListStatus(val, peerAcc, minSelf, minTotal, totalDelegated, enforced)
-		assert.Equal(t, state.List_observer, peerAcc.GetList())
+	t.Run("outdated eligible validator becomes a budgeted demotion candidate", func(t *testing.T) {
+		v := setupValidatorsKApp(t)
+		val := &ValidatorData{SelfStake: minSelf, AttestedVersion: "v1.8.0", BlsPubKey: []byte("peer")}
+		peerAcc := newPeer(t, state.List_eligible)
+		tracker := newTracker()
+
+		v.updatePeerListStatusForElection(tracker, owner, val, peerAcc, minSelf, minTotal, totalDelegated, enforced)
+		assert.Equal(t, state.List_eligible, peerAcc.GetList(), "demotion is applied after the loop, under the seat budget")
+		assert.Equal(t, owner, tracker.versionCandidates["peer"])
+		assert.False(t, val.VersionDemoted)
 	})
 
-	t.Run("validator without attestation is demoted to observer", func(t *testing.T) {
+	t.Run("validator without attestation becomes a demotion candidate", func(t *testing.T) {
 		v := setupValidatorsKApp(t)
-		val := &ValidatorData{SelfStake: minSelf}
+		val := &ValidatorData{SelfStake: minSelf, BlsPubKey: []byte("peer")}
 		peerAcc := newPeer(t, state.List_eligible)
+		tracker := newTracker()
 
-		v.updatePeerListStatus(val, peerAcc, minSelf, minTotal, totalDelegated, enforced)
-		assert.Equal(t, state.List_observer, peerAcc.GetList())
+		v.updatePeerListStatusForElection(tracker, owner, val, peerAcc, minSelf, minTotal, totalDelegated, enforced)
+		assert.Contains(t, tracker.versionCandidates, "peer")
 	})
 
-	t.Run("elected outdated validator is demoted to observer", func(t *testing.T) {
+	t.Run("elected outdated validator joins the tracker's seat budget", func(t *testing.T) {
 		v := setupValidatorsKApp(t)
-		val := &ValidatorData{SelfStake: minSelf, AttestedVersion: "v1.8.0"}
+		val := &ValidatorData{SelfStake: minSelf, AttestedVersion: "v1.8.0", BlsPubKey: []byte("peer")}
 		peerAcc := newPeer(t, state.List_elected)
+		tracker := newTracker()
 
-		v.updatePeerListStatus(val, peerAcc, minSelf, minTotal, totalDelegated, enforced)
-		assert.Equal(t, state.List_observer, peerAcc.GetList())
+		v.updatePeerListStatusForElection(tracker, owner, val, peerAcc, minSelf, minTotal, totalDelegated, enforced)
+		assert.Equal(t, state.List_elected, peerAcc.GetList())
+		assert.Equal(t, electedDemotion{ownerAddress: owner, list: state.List_observer, versionDemoted: true}, tracker.candidates["peer"])
+		assert.NotContains(t, tracker.versionCandidates, "peer")
+	})
+
+	t.Run("stake shortfall does not shield an elected outdated validator", func(t *testing.T) {
+		v := setupValidatorsKApp(t)
+		val := &ValidatorData{SelfStake: minSelf, AttestedVersion: "v1.8.0", BlsPubKey: []byte("peer")}
+		peerAcc := newPeer(t, state.List_elected)
+		tracker := newTracker()
+
+		v.updatePeerListStatusForElection(tracker, owner, val, peerAcc, minSelf, minTotal, minTotal-1, enforced)
+		assert.Equal(t, electedDemotion{ownerAddress: owner, list: state.List_waiting, versionDemoted: true}, tracker.candidates["peer"],
+			"leaves through the stake list but stays marked, so recovered stake alone does not bring it back")
+	})
+
+	t.Run("without guards an elected outdated validator is only a stake candidate", func(t *testing.T) {
+		v := setupValidatorsKApp(t)
+		val := &ValidatorData{SelfStake: minSelf, AttestedVersion: "v1.8.0", BlsPubKey: []byte("peer")}
+		peerAcc := newPeer(t, state.List_elected)
+		tracker := newTracker()
+
+		guardFailed := versionEnforcement{active: true, required: "v1.9.0"}
+		v.updatePeerListStatusForElection(tracker, owner, val, peerAcc, minSelf, minTotal, totalDelegated, guardFailed)
+		assert.NotContains(t, tracker.candidates, "peer")
+		assert.Equal(t, state.List_elected, peerAcc.GetList())
 	})
 
 	t.Run("attested validator stays eligible", func(t *testing.T) {
@@ -332,16 +372,36 @@ func TestUpdatePeerListStatus_VersionEnforcement(t *testing.T) {
 		assert.Equal(t, state.List_eligible, peerAcc.GetList())
 	})
 
-	t.Run("guard lapse keeps unattested stake-shortfall returners out", func(t *testing.T) {
-		for _, from := range []state.List{state.List_inactive, state.List_waiting, state.List_leaving} {
+	t.Run("guard lapse keeps version-demoted stake-shortfall returners out", func(t *testing.T) {
+		for _, from := range []state.List{state.List_inactive, state.List_waiting} {
 			v := setupValidatorsKApp(t)
-			val := &ValidatorData{SelfStake: minSelf, AttestedVersion: "v1.8.0"}
+			val := &ValidatorData{SelfStake: minSelf, AttestedVersion: "v1.8.0", VersionDemoted: true}
 			peerAcc := newPeer(t, from)
 
 			guardFailed := versionEnforcement{active: true, required: "v1.9.0"}
 			v.updatePeerListStatus(val, peerAcc, minSelf, minTotal, totalDelegated, guardFailed)
-			assert.Equal(t, state.List_observer, peerAcc.GetList(), "from %s: no unattested entry into the electable set on guard lapse", from)
+			assert.Equal(t, state.List_observer, peerAcc.GetList(), "from %s: a version demotion holds until a satisfying attestation", from)
 		}
+	})
+
+	t.Run("guard lapse lets never-demoted returners back, e.g. after unjail", func(t *testing.T) {
+		v := setupValidatorsKApp(t)
+		val := &ValidatorData{SelfStake: minSelf, AttestedVersion: "v1.8.0"}
+		peerAcc := newPeer(t, state.List_waiting)
+
+		guardFailed := versionEnforcement{active: true, required: "v1.9.0"}
+		v.updatePeerListStatus(val, peerAcc, minSelf, minTotal, totalDelegated, guardFailed)
+		assert.Equal(t, state.List_eligible, peerAcc.GetList(), "only a version demotion keeps a validator out while the guards lapse")
+	})
+
+	t.Run("satisfying attestation clears the version demotion", func(t *testing.T) {
+		v := setupValidatorsKApp(t)
+		val := &ValidatorData{SelfStake: minSelf, AttestedVersion: "v1.9.0", VersionDemoted: true}
+		peerAcc := newPeer(t, state.List_observer)
+
+		v.updatePeerListStatus(val, peerAcc, minSelf, minTotal, totalDelegated, enforced)
+		assert.Equal(t, state.List_eligible, peerAcc.GetList())
+		assert.False(t, val.VersionDemoted)
 	})
 
 	t.Run("guard lapse lets attested stake-shortfall returners in", func(t *testing.T) {
@@ -356,17 +416,15 @@ func TestUpdatePeerListStatus_VersionEnforcement(t *testing.T) {
 
 	t.Run("stake shortfall does not launder a version demotion", func(t *testing.T) {
 		v := setupValidatorsKApp(t)
-		val := &ValidatorData{SelfStake: minSelf, AttestedVersion: "v1.8.0"}
-		peerAcc := newPeer(t, state.List_eligible)
-
-		// epoch 1: guards hold, the outdated validator is demoted
-		v.updatePeerListStatus(val, peerAcc, minSelf, minTotal, totalDelegated, enforced)
-		require.Equal(t, state.List_observer, peerAcc.GetList())
+		// epoch 1: demoted for its version (as applyDemotions/demoteEligibleForVersion do)
+		val := &ValidatorData{SelfStake: minSelf, AttestedVersion: "v1.8.0", VersionDemoted: true}
+		peerAcc := newPeer(t, state.List_observer)
 
 		// epoch 2: self stake drops below the minimum, the stake check takes over
 		val.SelfStake = minSelf - 1
 		v.updatePeerListStatus(val, peerAcc, minSelf, minTotal, totalDelegated, enforced)
 		require.Equal(t, state.List_inactive, peerAcc.GetList())
+		require.True(t, val.VersionDemoted, "the stake path keeps the mark")
 
 		// epoch 3: stake recovers while the guards have lapsed, attestation still stale
 		val.SelfStake = minSelf
@@ -384,14 +442,15 @@ func TestUpdatePeerListStatus_VersionEnforcement(t *testing.T) {
 		assert.Equal(t, state.List_eligible, peerAcc.GetList(), "mechanism off means nobody is held back")
 	})
 
-	t.Run("stale attestation is demoted", func(t *testing.T) {
+	t.Run("stale attestation is a demotion candidate", func(t *testing.T) {
 		v := setupValidatorsKApp(t)
-		val := &ValidatorData{SelfStake: minSelf, AttestedVersion: "v99.9.9", AttestedEpoch: 5}
+		val := &ValidatorData{SelfStake: minSelf, AttestedVersion: "v99.9.9", AttestedEpoch: 5, BlsPubKey: []byte("peer")}
 		peerAcc := newPeer(t, state.List_eligible)
+		tracker := newTracker()
 
 		fresh := versionEnforcement{active: true, demote: true, required: "v1.9.0", minAttestedEpoch: 10}
-		v.updatePeerListStatus(val, peerAcc, minSelf, minTotal, totalDelegated, fresh)
-		assert.Equal(t, state.List_observer, peerAcc.GetList(), "old inflated attestation must not count")
+		v.updatePeerListStatusForElection(tracker, owner, val, peerAcc, minSelf, minTotal, totalDelegated, fresh)
+		assert.Contains(t, tracker.versionCandidates, "peer", "old inflated attestation must not count")
 	})
 
 	t.Run("stake checks take precedence over version", func(t *testing.T) {
@@ -847,10 +906,13 @@ func TestProcessEconomicsEndOfEpoch_VersionDemotionAndRestore(t *testing.T) {
 	t.Parallel()
 
 	const currentEpoch = uint32(10)
+	// version demotions only run under the fixAuditChangesV7 election tracker
+	election := kapp.ElectionParams{Randomness: []byte("rand"), MinNodes: 2, NodesToShuffle: 2}
 
 	setupEconomics := func(t *testing.T) *validatorsKApp {
 		v := setupValidatorsKApp(t)
 		addFunctionalCacher(t, v)
+		v.forkController.(*mock.ForkControllerStub).FixAuditChangesV7Value = true
 
 		mockProposalController := &mock.ProposalControllerStub{
 			GetParameterIntCalled: func(param kapps.EnumParameter) int64 {
@@ -944,7 +1006,7 @@ func TestProcessEconomicsEndOfEpoch_VersionDemotionAndRestore(t *testing.T) {
 			"owner3": "v1.8.0",
 		})
 
-		require.NoError(t, v.ProcessEconomicsEndOfEpoch(currentEpoch, infos, kapp.ElectionParams{}))
+		require.NoError(t, v.ProcessEconomicsEndOfEpoch(currentEpoch, infos, election))
 
 		outdatedPeer, err := v.accountsCacher.GetExistingPeer([]byte("bls_owner3"))
 		require.NoError(t, err)
@@ -971,7 +1033,7 @@ func TestProcessEconomicsEndOfEpoch_VersionDemotionAndRestore(t *testing.T) {
 				info.List = state.List_observer.String()
 			}
 		}
-		require.NoError(t, v.ProcessEconomicsEndOfEpoch(currentEpoch+1, infos, kapp.ElectionParams{}))
+		require.NoError(t, v.ProcessEconomicsEndOfEpoch(currentEpoch+1, infos, election))
 
 		restoredPeer, err := v.accountsCacher.GetExistingPeer([]byte("bls_owner3"))
 		require.NoError(t, err)
@@ -986,7 +1048,7 @@ func TestProcessEconomicsEndOfEpoch_VersionDemotionAndRestore(t *testing.T) {
 			"owner3": "",
 		})
 
-		require.NoError(t, v.ProcessEconomicsEndOfEpoch(currentEpoch, infos, kapp.ElectionParams{}))
+		require.NoError(t, v.ProcessEconomicsEndOfEpoch(currentEpoch, infos, election))
 
 		for _, blsKey := range []string{"bls_owner1", "bls_owner2", "bls_owner3"} {
 			peerAcc, err := v.accountsCacher.GetExistingPeer([]byte(blsKey))
@@ -1004,11 +1066,86 @@ func TestProcessEconomicsEndOfEpoch_VersionDemotionAndRestore(t *testing.T) {
 			"owner3": "",
 		})
 
-		require.NoError(t, v.ProcessEconomicsEndOfEpoch(9, infos, kapp.ElectionParams{}))
+		require.NoError(t, v.ProcessEconomicsEndOfEpoch(9, infos, election))
 
 		outdatedPeer, err := v.accountsCacher.GetExistingPeer([]byte("bls_owner3"))
 		require.NoError(t, err)
 		assert.Equal(t, state.List_eligible, outdatedPeer.GetList())
+	})
+
+	t.Run("no demotion without the election tracker", func(t *testing.T) {
+		v := setupEconomics(t)
+		v.forkController.(*mock.ForkControllerStub).FixAuditChangesV7Value = false
+		infos := buildStorage(t, v, map[string]string{
+			"owner1": "v1.9.0",
+			"owner2": "v1.9.0",
+			"owner3": "v1.8.0",
+		})
+
+		require.NoError(t, v.ProcessEconomicsEndOfEpoch(currentEpoch, infos, election))
+
+		outdatedPeer, err := v.accountsCacher.GetExistingPeer([]byte("bls_owner3"))
+		require.NoError(t, err)
+		assert.Equal(t, state.List_eligible, outdatedPeer.GetList(), "without a seat budget nothing is demoted")
+	})
+
+	t.Run("eligible demotions stop at the node minimum", func(t *testing.T) {
+		v := setupEconomics(t)
+		infos := buildStorage(t, v, map[string]string{
+			"owner1": "v1.9.0",
+			"owner2": "v1.9.0",
+			"owner3": "v1.9.0",
+			"owner4": "v1.9.0",
+			"owner5": "v1.8.0",
+			"owner6": "v1.8.0",
+		})
+
+		fiveNodes := election
+		fiveNodes.MinNodes = 5
+		require.NoError(t, v.ProcessEconomicsEndOfEpoch(currentEpoch, infos, fiveNodes))
+
+		app, err := v.getKApp()
+		require.NoError(t, err)
+		electable, demoted := 0, 0
+		for _, owner := range []string{"owner1", "owner2", "owner3", "owner4", "owner5", "owner6"} {
+			peerAcc, errPeer := v.accountsCacher.GetExistingPeer([]byte("bls_" + owner))
+			require.NoError(t, errPeer)
+			val, errVal := v.getValidator(app, []byte(owner))
+			require.NoError(t, errVal)
+			switch peerAcc.GetList() {
+			case state.List_eligible, state.List_elected:
+				electable++
+			case state.List_observer:
+				demoted++
+				assert.True(t, val.VersionDemoted, "%s demoted for its version must be marked", owner)
+			}
+		}
+		assert.Equal(t, 5, electable, "one of the two outdated validators keeps its list to hold MinNodes")
+		assert.Equal(t, 1, demoted)
+	})
+
+	t.Run("a rotated key does not count its owner twice in the guards", func(t *testing.T) {
+		v := setupEconomics(t)
+		infos := buildStorage(t, v, map[string]string{
+			"owner1": "v1.9.0",
+			"owner2": "v1.8.0",
+			"owner3": "",
+		})
+		// owner1 rotated its key twice: the revoked keys stay in the infos on their old list
+		for i := 0; i < 2; i++ {
+			infos = append(infos, &state.ValidatorInfo{
+				OwnerAddress:    []byte("owner1"),
+				PublicKey:       []byte(fmt.Sprintf("bls_owner1_old%d", i)),
+				List:            state.List_eligible.String(),
+				IsPubKeyRevoked: true,
+			})
+		}
+		app, err := v.getKApp()
+		require.NoError(t, err)
+
+		tally := v.tallyElectableVersions(app, infos, versionEnforcement{active: true, required: "v1.9.0"})
+		assert.Equal(t, 3, tally.electable)
+		assert.Equal(t, 1, tally.satisfied, "1 of 3 attested: no supermajority, however often owner1 rotated")
 	})
 }
 

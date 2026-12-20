@@ -29,10 +29,11 @@ type versionEnforcement struct {
 	// active reports that a specific node version is required for the target epoch
 	// (versionAttestation fork enabled and a non-wildcard versionsByEpochs entry)
 	active bool
-	// demote reports that the safety guards passed and unsatisfied validators are
-	// demoted to the observer list this epoch. When active is set but demote is not,
-	// no new demotions happen, and already-demoted observers stay demoted until they
-	// attest a satisfying version (prevents unattested restore/demote oscillation).
+	// demote reports that the safety guards passed and unsatisfied validators become
+	// candidates for demotion to the observer list this epoch, within the election
+	// tracker's seat budget. When active is set but demote is not, no new demotions
+	// happen, and validators already demoted (VersionDemoted) stay on the observer list
+	// until they attest a satisfying version (prevents restore/demote oscillation).
 	demote bool
 	// required is the version demanded for the target epoch
 	required string
@@ -270,13 +271,25 @@ func (v *validatorsKApp) tallyElectableVersions(
 	enforcement versionEnforcement,
 ) versionTally {
 	var tally versionTally
+	counted := make(map[string]struct{}, len(validatorInfos))
 
 	for _, info := range validatorInfos {
+		// A rotated BLS key stays in validatorInfos, revoked but still on its old list
+		// (the reset skips revoked keys), and every entry resolves to the owner's live
+		// key below: without this skip and the per-owner dedup, each rotation would count
+		// the same validator again (as countSeats avoids for the election tracker).
+		if info.IsPubKeyRevoked {
+			continue
+		}
 		switch info.List {
 		case string(core.ElectedList), string(core.EligibleList):
 		default:
 			continue
 		}
+		if _, ok := counted[string(info.OwnerAddress)]; ok {
+			continue
+		}
+		counted[string(info.OwnerAddress)] = struct{}{}
 		// isElectedSnapshot is only the fallback classification used when the live peer
 		// account can't be loaded below; a successful load always takes precedence.
 		isElectedSnapshot := info.List == string(core.ElectedList)
@@ -330,6 +343,25 @@ func (v *validatorsKApp) tallyElectableVersions(
 	}
 
 	return tally
+}
+
+// versionEnforcementForElection computes the epoch's version enforcement and withholds new
+// demotions when there is no election tracker (fixAuditChangesV7 not active, or no node
+// minimum configured): version demotions are only ever applied under its seat budget.
+func (v *validatorsKApp) versionEnforcementForElection(
+	app state.KAppAccountHandler,
+	validatorInfos []*state.ValidatorInfo,
+	targetEpoch uint32,
+	tracker *electionTracker,
+) versionEnforcement {
+	enforcement := v.computeVersionEnforcement(app, validatorInfos, targetEpoch)
+	if enforcement.demote && tracker == nil {
+		log.Warn("version demotion skipped: no election tracker for this epoch",
+			"targetEpoch", targetEpoch)
+		enforcement.demote = false
+	}
+
+	return enforcement
 }
 
 // computeVersionEnforcement decides, once per end-of-epoch processing, whether validators

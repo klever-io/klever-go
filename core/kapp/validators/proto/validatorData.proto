@@ -28,6 +28,9 @@ message ValidatorData {
 
     string              AttestedVersion  = 27 [json_name = "attestedVersion"];
     uint32              AttestedEpoch    = 28 [json_name = "attestedEpoch"];
+    // set when version enforcement moves the validator out of the electable set; it
+    // stays out, whatever its stake does, until it attests a satisfying version
+    bool                VersionDemoted   = 29 [json_name = "versionDemoted"];
 }
 
 message PeerData {

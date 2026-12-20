@@ -84,6 +84,16 @@ func (e EnableEpochs) Validate() error {
 			e.FixAuditChangesV7, e.FixAuditChangesV6)
 	}
 
+	// Version demotions run through the fixAuditChangesV7 election tracker, which bounds
+	// them by the elected-seat floor; without it nothing is demoted, so an earlier
+	// versionAttestation would only record attestations and never enforce them. A
+	// versionAttestation left at the placeholder is not a real schedule, so it is not checked.
+	if e.VersionAttestation != 0 && e.VersionAttestation < e.FixAuditChangesV7 {
+		return fmt.Errorf("versionAttestation (%d) must not be before fixAuditChangesV7 (%d), "+
+			"otherwise version demotions have no seat budget and are skipped",
+			e.VersionAttestation, e.FixAuditChangesV7)
+	}
+
 	return nil
 }
 

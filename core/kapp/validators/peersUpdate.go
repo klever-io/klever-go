@@ -367,28 +367,16 @@ func (v *validatorsKApp) updateValidatorJailStatus(val *ValidatorData, peerAcc s
 	}
 }
 
-// resolveVersionEnforcedList returns the list a stake-satisfying validator belongs on when
-// a version requirement is active and the validator does not satisfy it: demoted to observer
-// while the demotion guards hold. When they lapse nobody new is demoted, so validators that
-// are electable right now (eligible or elected) keep their list, but nobody enters the
-// electable set without a satisfying attestation either. That covers already-demoted
-// observers (no oscillation) and validators coming back from a stake shortfall
-// (inactive/waiting): otherwise a version-demoted observer could drop below the stake
-// minimum for one epoch and return as eligible with the same stale attestation.
-func resolveVersionEnforcedList(current state.List, enforcement versionEnforcement) state.List {
-	if enforcement.demote {
-		// demoted instead of staying electable with an outdated version; the validator
-		// returns to eligible at the first end-of-epoch after a satisfying attestation
-		return state.List_observer
-	}
-	if current == state.List_eligible || current == state.List_elected {
-		return current
-	}
-	return state.List_observer
-}
-
 // updatePeerListStatus updates the peer account's list status based on delegation amounts
 // and, when version enforcement is active, on the validator's attested node version.
+//
+// It never demotes a validator for its version itself: new demotions are decided after
+// the per-validator loop, under the election tracker's seat budget (see
+// updatePeerListStatusForElection and demoteEligibleForVersion), so they can never leave
+// elected+eligible below the minimum number of nodes. Here a validator already demoted
+// for its version (VersionDemoted) stays on the observer list until it attests a
+// satisfying version, whatever its stake did in between and whether or not the guards
+// hold this epoch; any other validator keeps the usual stake-based list.
 func (v *validatorsKApp) updatePeerListStatus(val *ValidatorData, peerAcc state.PeerAccountHandler, minSelfDelegated, minTotalDelegated int64, totalDelegated int64, enforcement versionEnforcement) {
 	if val.Jailed {
 		return
@@ -399,8 +387,10 @@ func (v *validatorsKApp) updatePeerListStatus(val *ValidatorData, peerAcc state.
 		return
 	}
 
-	if enforcement.active && !enforcement.isSatisfiedBy(val) {
-		peerAcc.SetList(resolveVersionEnforcedList(peerAcc.GetList(), enforcement))
+	if !enforcement.active || enforcement.isSatisfiedBy(val) {
+		val.VersionDemoted = false
+	} else if val.VersionDemoted || peerAcc.GetList() == state.List_observer {
+		peerAcc.SetList(state.List_observer)
 		return
 	}
 
@@ -424,6 +414,8 @@ func belowMinimumList(val *ValidatorData, minSelfDelegated, minTotalDelegated, t
 type electedDemotion struct {
 	ownerAddress []byte
 	list         state.List
+	// versionDemoted marks the validator VersionDemoted when the demotion is applied
+	versionDemoted bool
 }
 
 type electionTracker struct {
@@ -431,6 +423,9 @@ type electionTracker struct {
 	keys       [][]byte
 	seen       map[string]struct{}
 	candidates map[string]electedDemotion
+	// versionCandidates holds the eligible validators, by BLS key, that version
+	// enforcement would demote to observer, mapped to their owner address
+	versionCandidates map[string][]byte
 }
 
 func (v *validatorsKApp) newElectionTracker(currentEpoch uint32, election kapp.ElectionParams) *electionTracker {
@@ -439,9 +434,10 @@ func (v *validatorsKApp) newElectionTracker(currentEpoch uint32, election kapp.E
 	}
 
 	return &electionTracker{
-		params:     election,
-		seen:       make(map[string]struct{}),
-		candidates: make(map[string]electedDemotion),
+		params:            election,
+		seen:              make(map[string]struct{}),
+		candidates:        make(map[string]electedDemotion),
+		versionCandidates: make(map[string][]byte),
 	}
 }
 
@@ -470,18 +466,34 @@ func (v *validatorsKApp) updatePeerListStatusForElection(
 	key := val.BlsPubKey
 	tracker.track(key)
 
+	outdated := enforcement.demote && !enforcement.isSatisfiedBy(val)
 	if !val.Jailed && peerAcc.GetList() == state.List_elected {
-		if demotedList, below := belowMinimumList(val, minSelfDelegated, minTotalDelegated, totalDelegated); below {
-			tracker.candidates[string(key)] = electedDemotion{
-				ownerAddress: ownerAddress,
-				list:         demotedList,
+		demotedList, below := belowMinimumList(val, minSelfDelegated, minTotalDelegated, totalDelegated)
+		// an elected validator leaves its seat only through the tracker's budget, for its
+		// stake or its version alike, so neither can shield it from the other and together
+		// they never vacate more seats than the floor allows
+		if below || outdated {
+			if !below {
+				demotedList = state.List_observer
 			}
+			tracker.candidates[string(key)] = electedDemotion{
+				ownerAddress:   ownerAddress,
+				list:           demotedList,
+				versionDemoted: outdated,
+			}
+			delete(tracker.versionCandidates, string(key))
 			return
 		}
 	}
 
 	delete(tracker.candidates, string(key))
 	v.updatePeerListStatus(val, peerAcc, minSelfDelegated, minTotalDelegated, totalDelegated, enforcement)
+
+	if outdated && !val.Jailed && peerAcc.GetList() == state.List_eligible {
+		tracker.versionCandidates[string(key)] = ownerAddress
+	} else {
+		delete(tracker.versionCandidates, string(key))
+	}
 }
 
 func (v *validatorsKApp) isReplacementAfterReset(peerAcc state.PeerAccountHandler, previousLists []string) bool {
@@ -524,7 +536,7 @@ func (v *validatorsKApp) demoteElectedBelowMinimum(
 	}
 
 	if kept := int64(len(candidateKeys)) - budget; kept > 0 {
-		log.Warn("elected validators below the delegation minimum keep their seats",
+		log.Warn("elected validators below the delegation minimum or with an outdated version keep their seats",
 			"kept", kept,
 			"minSelfDelegated", minSelfDelegated,
 			"minTotalDelegated", minTotalDelegated)
@@ -587,9 +599,75 @@ func (v *validatorsKApp) applyDemotions(app state.KAppAccountHandler, tracker *e
 			return err
 		}
 		val.Waiting = demotion.list == state.List_waiting
+		if demotion.versionDemoted {
+			val.VersionDemoted = true
+		}
 		if err = v.setValidator(app, demotion.ownerAddress, val); err != nil {
 			return err
 		}
+	}
+
+	return nil
+}
+
+// demoteEligibleForVersion demotes the eligible validators version enforcement selected to
+// observer, after the stake changes and the elected demotions of this epoch are applied, and
+// only as many as keep elected+eligible at or above the minimum number of nodes: below it
+// the shuffler cannot fill the elected list, and observers are not promoted from jail to
+// make up for it. Which validators go first is drawn by the epoch randomness, the same way
+// demoteElectedBelowMinimum orders its candidates; the others stay eligible this epoch and
+// are candidates again at the next one.
+func (v *validatorsKApp) demoteEligibleForVersion(
+	app state.KAppAccountHandler,
+	tracker *electionTracker,
+	validatorInfos []*state.ValidatorInfo,
+) error {
+	if tracker == nil || len(tracker.versionCandidates) == 0 {
+		return nil
+	}
+
+	numElected, numEligible, _, err := v.countSeats(tracker, validatorInfos)
+	if err != nil {
+		return err
+	}
+
+	candidateKeys := make([][]byte, 0, len(tracker.versionCandidates))
+	for _, key := range tracker.keys {
+		if _, ok := tracker.versionCandidates[string(key)]; ok {
+			candidateKeys = append(candidateKeys, key)
+		}
+	}
+
+	spare := numElected + numEligible - int64(tracker.params.MinNodes)
+	budget := min(int64(len(candidateKeys)), max(spare, 0))
+
+	ordered := sharding.ShufflePublicKeys(candidateKeys, tracker.params.Randomness)
+	for _, key := range ordered[:budget] {
+		ownerAddress := tracker.versionCandidates[string(key)]
+
+		peerAcc, errLoad := v.loadPeerAccount(key)
+		if errLoad != nil {
+			return errLoad
+		}
+		peerAcc.SetList(state.List_observer)
+		if err = v.accountsCacher.UpdatePeer(peerAcc); err != nil {
+			return err
+		}
+
+		val, errGet := v.getValidator(app, ownerAddress)
+		if errGet != nil {
+			return errGet
+		}
+		val.VersionDemoted = true
+		if err = v.setValidator(app, ownerAddress, val); err != nil {
+			return err
+		}
+	}
+
+	if kept := int64(len(candidateKeys)) - budget; kept > 0 {
+		log.Warn("eligible validators with an outdated version keep their list to hold the node minimum",
+			"kept", kept,
+			"minNodes", tracker.params.MinNodes)
 	}
 
 	return nil
@@ -959,8 +1037,8 @@ func (v *validatorsKApp) ProcessEconomicsEndOfEpochV1(currentEpoch uint32, valid
 		return err
 	}
 
-	enforcement := v.computeVersionEnforcement(app, validatorInfos, currentEpoch)
 	tracker := v.newElectionTracker(currentEpoch, election)
+	enforcement := v.versionEnforcementForElection(app, validatorInfos, currentEpoch, tracker)
 	for _, validatorInfo := range validatorInfos {
 		if err := v.processValidatorEpochV1(app, validatorInfo, currentEpoch, minSelfDelegated, minTotalDelegated, totalDelegations, tracker, enforcement); err != nil {
 			return err
@@ -968,6 +1046,10 @@ func (v *validatorsKApp) ProcessEconomicsEndOfEpochV1(currentEpoch uint32, valid
 	}
 
 	if err = v.demoteElectedBelowMinimum(app, tracker, validatorInfos, minSelfDelegated, minTotalDelegated); err != nil {
+		return err
+	}
+
+	if err = v.demoteEligibleForVersion(app, tracker, validatorInfos); err != nil {
 		return err
 	}
 
@@ -992,8 +1074,8 @@ func (v *validatorsKApp) ProcessEconomicsEndOfEpochV2(currentEpoch uint32, valid
 
 	totalDelegations := make(map[string]int64)
 
-	enforcement := v.computeVersionEnforcement(app, validatorInfos, currentEpoch)
 	tracker := v.newElectionTracker(currentEpoch, election)
+	enforcement := v.versionEnforcementForElection(app, validatorInfos, currentEpoch, tracker)
 	for _, validatorInfo := range validatorInfos {
 		if err := v.processValidatorEpochV2(app, validatorInfo, currentEpoch, minSelfDelegated, minTotalDelegated, totalDelegations, tracker, enforcement); err != nil {
 			return err
@@ -1001,6 +1083,10 @@ func (v *validatorsKApp) ProcessEconomicsEndOfEpochV2(currentEpoch uint32, valid
 	}
 
 	if err = v.demoteElectedBelowMinimum(app, tracker, validatorInfos, minSelfDelegated, minTotalDelegated); err != nil {
+		return err
+	}
+
+	if err = v.demoteEligibleForVersion(app, tracker, validatorInfos); err != nil {
 		return err
 	}
 

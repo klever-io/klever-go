@@ -123,4 +123,9 @@ func TestEnableEpochs_Validate_AuditChangesV7AfterV6(t *testing.T) {
 		FixAuditChangesV6:    103,
 	}.Validate(), "fixAuditChangesV7 (0) must be after fixAuditChangesV6 (103)",
 		"V7 left at the placeholder activates from genesis")
+
+	assert.NoError(t, config.EnableEpochs{FixAuditChangesV7: 5, VersionAttestation: 5}.Validate(), "versionAttestation sharing V7's epoch")
+	assert.ErrorContains(t, config.EnableEpochs{FixAuditChangesV7: 5, VersionAttestation: 4}.Validate(),
+		"versionAttestation (4) must not be before fixAuditChangesV7 (5)",
+		"version demotions need the V7 election tracker")
 }
