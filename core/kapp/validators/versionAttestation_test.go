@@ -1011,3 +1011,93 @@ func TestProcessEconomicsEndOfEpoch_VersionDemotionAndRestore(t *testing.T) {
 		assert.Equal(t, state.List_eligible, outdatedPeer.GetList())
 	})
 }
+
+func TestRegister_VersionAttestation(t *testing.T) {
+	t.Parallel()
+
+	ownerAddress := makeAddress("owner")
+	const registerEpoch = uint32(42)
+
+	setup := func(t *testing.T, forkActive bool) *validatorsKApp {
+		v := setupValidatorsKApp(t)
+		addFunctionalCacher(t, v)
+		addStorageCacher(v)
+		v.forkController.(*mock.ForkControllerStub).VersionAttestationValue = forkActive
+
+		// nonzero epoch so the assertions pin AttestedEpoch to the block header
+		ctx := kapp.NewKappContext(kapp.ArgsNewKAppContext{
+			ContractID:     0,
+			Block:          &block.Block{Header: &block.BlockHeader{Nonce: 1, Epoch: registerEpoch}},
+			TxHash:         make([]byte, 32),
+			IsScSimulation: true,
+		})
+		v.KAppController = &stub.KAppControllerStub{
+			GetCurrentKAppContextCalled: func() kapp.KappContext { return ctx },
+		}
+		return v
+	}
+
+	register := func(t *testing.T, v *validatorsKApp, nodeVersion string) ([]byte, transaction.Transaction_TXResultCode, error) {
+		key := newTestBLSKey(t)
+		tc := &transaction.CreateValidatorContract{
+			OwnerAddress: ownerAddress,
+			Config: &transaction.ValidatorConfig{
+				RewardAddress: ownerAddress,
+				Commission:    1000,
+				BLSPublicKey:  key.pub,
+				BLSSignature:  key.proof(t, ownerAddress),
+				CanDelegate:   true,
+				NodeVersion:   nodeVersion,
+			},
+		}
+		resultCode, err := v.Register(ownerAddress, tc)
+		return key.pub, resultCode, err
+	}
+
+	t.Run("attestation is stored when fork is active", func(t *testing.T) {
+		v := setup(t, true)
+
+		_, resultCode, err := register(t, v, "v1.9.0")
+		require.NoError(t, err)
+		require.Equal(t, transaction.Transaction_Ok, resultCode)
+
+		app, err := v.getKApp()
+		require.NoError(t, err)
+		val, err := v.getValidator(app, ownerAddress)
+		require.NoError(t, err)
+		assert.Equal(t, "v1.9.0", val.AttestedVersion)
+		assert.Equal(t, registerEpoch, val.AttestedEpoch)
+	})
+
+	t.Run("attestation is ignored before the fork", func(t *testing.T) {
+		v := setup(t, false)
+
+		_, resultCode, err := register(t, v, "v1.9.0")
+		require.NoError(t, err)
+		require.Equal(t, transaction.Transaction_Ok, resultCode)
+
+		app, err := v.getKApp()
+		require.NoError(t, err)
+		val, err := v.getValidator(app, ownerAddress)
+		require.NoError(t, err)
+		assert.Equal(t, "", val.AttestedVersion)
+		assert.Equal(t, uint32(0), val.AttestedEpoch)
+	})
+
+	t.Run("invalid version is rejected before the BLS key is claimed", func(t *testing.T) {
+		v := setup(t, true)
+
+		blsKey, resultCode, err := register(t, v, string([]byte{0xff, 0xfe}))
+		require.Error(t, err)
+		assert.Equal(t, transaction.Transaction_ParameterInvalid, resultCode)
+
+		peerAcc, err := v.loadPeerAccount(blsKey)
+		require.NoError(t, err)
+		assert.Empty(t, peerAcc.GetOwnerAddress(), "a refused registration must not bind the BLS key")
+
+		app, err := v.getKApp()
+		require.NoError(t, err)
+		_, err = v.getValidator(app, ownerAddress)
+		assert.Error(t, err, "a refused registration must not store the validator")
+	})
+}

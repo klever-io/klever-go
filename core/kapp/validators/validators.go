@@ -316,11 +316,6 @@ func (v *validatorsKApp) Register(sender []byte, tc *transaction.CreateValidator
 		return transaction.Transaction_AccountError, common.ErrAccountValidatorSet
 	}
 
-	peerAcc, resultCode, err := v.claimPeerAccount(ctx, tc.GetOwnerAddress(), tc.GetConfig().GetBLSPublicKey(), tc.GetConfig().GetBLSSignature())
-	if err != nil {
-		return resultCode, err
-	}
-
 	val := &ValidatorData{
 		OwnerAddress:   tc.GetOwnerAddress(),
 		RewardsAddress: tc.Config.GetRewardAddress(),
@@ -333,6 +328,18 @@ func (v *validatorsKApp) Register(sender []byte, tc *transaction.CreateValidator
 		Name:           tc.GetConfig().GetName(),
 		Logo:           tc.GetConfig().GetLogo(),
 		URIs:           tc.GetConfig().GetURIs(),
+	}
+
+	// recorded at registration so a new validator is not demoted for an attestation it
+	// could have sent with this transaction; checked before the BLS key is claimed so a
+	// refused attestation writes nothing
+	if code, err := v.applyNodeVersionAttestation(ctx, val, tc.GetConfig()); err != nil {
+		return code, err
+	}
+
+	peerAcc, resultCode, err := v.claimPeerAccount(ctx, tc.GetOwnerAddress(), tc.GetConfig().GetBLSPublicKey(), tc.GetConfig().GetBLSSignature())
+	if err != nil {
+		return resultCode, err
 	}
 
 	if ctx.Block().GetNonce() == 0 {
@@ -523,7 +530,7 @@ func (v *validatorsKApp) UpdateValidator(sender []byte, tc *transaction.Validato
 	}
 
 	// checked before the key rotation so a refused attestation writes nothing
-	if code, err := v.applyNodeVersionAttestation(ctx, val, tc); err != nil {
+	if code, err := v.applyNodeVersionAttestation(ctx, val, tc.GetConfig()); err != nil {
 		return code, err
 	}
 
@@ -558,7 +565,7 @@ func (v *validatorsKApp) UpdateValidator(sender []byte, tc *transaction.Validato
 	return transaction.Transaction_Ok, nil
 }
 
-// applyNodeVersionAttestation records tc's NodeVersion onto val when the versionAttestation
+// applyNodeVersionAttestation records cfg's NodeVersion onto val when the versionAttestation
 // fork is active and a version is present. NodeVersion is intentionally ignored (not
 // rejected) before the fork: old binaries accept the unknown field as Transaction_Ok, so
 // any observable difference (error code or receipt) would fork state pre-activation.
@@ -572,13 +579,13 @@ func (v *validatorsKApp) UpdateValidator(sender []byte, tc *transaction.Validato
 func (v *validatorsKApp) applyNodeVersionAttestation(
 	ctx kapp.KappContext,
 	val *ValidatorData,
-	tc *transaction.ValidatorConfigContract,
+	cfg *transaction.ValidatorConfig,
 ) (transaction.Transaction_TXResultCode, error) {
-	if len(tc.GetConfig().GetNodeVersion()) == 0 || !v.forkController.VersionAttestation() {
+	if len(cfg.GetNodeVersion()) == 0 || !v.forkController.VersionAttestation() {
 		return transaction.Transaction_Ok, nil
 	}
 
-	nodeVersion := tc.GetConfig().GetNodeVersion()
+	nodeVersion := cfg.GetNodeVersion()
 	if !utf8.ValidString(nodeVersion) ||
 		len(nodeVersion) > core.MaxSoftwareVersionLengthInBytes {
 		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidNodeVersion, common.ErrInvalidValue.Error())
