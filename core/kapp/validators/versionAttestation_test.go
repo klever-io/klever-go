@@ -442,6 +442,25 @@ func TestUpdatePeerListStatus_VersionEnforcement(t *testing.T) {
 		assert.Equal(t, state.List_eligible, peerAcc.GetList(), "mechanism off means nobody is held back")
 	})
 
+	t.Run("version-demoted validator back on an electable list leaves only through the budget", func(t *testing.T) {
+		guardFailed := versionEnforcement{active: true, required: "v1.9.0"}
+		for _, list := range []state.List{state.List_eligible, state.List_elected} {
+			v := setupValidatorsKApp(t)
+			// e.g. jailed while marked, then promoted from jail because seats ran short
+			val := &ValidatorData{SelfStake: minSelf, AttestedVersion: "v1.8.0", VersionDemoted: true, BlsPubKey: []byte("peer")}
+			peerAcc := newPeer(t, list)
+			tracker := newTracker()
+
+			v.updatePeerListStatusForElection(tracker, owner, val, peerAcc, minSelf, minTotal, totalDelegated, guardFailed)
+			assert.Equal(t, list, peerAcc.GetList(), "%s: not removed outside the seat budget", list)
+			if list == state.List_elected {
+				assert.Equal(t, electedDemotion{ownerAddress: owner, list: state.List_observer, versionDemoted: true}, tracker.candidates["peer"])
+			} else {
+				assert.Contains(t, tracker.versionCandidates, "peer")
+			}
+		}
+	})
+
 	t.Run("stale attestation is a demotion candidate", func(t *testing.T) {
 		v := setupValidatorsKApp(t)
 		val := &ValidatorData{SelfStake: minSelf, AttestedVersion: "v99.9.9", AttestedEpoch: 5, BlsPubKey: []byte("peer")}

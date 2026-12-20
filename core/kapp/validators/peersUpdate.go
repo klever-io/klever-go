@@ -376,7 +376,8 @@ func (v *validatorsKApp) updateValidatorJailStatus(val *ValidatorData, peerAcc s
 // elected+eligible below the minimum number of nodes. Here a validator already demoted
 // for its version (VersionDemoted) stays on the observer list until it attests a
 // satisfying version, whatever its stake did in between and whether or not the guards
-// hold this epoch; any other validator keeps the usual stake-based list.
+// hold this epoch, unless it is back on an electable list (then it leaves only through the
+// budget, as a candidate again); any other validator keeps the usual stake-based list.
 func (v *validatorsKApp) updatePeerListStatus(val *ValidatorData, peerAcc state.PeerAccountHandler, minSelfDelegated, minTotalDelegated int64, totalDelegated int64, enforcement versionEnforcement) {
 	if val.Jailed {
 		return
@@ -389,7 +390,9 @@ func (v *validatorsKApp) updatePeerListStatus(val *ValidatorData, peerAcc state.
 
 	if !enforcement.active || enforcement.isSatisfiedBy(val) {
 		val.VersionDemoted = false
-	} else if val.VersionDemoted || peerAcc.GetList() == state.List_observer {
+	} else if peerAcc.GetList() == state.List_observer || (val.VersionDemoted && !isElectableList(peerAcc.GetList())) {
+		// a marked validator back on an electable list (promoted from jail while seats
+		// were short) is not held here: it leaves through the tracker's budget instead
 		peerAcc.SetList(state.List_observer)
 		return
 	}
@@ -397,6 +400,10 @@ func (v *validatorsKApp) updatePeerListStatus(val *ValidatorData, peerAcc state.
 	if peerAcc.GetList() != state.List_elected {
 		peerAcc.SetList(state.List_eligible)
 	}
+}
+
+func isElectableList(list state.List) bool {
+	return list == state.List_eligible || list == state.List_elected
 }
 
 func belowMinimumList(val *ValidatorData, minSelfDelegated, minTotalDelegated, totalDelegated int64) (state.List, bool) {
@@ -466,7 +473,9 @@ func (v *validatorsKApp) updatePeerListStatusForElection(
 	key := val.BlsPubKey
 	tracker.track(key)
 
-	outdated := enforcement.demote && !enforcement.isSatisfiedBy(val)
+	// a validator already demoted for its version is a candidate again whenever it is back
+	// on an electable list, guards or not, so it never leaves it outside the budget
+	outdated := enforcement.active && !enforcement.isSatisfiedBy(val) && (enforcement.demote || val.VersionDemoted)
 	if !val.Jailed && peerAcc.GetList() == state.List_elected {
 		demotedList, below := belowMinimumList(val, minSelfDelegated, minTotalDelegated, totalDelegated)
 		// an elected validator leaves its seat only through the tracker's budget, for its

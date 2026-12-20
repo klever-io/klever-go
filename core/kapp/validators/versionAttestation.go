@@ -33,7 +33,8 @@ type versionEnforcement struct {
 	// candidates for demotion to the observer list this epoch, within the election
 	// tracker's seat budget. When active is set but demote is not, no new demotions
 	// happen, and validators already demoted (VersionDemoted) stay on the observer list
-	// until they attest a satisfying version (prevents restore/demote oscillation).
+	// until they attest a satisfying version (prevents restore/demote oscillation); one
+	// that got back onto an electable list is a budgeted candidate again instead.
 	demote bool
 	// required is the version demanded for the target epoch
 	required string
