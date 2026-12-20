@@ -7,6 +7,7 @@ import (
 
 	"github.com/klever-io/klever-go/common/mock"
 	"github.com/klever-io/klever-go/core"
+	"github.com/klever-io/klever-go/crypto/pubkeyConverter"
 	nodeData "github.com/klever-io/klever-go/data"
 	"github.com/klever-io/klever-go/data/indexer"
 	"github.com/klever-io/klever-go/data/transaction"
@@ -125,4 +126,45 @@ func TestExtractDataFromLogs_ForgedSCDeployEventIgnored(t *testing.T) {
 			assert.Equal(t, 0, encodeCalls)
 		})
 	}
+}
+
+// TestExtractDataFromLogs_RerunOnDetachedCopyIsIdempotent pins what the merged design relies
+// on: the commit goroutine runs ExtractTransactionDataFromLogs on the transactions the
+// websocket hub marshals, the indexer then gets struct copies of them (detachPreparedBlockData)
+// and runs the full ExtractDataFromLogs on those. The second pass must yield the same per-tx
+// fields and must never write into the SCAddresses backing array the copy shares with the
+// original, which the hub may be reading concurrently.
+func TestExtractDataFromLogs_RerunOnDetachedCopyIsIdempotent(t *testing.T) {
+	converter, err := pubkeyConverter.NewBech32PubkeyConverter(32)
+	require.NoError(t, err)
+	lep, err := logsevents.NewLogsAndEventsProcessor(logsevents.ArgsLogsAndEventsProcessor{
+		PubKeyConverter: converter,
+		Marshalizer:     &mock.MarshalizerMock{},
+		Hasher:          &mock.HasherMock{},
+	})
+	require.NoError(t, err)
+
+	contract := scAddress(1)
+	other := scAddress(2)
+	pool := &indexer.Pool{Logs: []*nodeData.LogData{{
+		LogHandler: &transaction.Log{Address: contract, Events: []*transaction.Event{
+			{Identifier: []byte("writeLog"), Address: contract},
+			{Identifier: []byte(core.CompletedTxEventIdentifier), Address: other},
+		}},
+		TxHash: "txhash1",
+	}}}
+
+	original := &data.Transaction{Hash: hex.EncodeToString([]byte("txhash1"))}
+	lep.ExtractTransactionDataFromLogs(pool, []*data.Transaction{original})
+	require.Len(t, original.SCAddresses, 2)
+	snapshot := append([]string(nil), original.SCAddresses...)
+
+	detached := *original
+	lep.ExtractDataFromLogs(pool, []*data.Transaction{&detached}, 100)
+
+	assert.Equal(t, original.SCAddresses, detached.SCAddresses)
+	assert.Equal(t, original.Status, detached.Status)
+	assert.Equal(t, original.HasLogs, detached.HasLogs)
+	assert.Equal(t, original.HasOperations, detached.HasOperations)
+	assert.Equal(t, snapshot, original.SCAddresses, "the rerun must not write into the shared backing array")
 }

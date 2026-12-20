@@ -337,7 +337,7 @@ func checkArgsLogsAndEventsProcessor(args ArgsLogsAndEventsProcessor) error {
 
 // createEventsProcessors returns the full processor set and, sharing the same
 // informativeLogsProcessor instance, a lightweight subset used when the caller won't
-// consume ScDeploys/AlteredSCs (see ExtractDataFromLogs's full parameter).
+// consume ScDeploys/AlteredSCs (ExtractTransactionDataFromLogs).
 func createEventsProcessors(args ArgsLogsAndEventsProcessor) (full, lightweight []eventsProcessor) {
 	scDeploysProc := newSCDeploysProcessor(args.PubKeyConverter)
 	scInvocationsProc := newSCInvocationsProcessor(args.PubKeyConverter)
