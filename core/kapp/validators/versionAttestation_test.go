@@ -332,6 +332,49 @@ func TestUpdatePeerListStatus_VersionEnforcement(t *testing.T) {
 		assert.Equal(t, state.List_eligible, peerAcc.GetList())
 	})
 
+	t.Run("guard lapse keeps unattested stake-shortfall returners out", func(t *testing.T) {
+		for _, from := range []state.List{state.List_inactive, state.List_waiting, state.List_leaving} {
+			v := setupValidatorsKApp(t)
+			val := &ValidatorData{SelfStake: minSelf, AttestedVersion: "v1.8.0"}
+			peerAcc := newPeer(t, from)
+
+			guardFailed := versionEnforcement{active: true, required: "v1.9.0"}
+			v.updatePeerListStatus(val, peerAcc, minSelf, minTotal, totalDelegated, guardFailed)
+			assert.Equal(t, state.List_observer, peerAcc.GetList(), "from %s: no unattested entry into the electable set on guard lapse", from)
+		}
+	})
+
+	t.Run("guard lapse lets attested stake-shortfall returners in", func(t *testing.T) {
+		v := setupValidatorsKApp(t)
+		val := &ValidatorData{SelfStake: minSelf, AttestedVersion: "v1.9.0"}
+		peerAcc := newPeer(t, state.List_inactive)
+
+		guardFailed := versionEnforcement{active: true, required: "v1.9.0"}
+		v.updatePeerListStatus(val, peerAcc, minSelf, minTotal, totalDelegated, guardFailed)
+		assert.Equal(t, state.List_eligible, peerAcc.GetList())
+	})
+
+	t.Run("stake shortfall does not launder a version demotion", func(t *testing.T) {
+		v := setupValidatorsKApp(t)
+		val := &ValidatorData{SelfStake: minSelf, AttestedVersion: "v1.8.0"}
+		peerAcc := newPeer(t, state.List_eligible)
+
+		// epoch 1: guards hold, the outdated validator is demoted
+		v.updatePeerListStatus(val, peerAcc, minSelf, minTotal, totalDelegated, enforced)
+		require.Equal(t, state.List_observer, peerAcc.GetList())
+
+		// epoch 2: self stake drops below the minimum, the stake check takes over
+		val.SelfStake = minSelf - 1
+		v.updatePeerListStatus(val, peerAcc, minSelf, minTotal, totalDelegated, enforced)
+		require.Equal(t, state.List_inactive, peerAcc.GetList())
+
+		// epoch 3: stake recovers while the guards have lapsed, attestation still stale
+		val.SelfStake = minSelf
+		guardFailed := versionEnforcement{active: true, required: "v1.9.0"}
+		v.updatePeerListStatus(val, peerAcc, minSelf, minTotal, totalDelegated, guardFailed)
+		assert.Equal(t, state.List_observer, peerAcc.GetList(), "the demotion must survive the stake round trip")
+	})
+
 	t.Run("disabled requirement restores observers", func(t *testing.T) {
 		v := setupValidatorsKApp(t)
 		val := &ValidatorData{SelfStake: minSelf}

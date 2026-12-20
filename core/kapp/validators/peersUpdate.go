@@ -369,18 +369,22 @@ func (v *validatorsKApp) updateValidatorJailStatus(val *ValidatorData, peerAcc s
 
 // resolveVersionEnforcedList returns the list a stake-satisfying validator belongs on when
 // a version requirement is active and the validator does not satisfy it: demoted to observer
-// while the demotion guards hold; otherwise no new demotions, and already-demoted observers
-// stay demoted until they attest (no oscillation), while elected validators keep their slot.
+// while the demotion guards hold. When they lapse nobody new is demoted, so validators that
+// are electable right now (eligible or elected) keep their list, but nobody enters the
+// electable set without a satisfying attestation either. That covers already-demoted
+// observers (no oscillation) and validators coming back from a stake shortfall
+// (inactive/waiting): otherwise a version-demoted observer could drop below the stake
+// minimum for one epoch and return as eligible with the same stale attestation.
 func resolveVersionEnforcedList(current state.List, enforcement versionEnforcement) state.List {
 	if enforcement.demote {
 		// demoted instead of staying electable with an outdated version; the validator
 		// returns to eligible at the first end-of-epoch after a satisfying attestation
 		return state.List_observer
 	}
-	if current == state.List_observer || current == state.List_elected {
+	if current == state.List_eligible || current == state.List_elected {
 		return current
 	}
-	return state.List_eligible
+	return state.List_observer
 }
 
 // updatePeerListStatus updates the peer account's list status based on delegation amounts
