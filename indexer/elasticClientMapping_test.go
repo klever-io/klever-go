@@ -467,7 +467,10 @@ func TestCheckAndUpdateMapping_PutsEveryAddedProperty(t *testing.T) {
 	for _, expected := range []string{
 		`"signatures.keyId":{"type":"keyword"}`,
 		`"signatures.address":{"type":"keyword"}`,
-		`"signatures.algorithm":{"type":"integer"}`,
+		`"signatures.algorithm":{"type":"long"}`,
+		`"signatures.algorithmName":{"type":"keyword"}`,
+		`"signatures.publicKey":{"doc_values":false,"index":false,"type":"keyword"}`,
+		`"contract.parameter.permissions.signers.keyId":{"type":"keyword"}`,
 		`"signatures.signature":{"doc_values":false,"index":false,"type":"keyword"}`,
 		`"contract.parameter.permissions.signers.publicKey":{"doc_values":false,"index":false,"type":"keyword"}`,
 	} {

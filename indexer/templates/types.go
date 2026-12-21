@@ -39,19 +39,25 @@ var TransactionsAddedProperties = Object{
 	// thousands of hex characters each, full-text indexing them would only cost space
 	"signatures.address":       keyword,
 	"signatures.keyId":         keyword,
-	"signatures.algorithm":     Object{mappingType: "integer"},
+	"signatures.algorithm":     algorithmID,
 	"signatures.algorithmName": keyword,
 	"signatures.signature":     storedOnly,
 	"signatures.publicKey":     storedOnly,
 
-	// the public key an UpdateAccountPermission registers for a post-quantum signer (KLC-3131)
-	"contract.parameter.permissions.signers.publicKey": storedOnly,
+	// an UpdateAccountPermission's post-quantum signer (KLC-3131): found by its key id and algorithm
+	// as an envelope signer is, with the public key it registers kept but not indexed
+	"contract.parameter.permissions.signers.keyId":         keyword,
+	"contract.parameter.permissions.signers.algorithm":     algorithmID,
+	"contract.parameter.permissions.signers.algorithmName": keyword,
+	"contract.parameter.permissions.signers.publicKey":     storedOnly,
 }
 
 const mappingType = "type"
 
 var (
 	keyword = Object{mappingType: "keyword"}
+	// an algorithm id is a uint32: a failed transaction can carry any value, beyond an integer's range
+	algorithmID = Object{mappingType: "long"}
 	// storedOnly keeps a value in its document's source only: it is never searched or aggregated,
 	// so it gets no index and no doc values, which also caps nothing on a long signature
 	storedOnly = Object{mappingType: "keyword", "index": false, "doc_values": false}
