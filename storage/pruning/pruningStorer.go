@@ -759,13 +759,19 @@ func (ps *PruningStorer) RemoveFromEpoch(key []byte, epoch uint32) error {
 	}
 
 	// the epoch is opened after the lock is released: a closed epoch can be held open by a long
-	// read, and waiting for it under the lock would stop every other user of the storer. Reads by
-	// epoch number do not cache, so the value cannot come back to the cache from here.
+	// read, and waiting for it under the lock would stop every other user of the storer
 	persister, closePersister, err := ps.createAndInitPersisterIfClosed(pd)
 	if err == nil {
 		err = persister.Remove(key)
 		closePersister()
 	}
+
+	// while the lock was released the epoch may have become active again, and a Get may have cached
+	// the value it still read from it. Get caches under the read lock, so this waits for it.
+	ps.lock.Lock()
+	ps.cacher.Remove(key)
+	ps.lock.Unlock()
+
 	if err != nil && firstErr == nil {
 		firstErr = err
 	}

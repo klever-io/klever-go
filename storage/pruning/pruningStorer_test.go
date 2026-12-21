@@ -1077,6 +1077,18 @@ type closeTrackingPersister struct {
 	closed    bool
 	destroyed bool
 	onGet     func()
+	onRemove  func()
+}
+
+func (ctp *closeTrackingPersister) Remove(key []byte) error {
+	ctp.mut.Lock()
+	onRemove := ctp.onRemove
+	ctp.mut.Unlock()
+	if onRemove != nil {
+		onRemove()
+	}
+
+	return ctp.Persister.Remove(key)
 }
 
 func (ctp *closeTrackingPersister) Get(key []byte) ([]byte, error) {
@@ -1530,6 +1542,20 @@ func (tp *trackedPersisters) holdReads(t *testing.T, epoch uint32) (reading <-ch
 	persister.mut.Unlock()
 
 	return started, func() { releaseOnce.Do(func() { close(released) }) }
+}
+
+// beforeRemove runs fn at the start of every removal from the epoch's database
+func (tp *trackedPersisters) beforeRemove(t *testing.T, epoch uint32, fn func()) {
+	t.Helper()
+
+	tp.mut.Lock()
+	persister, ok := tp.byPath[fmt.Sprintf(epochPathFormat, epoch)]
+	tp.mut.Unlock()
+	require.True(t, ok, "epoch %d was never opened", epoch)
+
+	persister.mut.Lock()
+	persister.onRemove = fn
+	persister.mut.Unlock()
 }
 
 func (tp *trackedPersisters) isClosed(t *testing.T, epoch uint32) bool {
@@ -2031,4 +2057,27 @@ func TestPruningStorer_RemoveFromAClosedEpochDoesNotHoldTheStorer(t *testing.T) 
 
 	_, err := ps.GetFromEpoch(key0, 0)
 	require.Error(t, err, "the key is gone from the closed epoch")
+}
+
+// RemoveFromEpoch releases the storer while it removes from a closed epoch. A value that reaches
+// the cache in that time, as from a Get after the epoch became active again, does not outlive
+// the removal.
+func TestPruningStorer_RemoveFromAClosedEpochClearsWhatWasCachedMeanwhile(t *testing.T) {
+	t.Parallel()
+
+	ps, tracked := newTrackedStorer(t, 2, 6)
+	key0, val0 := []byte(keyEpoch0), []byte(valueEpoch0)
+	putInCurrentEpoch(t, ps, 0, key0, val0)
+	require.NoError(t, ps.ChangeEpochSimple(1))
+	require.NoError(t, ps.ChangeEpochSimple(2))
+	require.True(t, tracked.isClosed(t, 0))
+	ps.ClearCache()
+
+	// the value is cached after the storer was released and before the epoch loses the key
+	tracked.beforeRemove(t, 0, func() { ps.PutInCache(key0, val0) })
+
+	require.NoError(t, ps.RemoveFromEpoch(key0, 0))
+
+	_, err := ps.Get(key0)
+	require.Error(t, err, "the removed value is not served from the cache")
 }
