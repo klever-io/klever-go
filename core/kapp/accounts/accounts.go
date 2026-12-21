@@ -2219,8 +2219,10 @@ func (a *accountsKapp) createDefaultOwnerPermission(ownerAcc state.UserAccountHa
 }
 
 // authorizerCanUpdatePermission reports whether authorizer is an ed25519 signer that alone may
-// update the permissions. A signer of another algorithm is never matched by address: its address
-// is a key id (KLC-2928).
+// update the permissions. It only runs when authorizer differs from the target account, which is
+// a contract calling kleverUpdateAccountPermission. A transaction's own signers are checked with
+// its signatures instead, where every enabled algorithm counts. A signer of another algorithm is
+// never matched by address here: its address is a key id, not an account (KLC-2928).
 func authorizerCanUpdatePermission(permissions []*state.Permission, authorizer []byte) bool {
 	for _, permission := range permissions {
 		for _, signer := range permission.Signers {
