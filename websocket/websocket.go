@@ -1068,7 +1068,7 @@ func (h *SocketHub) RemoveClient(c *client) {
 // rather than trusting callers: it is also reached from handleDynamicSubscribe.
 func (h *SocketHub) ValidateSubscription(eventType []indexer.EventType, addresses []string) error {
 	// Addresses are only meaningful for the address-scoped types (ACCOUNTS,
-	// USER_TRANSACTIONS). A blocks/transactions-only subscribe must not count or
+	// USER_TRANSACTIONS, LOGS). A blocks/transactions-only subscribe must not count or
 	// store them, or it would burn the per-connection address budget on entries
 	// that never match anything (GHSA-4fwh-wrm6-97xm, Impact C).
 	if !containsAddressScoped(eventType) {

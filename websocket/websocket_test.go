@@ -17,7 +17,11 @@ import (
 	ws "github.com/gorilla/websocket"
 	"github.com/klever-io/klever-go/common/mock"
 	"github.com/klever-io/klever-go/core"
+	nodeData "github.com/klever-io/klever-go/data"
 	"github.com/klever-io/klever-go/data/api"
+	"github.com/klever-io/klever-go/data/block"
+	indexerData "github.com/klever-io/klever-go/data/indexer"
+	"github.com/klever-io/klever-go/data/transaction"
 	indexer "github.com/klever-io/klever-go/indexer"
 	"github.com/klever-io/klever-go/indexer/data"
 	"github.com/stretchr/testify/assert"
@@ -1831,4 +1835,53 @@ func TestLogsSubscriberIndex_ConcurrentReadsDuringChurn(t *testing.T) {
 	hub.HandleClientRemoval(logs, addrs, stable)
 	assertLogsIndex(t, hub, "everything removed", map[string]int64{})
 	assert.Zero(t, hub.logsSubscriberCount.Load())
+}
+
+// TestLogsGate_AddressesMatchHubDelivery runs a block through the real events processor with
+// a real hub as its checker. The indexer's gate and the hub's fan-out each derive an entry's
+// addresses on their own; if they drift apart, a subscriber silently stops receiving logs.
+func TestLogsGate_AddressesMatchHubDelivery(t *testing.T) {
+	converter := mock.NewPubkeyConverterMock(32)
+	logAddr, eventAddr := []byte("deployer"), []byte("newcontract")
+
+	for name, subscribed := range map[string][]byte{"log address": logAddr, "event-only address": eventAddr} {
+		t.Run(name, func(t *testing.T) {
+			originalChecker, originalUseQueue := indexer.GetLogsSubscriberChecker(), indexer.UseEventQueue
+			t.Cleanup(func() {
+				indexer.SetLogsSubscriberChecker(originalChecker)
+				indexer.UseEventQueue = originalUseQueue
+			})
+			indexer.UseEventQueue = true
+
+			env := startServerEnv(t, nil)
+			indexer.SetLogsSubscriberChecker(env.hub)
+			c := newTestClient(env.hub)
+			t.Cleanup(func() { killClient(c) }) // before the env's: the client has no conn to close
+			address := converter.Encode(subscribed)
+			require.NoError(t, env.hub.HandleClientInsertion([]indexer.EventType{indexer.LOGS}, []string{address}, c))
+
+			ep, err := indexer.NewEventsProcessor(indexer.ArgEventsProcessor{
+				Marshalizer:              &mock.MarshalizerMock{},
+				Hasher:                   &mock.HasherMock{},
+				AddressPubkeyConverter:   converter,
+				ValidatorPubkeyConverter: converter,
+			})
+			require.NoError(t, err)
+
+			ep.SaveBlock(&indexerData.ArgsSaveBlockData{
+				Header: &block.Block{Header: &block.BlockHeader{Nonce: 1, Timestamp: 100}},
+				TransactionsPool: &indexerData.Pool{Logs: []*nodeData.LogData{{
+					TxHash: "txHash1",
+					LogHandler: &transaction.Log{
+						Address: logAddr,
+						Events:  []*transaction.Event{{Address: eventAddr, Identifier: []byte("init")}},
+					},
+				}}},
+			})
+
+			s := awaitSend(t, c)
+			assert.Equal(t, indexer.LOGS, s.Type)
+			assert.Equal(t, address, s.Address)
+		})
+	}
 }

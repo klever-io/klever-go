@@ -552,12 +552,13 @@ func TestEventsProcessor_SaveBlock_DispatchesLogEvents(t *testing.T) {
 }
 
 // TestEventsProcessor_SaveBlock_LogsPayloadConsistentWithoutIndexer guards a real payload
-// divergence: ExtractDataFromLogs sets tx.HasLogs/HasOperations and (for a writeLog/
-// signalError event) overwrites tx.Status — fields the websocket payload itself reports.
+// divergence: ExtractTransactionDataFromLogs sets tx.HasLogs/HasOperations, fields the
+// websocket payload itself reports.
 // Gating that call on indexerEnabled meant a ws-only node emitted different LOGS/
 // TRANSACTIONS payloads than a ws+ES node for the identical block. This runs on a ws-only
-// processor (createTestEventsProcessor has no indexer) and expects the same
-// informativeLogsProcessor-driven Status override an ES-enabled node would see.
+// processor (createTestEventsProcessor has no indexer). The writeLog event also exercises
+// informativeLogsProcessor's Status override, which is defensive only: writeLog/signalError
+// are protected VM function names, so no contract event carries them in production.
 func TestEventsProcessor_SaveBlock_LogsPayloadConsistentWithoutIndexer(t *testing.T) {
 	testQueue := saveAndRestoreEventQueue(t, true)
 	ep := createTestEventsProcessor(t)
@@ -588,7 +589,7 @@ func TestEventsProcessor_SaveBlock_LogsPayloadConsistentWithoutIndexer(t *testin
 	logsDB := logsEvent.Message.([]*data.Logs)
 	require.Len(t, logsDB, 1)
 	assert.Equal(t, "success", logsDB[0].Status,
-		"writeLog must override tx.Status even without an indexer configured")
+		"a writeLog event must report success without an indexer configured, as with one")
 
 	txEvent := findEventType(events, TRANSACTIONS)
 	require.NotNil(t, txEvent)
