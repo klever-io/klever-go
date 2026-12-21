@@ -167,7 +167,7 @@ func (ei *elasticProcessor) initWithKibana(indexTemplates, indexPolicies map[str
 		return err
 	}
 
-	err = ei.createLogsIndex()
+	err = ei.createDeclaredIndexes()
 	if err != nil {
 		return err
 	}
@@ -196,7 +196,7 @@ func (ei *elasticProcessor) initNoKibana(indexTemplates map[string]*bytes.Buffer
 		return err
 	}
 
-	err = ei.createLogsIndex()
+	err = ei.createDeclaredIndexes()
 	if err != nil {
 		return err
 	}
@@ -244,7 +244,6 @@ func (ei *elasticProcessor) createIndexTemplates(indexTemplates map[string]*byte
 		blockIndex,
 		accountsIndex,
 		accountsKDAIndex,
-		scDeploysIndex,
 		assetsIndex,
 		proposalsIndex,
 		accountsHistoryIndex,
@@ -279,18 +278,28 @@ func (ei *elasticProcessor) createIndexes() error {
 	return nil
 }
 
-// createLogsIndex creates the logs index with its mapping in the request. It does not use a
-// template: Elasticsearch 9 refuses the legacy pattern logs-*, which overlaps built-in ones.
-func (ei *elasticProcessor) createLogsIndex() error {
-	if !ei.isIndexEnabled(logsIndex) {
-		return nil
+// createDeclaredIndexes creates the enabled indexes whose mapping goes in the create request.
+// They do not use a template: Elasticsearch 9 refuses the legacy pattern logs-*, which
+// overlaps built-in ones.
+func (ei *elasticProcessor) createDeclaredIndexes() error {
+	indexes := []struct {
+		name string
+		body templates.Object
+	}{
+		{logsIndex, templates.LogsIndex},
+		{scDeploysIndex, templates.SCDeploysIndex},
 	}
+	for _, index := range indexes {
+		if !ei.isIndexEnabled(index.name) {
+			continue
+		}
 
-	indexName := fmt.Sprintf("%s-000001", logsIndex)
-	err := ei.elasticClient.CheckAndCreateAliasedIndex(logsIndex, indexName, templates.LogsIndex)
-	if err != nil {
-		log.Error("check and create aliased index", "indexName", indexName, "err", err)
-		return err
+		indexName := fmt.Sprintf("%s-000001", index.name)
+		err := ei.elasticClient.CheckAndCreateAliasedIndex(index.name, indexName, index.body)
+		if err != nil {
+			log.Error("check and create aliased index", "indexName", indexName, "err", err)
+			return err
+		}
 	}
 
 	return nil
@@ -328,7 +337,6 @@ func (ei *elasticProcessor) createAliases() error {
 		blockIndex,
 		accountsIndex,
 		accountsKDAIndex,
-		scDeploysIndex,
 		assetsIndex,
 		proposalsIndex,
 		accountsHistoryIndex,

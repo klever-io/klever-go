@@ -121,16 +121,18 @@ func (ec *elasticClient) CheckAndCreateAlias(alias string, indexName string) err
 // concrete index of that name, which older builds let the first write create. Like the other
 // create steps it logs a refusal and carries on; only an unreachable cluster is an error.
 func (ec *elasticClient) CheckAndCreateAliasedIndex(alias string, index string, body templates.Object) error {
+	const caller = "elasticClient.CheckAndCreateAliasedIndex"
+
 	res, err := ec.es.Indices.Exists([]string{alias})
 	if err != nil {
 		return err
 	}
-	closeResponseBody(res, "elasticClient.CheckAndCreateAliasedIndex")
+	closeResponseBody(res, caller)
 
 	// Anything but a clear "not found" leaves the cluster alone.
 	if res.StatusCode != http.StatusNotFound {
 		if res.IsError() {
-			log.Warn("elasticClient.CheckAndCreateAliasedIndex", "alias", alias, "status", res.Status())
+			log.Warn(caller, "alias", alias, "status", res.Status())
 		}
 		return nil
 	}
@@ -148,30 +150,33 @@ func (ec *elasticClient) CheckAndCreateAliasedIndex(alias string, index string, 
 		return err
 	}
 
-	defer closeResponseBody(res, "elasticClient.CheckAndCreateAliasedIndex")
+	defer closeResponseBody(res, caller)
 
 	if !res.IsError() {
 		return nil
 	}
 
-	log.Warn("elasticClient.CheckAndCreateAliasedIndex", "alias", alias, "index", index, "response", res.String())
+	log.Warn(caller, "alias", alias, "index", index, "response", res.String())
 
-	return nil
+	// The index may already exist and only lack its alias.
+	return ec.createAlias(alias, index)
 }
 
 // deleteLegacyTemplate removes a legacy template if there is one. A failure is only logged:
 // the index create that follows reports whether it mattered.
 func (ec *elasticClient) deleteLegacyTemplate(name string) {
+	const caller = "elasticClient.deleteLegacyTemplate"
+
 	res, err := ec.es.Indices.DeleteTemplate(name)
 	if err != nil {
-		log.Warn("elasticClient.deleteLegacyTemplate", "template", name, "error", err.Error())
+		log.Warn(caller, "template", name, "error", err.Error())
 		return
 	}
 
-	defer closeResponseBody(res, "elasticClient.deleteLegacyTemplate")
+	defer closeResponseBody(res, caller)
 
 	if res.IsError() && res.StatusCode != http.StatusNotFound {
-		log.Warn("elasticClient.deleteLegacyTemplate", "template", name, "response", res.String())
+		log.Warn(caller, "template", name, "response", res.String())
 	}
 }
 

@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -20,6 +21,7 @@ const (
 	headLogs       = "HEAD /logs"
 	deleteTemplate = "DELETE /_template/logs"
 	putLogs        = "PUT /logs-000001"
+	putAlias       = "PUT /logs-000001/_aliases/logs"
 )
 
 // logsCluster answers the requests CheckAndCreateAliasedIndex sends.
@@ -50,6 +52,8 @@ func (c *logsCluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			c.readErr = json.Unmarshal(raw, &c.body)
 		}
 		w.WriteHeader(c.putStatus)
+	case putAlias:
+		w.WriteHeader(http.StatusOK)
 	default:
 		w.WriteHeader(http.StatusTeapot)
 	}
@@ -73,8 +77,8 @@ func TestCheckAndCreateAliasedIndex(t *testing.T) {
 			logsCluster{headStatus: missing, deleteStatus: ok, putStatus: ok}, []string{headLogs, deleteTemplate, putLogs}},
 		{"a template that cannot be removed does not stop the create",
 			logsCluster{headStatus: missing, deleteStatus: http.StatusForbidden, putStatus: ok}, []string{headLogs, deleteTemplate, putLogs}},
-		{"a refused create does not stop start-up",
-			logsCluster{headStatus: missing, deleteStatus: missing, putStatus: bad}, []string{headLogs, deleteTemplate, putLogs}},
+		{"a refused create falls back to the alias, for an index that lost it",
+			logsCluster{headStatus: missing, deleteStatus: missing, putStatus: bad}, []string{headLogs, deleteTemplate, putLogs, putAlias}},
 		{"an unclear existence check writes nothing",
 			logsCluster{headStatus: http.StatusForbidden}, []string{headLogs}},
 	}
@@ -111,23 +115,32 @@ func TestCheckAndCreateAliasedIndex(t *testing.T) {
 	require.NotContains(t, templates.LogsIndex, "aliases", "the shared body must not be modified")
 }
 
-// TestLogsIndex_MapsEveryField holds the mapping to the structs it describes, and each field
-// to the type dynamic mapping gives it on a cluster that predates the explicit mapping.
-func TestLogsIndex_MapsEveryField(t *testing.T) {
+// TestDeclaredIndexes_MapEveryField holds each mapping to the structs it describes, and each
+// field to the type dynamic mapping gives it on a cluster that predates the explicit mapping.
+func TestDeclaredIndexes_MapEveryField(t *testing.T) {
 	t.Parallel()
 
-	mappings := templates.LogsIndex["mappings"].(templates.Object)
-	require.Equal(t, false, mappings["dynamic"])
+	logs := templates.LogsIndex["mappings"].(templates.Object)
+	require.Equal(t, false, logs["dynamic"])
+	requireDocumentMapped(t, logs, "events", data.Logs{}, data.Event{})
 
-	properties := mappings["properties"].(templates.Object)
-	events := properties["events"].(templates.Object)
-	require.Equal(t, "object", events["type"], "a nested document is rejected above 10000 events")
-
-	requireFieldsMapped(t, reflect.TypeOf(data.Logs{}), properties)
-	requireFieldsMapped(t, reflect.TypeOf(data.Event{}), events["properties"].(templates.Object))
+	scDeploys := templates.SCDeploysIndex["mappings"].(templates.Object)
+	require.NotContains(t, scDeploys, "dynamic", "readers search a name field the node does not write")
+	requireDocumentMapped(t, scDeploys, "upgrades", data.ScDeployInfo{}, data.Upgrade{})
 }
 
-func requireFieldsMapped(t *testing.T, typ reflect.Type, properties templates.Object) {
+func requireDocumentMapped(t *testing.T, mappings templates.Object, list string, document interface{}, element interface{}) {
+	t.Helper()
+
+	properties := mappings["properties"].(templates.Object)
+	elements := properties[list].(templates.Object)
+	require.Equal(t, "object", elements["type"], "a document is rejected above 10000 nested elements")
+
+	requireFieldsMapped(t, reflect.TypeOf(document), properties, list)
+	requireFieldsMapped(t, reflect.TypeOf(element), elements["properties"].(templates.Object), "")
+}
+
+func requireFieldsMapped(t *testing.T, typ reflect.Type, properties templates.Object, list string) {
 	t.Helper()
 
 	dynamicString := templates.Object{"type": "text", "fields": templates.Object{
@@ -142,7 +155,7 @@ func requireFieldsMapped(t *testing.T, typ reflect.Type, properties templates.Ob
 		}
 		mapped++
 		require.Contains(t, properties, name, "%s.%s is not mapped", typ.Name(), typ.Field(i).Name)
-		if name == "events" {
+		if name == list {
 			continue
 		}
 
@@ -162,32 +175,48 @@ func requireFieldsMapped(t *testing.T, typ reflect.Type, properties templates.Ob
 	require.Len(t, properties, mapped, "%s: the mapping names a field the struct does not have", typ.Name())
 }
 
-func TestNewElasticProcessor_CreatesTheLogsIndex(t *testing.T) {
+func TestNewElasticProcessor_CreatesTheDeclaredIndexes(t *testing.T) {
 	t.Parallel()
 
-	createErr := errors.New("create refused")
+	bodies := map[string]templates.Object{logsIndex: templates.LogsIndex, scDeploysIndex: templates.SCDeploysIndex}
+	createErr := errors.New("cluster unreachable")
 
 	for _, useKibana := range []bool{false, true} {
-		calls := 0
+		var created []string
+		var result error
 		args := createMockElasticProcessorArgs()
 		args.UseKibana = useKibana
-		args.EnabledIndexes = map[string]struct{}{logsIndex: {}}
 		args.DBClient = &imock.DatabaseWriterStub{
-			CheckAndCreateAliasedIndexCalled: func(alias string, index string, _ templates.Object) error {
-				calls++
-				require.Equal(t, "logs", alias)
-				require.Equal(t, "logs-000001", index)
-				return createErr
+			CheckAndCreateAliasedIndexCalled: func(alias string, index string, body templates.Object) error {
+				created = append(created, alias)
+				require.Equal(t, alias+"-000001", index)
+				require.Equal(t, bodies[alias], body)
+				return result
 			},
 		}
 
+		args.EnabledIndexes = map[string]struct{}{logsIndex: {}, scDeploysIndex: {}}
 		_, err := NewElasticProcessor(args)
-		require.ErrorIs(t, err, createErr)
-		require.Equal(t, 1, calls)
+		require.NoError(t, err)
+		require.Equal(t, []string{logsIndex, scDeploysIndex}, created)
 
-		args.EnabledIndexes = map[string]struct{}{blockIndex: {}}
+		created = nil
+		args.EnabledIndexes = map[string]struct{}{scDeploysIndex: {}}
 		_, err = NewElasticProcessor(args)
 		require.NoError(t, err)
-		require.Equal(t, 1, calls, "a node that does not index logs leaves the index alone")
+		require.Equal(t, []string{scDeploysIndex}, created, "an index the node does not write is left alone")
+
+		result = createErr
+		_, err = NewElasticProcessor(args)
+		require.ErrorIs(t, err, createErr)
+	}
+}
+
+func TestGetElasticTemplates_LeavesOutTheDeclaredIndexes(t *testing.T) {
+	t.Parallel()
+
+	for _, indexTemplates := range []map[string]*bytes.Buffer{getTemplatesKibana(), getTemplatesNoKibana()} {
+		require.NotContains(t, indexTemplates, logsIndex)
+		require.NotContains(t, indexTemplates, scDeploysIndex)
 	}
 }

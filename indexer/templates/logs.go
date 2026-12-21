@@ -1,18 +1,5 @@
 package templates
 
-// dynamicString is the mapping Elasticsearch guesses for a string: analyzed text plus a
-// keyword subfield that skips values over 256 characters. It is not indexed as a bare
-// keyword because a value over 32766 bytes would then reject the whole document.
-var dynamicString = Object{
-	"type": "text",
-	"fields": Object{
-		"keyword": Object{
-			"type":         "keyword",
-			"ignore_above": 256,
-		},
-	},
-}
-
 // LogsIndex is the create body of the logs index. Its mapping declares what dynamic
 // mapping produced on every cluster that predates it, because readers depend on that shape
 // (events.address.keyword, wildcards on events.data, timestamp ranges in plain seconds) and
@@ -30,10 +17,10 @@ var LogsIndex = Object{
 		"properties": Object{
 			"address":    dynamicString,
 			"caller":     dynamicString,
-			"contractId": Object{"type": "long"},
+			"contractId": dynamicNumber,
 			"status":     dynamicString,
 			"resultCode": dynamicString,
-			"timestamp":  Object{"type": "long"},
+			"timestamp":  dynamicNumber,
 			"events": Object{
 				"type": "object",
 				"properties": Object{
@@ -41,7 +28,7 @@ var LogsIndex = Object{
 					"identifier":  dynamicString,
 					"topics":      dynamicString,
 					"data":        dynamicString,
-					"order":       Object{"type": "long"},
+					"order":       dynamicNumber,
 					"isSystemLog": Object{"type": "boolean"},
 				},
 			},
