@@ -212,13 +212,20 @@ type SocketHub struct {
 	// shutdown for as long as the peer holds the socket.
 	closed bool
 	// logsSubscriberCount is the number of (address, client) entries currently accepting
-	// LOGS, maintained incrementally alongside addressSubscription. Mutated only while mu
+	// LOGS, maintained incrementally alongside addressSubscription (and, per address, in
+	// logsAddrs) by addLogsSubscriber/removeLogsSubscriber. Mutated only while mu
 	// (Lock) is already held for the surrounding map edit, but read lock-free via Load() —
 	// HasLogsSubscriberOrMirror runs synchronously on the block-commit goroutine for every
 	// block with logs, so it must never be able to block on mu: a burst of client
 	// disconnects holds mu (Lock) across a socket close and a map scan, and RWMutex's
 	// fairness would park a new RLock behind that queue.
 	logsSubscriberCount atomic.Int64
+	// logsAddrs is the per-address side of logsSubscriberCount: address (bech32, as
+	// subscribed) -> *atomic.Int64 counting the clients that accept LOGS for it. A key
+	// exists only while its count is above zero. Same discipline as the count: written only
+	// under mu, through addLogsSubscriber/removeLogsSubscriber so the two never drift, and
+	// read lock-free by HasLogsSubscriber on the block-commit goroutine.
+	logsAddrs sync.Map
 	// postQueue feeds the bounded postWSConnection worker pool; nil when the mirror is
 	// disabled (no URL configured — see NewHub), so asyncPost is a no-op and never
 	// allocates a goroutine or channel slot for a feature nobody turned on.
@@ -427,14 +434,60 @@ func (h *SocketHub) mirrorsLogs() bool {
 	return h.postQueue != nil && h.limits.mirrorLogs
 }
 
-// HasLogsSubscriberOrMirror reports whether dispatching a LOGS event would actually be
-// delivered anywhere — the mirror receives LOGS (a mirror endpoint is configured and
-// Limits.MirrorLogs is on; a mirror alone is not enough), or at least one client currently
-// watches an address with LOGS accepted. Wired into indexer.SetLogsSubscriberChecker (see
-// network/api/api.go) so the block-commit goroutine can skip the log-conversion cost
-// entirely for a block that nobody would receive it for.
+// The hub is the indexer's LogsSubscriberChecker: wired through
+// indexer.SetLogsSubscriberChecker (see network/api/api.go and StartServer) so the
+// block-commit goroutine can skip the log-conversion cost for a block nobody would receive.
+// Every method is lock-free (atomics and the logsAddrs sync.Map, never mu).
+var _ indexer.LogsSubscriberChecker = (*SocketHub)(nil)
+
+// HasLogsSubscriberOrMirror is the checker's global pre-check: whether a LOGS event could
+// be delivered anywhere at all — the mirror receives LOGS (a mirror endpoint is configured
+// and Limits.MirrorLogs is on; a mirror alone is not enough), or at least one client
+// currently watches some address with LOGS accepted. When it is true and the mirror does
+// not take LOGS, the indexer then asks HasLogsSubscriber for the block's own addresses.
 func (h *SocketHub) HasLogsSubscriberOrMirror() bool {
 	return h.mirrorsLogs() || h.logsSubscriberCount.Load() > 0
+}
+
+// MirrorsLogs reports whether every LOGS entry is posted to the mirror, so the commit
+// goroutine converts a block's logs without checking its addresses. Lock-free; see
+// mirrorsLogs.
+func (h *SocketHub) MirrorsLogs() bool {
+	return h.mirrorsLogs()
+}
+
+// HasLogsSubscriber reports whether at least one client accepts LOGS for address (a bech32
+// string, as subscribed and as dispatchLogEntry fans out). Lock-free: reads logsAddrs.
+func (h *SocketHub) HasLogsSubscriber(address string) bool {
+	n, ok := h.logsAddrs.Load(address)
+	return ok && n.(*atomic.Int64).Load() > 0
+}
+
+// addLogsSubscriber records one more (address, client) pair accepting LOGS, in both
+// logsSubscriberCount and logsAddrs. The caller must hold h.mu.
+func (h *SocketHub) addLogsSubscriber(address string) {
+	h.logsSubscriberCount.Add(1)
+	if n, ok := h.logsAddrs.Load(address); ok {
+		n.(*atomic.Int64).Add(1)
+		return
+	}
+	n := new(atomic.Int64)
+	n.Store(1)
+	h.logsAddrs.Store(address, n)
+}
+
+// removeLogsSubscriber undoes one addLogsSubscriber for address, dropping its index entry
+// when the last LOGS client leaves. An address with no entry was never counted, so it
+// changes nothing rather than driving the count negative. The caller must hold h.mu.
+func (h *SocketHub) removeLogsSubscriber(address string) {
+	v, ok := h.logsAddrs.Load(address)
+	if !ok {
+		return
+	}
+	h.logsSubscriberCount.Add(-1)
+	if v.(*atomic.Int64).Add(-1) <= 0 {
+		h.logsAddrs.Delete(address)
+	}
 }
 
 func (h *SocketHub) broadcastToSubscription(parsed *Send, subscription map[*client]struct{}) {
@@ -481,7 +534,7 @@ func (h *SocketHub) StartServer(ctx context.Context) {
 	// this hub only while it is actually running — deleteAll clears it again on shutdown,
 	// so a later block never consults a stopped hub's stale subscriber state, and a
 	// restarted hub (see the reuse note above) re-wires itself rather than staying unwired.
-	indexer.SetLogsSubscriberChecker(h.HasLogsSubscriberOrMirror)
+	indexer.SetLogsSubscriberChecker(h)
 
 	h.startPostWorkers(ctx)
 	gaugeTicker := time.NewTicker(h.gaugePeriod)
@@ -1156,25 +1209,10 @@ func (h *SocketHub) addAddressSubscriptions(addresses []string, c *client, opts 
 				h.clientAddrs[c] = held
 			}
 			held[address] = struct{}{}
-			h.ipAddresses[c.ipKey]++
-			if c.prefix48Key != "" {
-				h.prefix48Addresses[c.prefix48Key]++
-			}
-			h.totalAddresses++
+			h.reserveAddress(c)
 		}
 
-		existing := value[c]
-		if opts.acceptAccount {
-			existing.acceptAccount = true
-		}
-		if opts.acceptTransaction {
-			existing.acceptTransaction = true
-		}
-		if opts.acceptLogs && !existing.acceptLogs {
-			h.logsSubscriberCount.Add(1)
-			existing.acceptLogs = true
-		}
-		value[c] = existing
+		h.mergeAddressOptions(value, address, c, opts)
 		if n := len(value); n >= addrSubRebuildFloor && n > h.addrSubPeak[address] {
 			h.addrSubPeak[address] = n
 		}
@@ -1183,6 +1221,24 @@ func (h *SocketHub) addAddressSubscriptions(addresses []string, c *client, opts 
 		h.clientAddrPeak[c] = n
 	}
 	h.storeTotalAddresses()
+}
+
+// mergeAddressOptions sets opts' set flags on c's subscription at address, leaving the
+// others as they were, and counts the pair if it newly accepts LOGS. The caller must hold
+// h.mu.
+func (h *SocketHub) mergeAddressOptions(subs map[*client]userOptions, address string, c *client, opts userOptions) {
+	existing := subs[c]
+	if opts.acceptAccount {
+		existing.acceptAccount = true
+	}
+	if opts.acceptTransaction {
+		existing.acceptTransaction = true
+	}
+	if opts.acceptLogs && !existing.acceptLogs {
+		h.addLogsSubscriber(address)
+		existing.acceptLogs = true
+	}
+	subs[c] = existing
 }
 
 // storeTotalAddresses updates the gauge mirror. The caller must hold h.mu.
@@ -1203,6 +1259,7 @@ func (h *SocketHub) deleteAll() {
 
 	h.closed = true
 	h.logsSubscriberCount.Store(0)
+	h.logsAddrs.Clear()
 	// Closed, not nil: nil means "no hub wired" and dispatchLogEvents treats that as
 	// "convert everything", while UseEventQueue stays true after shutdown — so unwiring
 	// would make every later block pay the full conversion for a LOGS event nothing drains.
@@ -1240,7 +1297,7 @@ func (h *SocketHub) handleClientDelete(c *client) {
 	for addr := range held {
 		clients := h.addressSubscription[addr]
 		if opts, has := clients[c]; has && opts.acceptLogs {
-			h.logsSubscriberCount.Add(-1)
+			h.removeLogsSubscriber(addr)
 		}
 		delete(clients, c)
 		h.shrinkAddrSub(addr, clients)
@@ -1430,7 +1487,7 @@ func (h *SocketHub) removeClientFromAddress(addr string, c *client, remove userO
 		existing.acceptTransaction = false
 	}
 	if remove.acceptLogs && existing.acceptLogs {
-		h.logsSubscriberCount.Add(-1)
+		h.removeLogsSubscriber(addr)
 		existing.acceptLogs = false
 	}
 	if !existing.acceptAccount && !existing.acceptTransaction && !existing.acceptLogs {
@@ -1486,6 +1543,16 @@ func (h *SocketHub) shrinkClientAddrs(c *client, held map[string]struct{}) {
 			delete(h.clientAddrPeak, c)
 		}
 	}
+}
+
+// reserveAddress raises c's per-IP, /48 and node-wide counts for one newly added pair; the
+// inverse of releaseAddresses. The caller must hold h.mu.
+func (h *SocketHub) reserveAddress(c *client) {
+	h.ipAddresses[c.ipKey]++
+	if c.prefix48Key != "" {
+		h.prefix48Addresses[c.prefix48Key]++
+	}
+	h.totalAddresses++
 }
 
 // releaseAddresses lowers c's per-IP, /48 and node-wide counts by n released pairs, dropping

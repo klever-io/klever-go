@@ -647,7 +647,7 @@ func TestEventsProcessor_SaveBlock_DispatchesLogEvents_WhenPrepareIsSkipped(t *t
 func TestEventsProcessor_SaveBlock_SkipsLogConversionWithNoSubscriber(t *testing.T) {
 	testQueue := saveAndRestoreEventQueue(t, true)
 	original := GetLogsSubscriberChecker()
-	SetLogsSubscriberChecker(func() bool { return false })
+	SetLogsSubscriberChecker(NoLogsSubscribers)
 	t.Cleanup(func() { SetLogsSubscriberChecker(original) })
 
 	ep := createTestEventsProcessor(t)
@@ -672,7 +672,7 @@ func TestEventsProcessor_SaveBlock_SkipsLogConversionWithNoSubscriber(t *testing
 func TestEventsProcessor_SaveBlock_SkipsLogConversionWithNoSubscriber_PinsGateOrdering(t *testing.T) {
 	saveAndRestoreEventQueue(t, true)
 	original := GetLogsSubscriberChecker()
-	SetLogsSubscriberChecker(func() bool { return false })
+	SetLogsSubscriberChecker(NoLogsSubscribers)
 	t.Cleanup(func() { SetLogsSubscriberChecker(original) })
 
 	ep := createTestEventsProcessor(t)
@@ -924,7 +924,7 @@ func TestEventsProcessor_SaveBlock_DispatchesAllEventsAndPreparesIndexer(t *test
 func TestEventsProcessor_SaveBlock_LeavesElasticOnlyLogWorkToTheWorker(t *testing.T) {
 	saveAndRestoreEventQueue(t, true)
 	original := GetLogsSubscriberChecker()
-	SetLogsSubscriberChecker(func() bool { return false })
+	SetLogsSubscriberChecker(NoLogsSubscribers)
 	t.Cleanup(func() { SetLogsSubscriberChecker(original) })
 
 	acc := createTestAccountStub()
@@ -1835,4 +1835,221 @@ func TestDetachPreparedBlockData(t *testing.T) {
 	require.Nil(t, first.SCAddresses, "a write on the indexer's copy must not reach the websocket's struct")
 	require.False(t, first.HasLogs)
 	require.Equal(t, "s1", detached.Txs[0].Sender, "the copy carries the prepared content")
+}
+
+// logsCheckerStub is a LogsSubscriberChecker whose answers are fixed per test, recording
+// every address dispatchLogEvents asks about.
+type logsCheckerStub struct {
+	global     bool
+	mirror     bool
+	subscribed map[string]bool
+	queried    []string
+}
+
+func (s *logsCheckerStub) HasLogsSubscriberOrMirror() bool { return s.global }
+func (s *logsCheckerStub) MirrorsLogs() bool               { return s.mirror }
+func (s *logsCheckerStub) HasLogsSubscriber(address string) bool {
+	s.queried = append(s.queried, address)
+	return s.subscribed[address]
+}
+
+// countingPubkeyConverter wraps the hex mock converter and counts Encode calls per raw
+// address.
+type countingPubkeyConverter struct {
+	*mock.PubkeyConverterMock
+	encoded map[string]int
+}
+
+func (c *countingPubkeyConverter) Encode(pkBytes []byte) string {
+	c.encoded[string(pkBytes)]++
+	return c.PubkeyConverterMock.Encode(pkBytes)
+}
+
+const (
+	gateLogAddr   = "contractaddr"
+	gateEventAddr = "eventaddr"
+	gateOtherLog  = "othercontract"
+)
+
+func installLogsChecker(t *testing.T, checker LogsSubscriberChecker) {
+	t.Helper()
+	original := GetLogsSubscriberChecker()
+	SetLogsSubscriberChecker(checker)
+	t.Cleanup(func() { SetLogsSubscriberChecker(original) })
+}
+
+// gateTestPool builds a block whose fan-out addresses (what the hub delivers to) are the
+// log addresses plus every non-empty event address: contractaddr, eventaddr and
+// othercontract. contractaddr also appears as an event address and as the second log's
+// address, so a walk that does not cache encodes it more than once. The nil and empty
+// events are not fan-out addresses and must not be queried.
+func gateTestPool() *indexer.Pool {
+	first := &transaction.Log{
+		Address:    []byte(gateLogAddr),
+		ContractID: 7,
+		Events: []*transaction.Event{
+			nil,
+			{Address: nil, Identifier: []byte("noaddress")},
+			{Address: []byte(gateLogAddr), Identifier: []byte("self")},
+			{Address: []byte(gateEventAddr), Identifier: []byte("init")},
+		},
+	}
+	second := &transaction.Log{
+		Address: []byte(gateOtherLog),
+		Events:  []*transaction.Event{{Address: []byte(gateLogAddr), Identifier: []byte("call")}},
+	}
+	return &indexer.Pool{
+		Logs: []*nodeData.LogData{
+			nil,
+			{LogHandler: nil, TxHash: "txNoHandler"},
+			{LogHandler: first, TxHash: "txHash1"},
+			{LogHandler: second, TxHash: "txHash2"},
+		},
+	}
+}
+
+func hexAddr(raw string) string { return hex.EncodeToString([]byte(raw)) }
+
+// runGatedDispatch runs dispatchLogEvents over gateTestPool and reports whether the logs
+// were converted and whether a LOGS event was sent.
+func runGatedDispatch(t *testing.T, ep *eventsProcessor) (converted bool, sent bool) {
+	t.Helper()
+	testQueue := saveAndRestoreEventQueue(t, true)
+	counting := &countingLogsProc{inner: ep.logsAndEventsProc}
+	ep.logsAndEventsProc = counting
+
+	ep.dispatchLogEvents(gateTestPool(), nil, 100)
+
+	converted = atomic.LoadInt32(&counting.prepareLogsForDBCalls) > 0
+	sent = findEventType(drainAllEvents(testQueue), LOGS) != nil
+	return converted, sent
+}
+
+// TestDispatchLogEvents_PerAddressGate pins the per-address gate: with a hub wired and at
+// least one LOGS subscriber somewhere, a block is converted only when one of its fan-out
+// addresses (log address or any event address) has a subscriber, or the mirror takes
+// every entry.
+func TestDispatchLogEvents_PerAddressGate(t *testing.T) {
+	t.Run("subscriber only on an unrelated address: not converted", func(t *testing.T) {
+		stub := &logsCheckerStub{global: true, subscribed: map[string]bool{hexAddr("unrelated"): true}}
+		installLogsChecker(t, stub)
+
+		converted, sent := runGatedDispatch(t, createTestEventsProcessor(t))
+
+		assert.False(t, converted, "PrepareLogsForDB must not run when no fan-out address has a subscriber")
+		assert.False(t, sent, "no LOGS event when no fan-out address has a subscriber")
+		assert.ElementsMatch(t,
+			[]string{hexAddr(gateLogAddr), hexAddr(gateEventAddr), hexAddr(gateOtherLog)},
+			stub.queried,
+			"every fan-out address is checked exactly once, and nothing else")
+	})
+
+	t.Run("subscriber only on an event address: converted", func(t *testing.T) {
+		installLogsChecker(t, &logsCheckerStub{global: true, subscribed: map[string]bool{hexAddr(gateEventAddr): true}})
+
+		converted, sent := runGatedDispatch(t, createTestEventsProcessor(t))
+
+		assert.True(t, converted, "an event address is a fan-out address (deploy/init, nested calls)")
+		assert.True(t, sent)
+	})
+
+	t.Run("subscriber only on the second log's address: converted", func(t *testing.T) {
+		installLogsChecker(t, &logsCheckerStub{global: true, subscribed: map[string]bool{hexAddr(gateOtherLog): true}})
+
+		converted, sent := runGatedDispatch(t, createTestEventsProcessor(t))
+
+		assert.True(t, converted)
+		assert.True(t, sent)
+	})
+
+	t.Run("subscriber on the log address: converted, walk stops at the first hit", func(t *testing.T) {
+		stub := &logsCheckerStub{global: true, subscribed: map[string]bool{hexAddr(gateLogAddr): true}}
+		installLogsChecker(t, stub)
+
+		converted, sent := runGatedDispatch(t, createTestEventsProcessor(t))
+
+		assert.True(t, converted)
+		assert.True(t, sent)
+		assert.Equal(t, []string{hexAddr(gateLogAddr)}, stub.queried, "the walk must stop at the first subscribed address")
+	})
+
+	t.Run("mirror takes every entry: converted without per-address checks", func(t *testing.T) {
+		stub := &logsCheckerStub{global: true, mirror: true}
+		installLogsChecker(t, stub)
+
+		converted, sent := runGatedDispatch(t, createTestEventsProcessor(t))
+
+		assert.True(t, converted)
+		assert.True(t, sent)
+		assert.Empty(t, stub.queried, "a mirror needs no per-address check")
+	})
+
+	t.Run("nil checker (no hub wired): converted", func(t *testing.T) {
+		installLogsChecker(t, nil)
+
+		converted, sent := runGatedDispatch(t, createTestEventsProcessor(t))
+
+		assert.True(t, converted)
+		assert.True(t, sent)
+	})
+
+	t.Run("closed gate: not converted", func(t *testing.T) {
+		installLogsChecker(t, NoLogsSubscribers)
+
+		converted, sent := runGatedDispatch(t, createTestEventsProcessor(t))
+
+		assert.False(t, converted)
+		assert.False(t, sent)
+	})
+
+	t.Run("global check false: no address checked", func(t *testing.T) {
+		stub := &logsCheckerStub{global: false, mirror: true, subscribed: map[string]bool{hexAddr(gateLogAddr): true}}
+		installLogsChecker(t, stub)
+
+		converted, sent := runGatedDispatch(t, createTestEventsProcessor(t))
+
+		assert.False(t, converted)
+		assert.False(t, sent)
+		assert.Empty(t, stub.queried)
+	})
+}
+
+// TestDispatchLogEvents_PerAddressGate_EncodesEachAddressOnce pins the cost of the walk on
+// the commit goroutine: each distinct raw address is encoded at most once per block, and
+// nothing past the first subscribed address is encoded at all.
+func TestDispatchLogEvents_PerAddressGate_EncodesEachAddressOnce(t *testing.T) {
+	newCountingEP := func(t *testing.T) (*eventsProcessor, *countingPubkeyConverter) {
+		ep := createTestEventsProcessor(t)
+		// Swapped after construction, so only the gate's walk is counted: the logs
+		// processor keeps the converter it was built with.
+		conv := &countingPubkeyConverter{PubkeyConverterMock: mock.NewPubkeyConverterMock(32), encoded: map[string]int{}}
+		ep.addressPubkeyConverter = conv
+		return ep, conv
+	}
+
+	t.Run("no match: every distinct address encoded once", func(t *testing.T) {
+		installLogsChecker(t, &logsCheckerStub{global: true})
+		ep, conv := newCountingEP(t)
+
+		converted, _ := runGatedDispatch(t, ep)
+
+		assert.False(t, converted)
+		assert.Equal(t, map[string]int{gateLogAddr: 1, gateEventAddr: 1, gateOtherLog: 1}, conv.encoded)
+	})
+
+	t.Run("first address matches: nothing else encoded", func(t *testing.T) {
+		installLogsChecker(t, &logsCheckerStub{global: true, subscribed: map[string]bool{hexAddr(gateLogAddr): true}})
+		ep, conv := newCountingEP(t)
+
+		converted, _ := runGatedDispatch(t, ep)
+
+		assert.True(t, converted)
+		assert.Equal(t, map[string]int{gateLogAddr: 1}, conv.encoded)
+	})
+}
+
+func TestNoLogsSubscribers_IsClosed(t *testing.T) {
+	assert.False(t, NoLogsSubscribers.HasLogsSubscriberOrMirror())
+	assert.False(t, NoLogsSubscribers.MirrorsLogs())
+	assert.False(t, NoLogsSubscribers.HasLogsSubscriber(hexAddr(gateLogAddr)))
 }

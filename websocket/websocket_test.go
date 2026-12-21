@@ -1282,6 +1282,8 @@ func TestHasLogsSubscriberOrMirror(t *testing.T) {
 
 	mirrorHub := NewHub("http://mirror.example", "", nil, Limits{MirrorLogs: true})
 	assert.True(t, mirrorHub.HasLogsSubscriberOrMirror(), "a configured mirror with MirrorLogs must count even with no client subscribers")
+	assert.True(t, mirrorHub.MirrorsLogs(), "a configured mirror with MirrorLogs takes every entry")
+	assert.False(t, hub.MirrorsLogs(), "no mirror configured: entries go to subscribers only")
 
 	mirrorNoLogsHub := NewHub("http://mirror.example", "", nil)
 	assert.False(t, mirrorNoLogsHub.HasLogsSubscriberOrMirror(), "a mirror without MirrorLogs never receives LOGS, so it must not count")
@@ -1503,8 +1505,8 @@ func TestDeleteAll_ClosesLogsGate(t *testing.T) {
 	hub := newTestHub(nil)
 	c := newTestClient(hub)
 	require.NoError(t, hub.HandleClientInsertion([]indexer.EventType{indexer.LOGS}, []string{"klv1a", "klv1b"}, c))
-	indexer.SetLogsSubscriberChecker(hub.HasLogsSubscriberOrMirror)
-	require.True(t, indexer.GetLogsSubscriberChecker()())
+	indexer.SetLogsSubscriberChecker(hub)
+	require.True(t, indexer.GetLogsSubscriberChecker().HasLogsSubscriberOrMirror())
 
 	killClient(c)
 	hub.deleteAll()
@@ -1512,7 +1514,10 @@ func TestDeleteAll_ClosesLogsGate(t *testing.T) {
 	assert.Equal(t, int64(0), hub.logsSubscriberCount.Load())
 	checker := indexer.GetLogsSubscriberChecker()
 	require.NotNil(t, checker, "a stopped hub must leave a closed gate, not an unwired (convert-everything) one")
-	assert.False(t, checker())
+	assert.False(t, checker.HasLogsSubscriberOrMirror())
+	assert.False(t, checker.MirrorsLogs())
+	assert.False(t, checker.HasLogsSubscriber("klv1a"), "the closed gate answers no for a formerly subscribed address")
+	assert.False(t, hub.HasLogsSubscriber("klv1a"), "deleteAll must clear the per-address index")
 }
 
 // TestDispatchLogEntry_MirrorOncePerEntryAndSharedPayload guards the fan-out cost: one
@@ -1591,4 +1596,128 @@ func TestDispatchLogEntry_MirrorLogsOptIn(t *testing.T) {
 		hub.dispatchLogEntry(indexer.LOGS, entry, acceptLogs)
 		assert.Nil(t, hub.postQueue)
 	})
+}
+
+const (
+	idxAddrA = "klv1idxa"
+	idxAddrB = "klv1idxb"
+	idxAddrC = "klv1idxc"
+)
+
+// assertLogsIndex checks the per-address LOGS index against the expected subscribed set,
+// both through the lock-free HasLogsSubscriber and directly: the index keys are exactly the
+// expected addresses, each per-address count is positive, and the counts sum to
+// logsSubscriberCount, so the index and the global count cannot drift.
+func assertLogsIndex(t *testing.T, hub *SocketHub, step string, want map[string]int64) {
+	t.Helper()
+	var total int64
+	for addr, n := range want {
+		total += n
+		assert.True(t, hub.HasLogsSubscriber(addr), "%s: %s must have a LOGS subscriber", step, addr)
+	}
+	for _, addr := range []string{idxAddrA, idxAddrB, idxAddrC} {
+		if _, ok := want[addr]; !ok {
+			assert.False(t, hub.HasLogsSubscriber(addr), "%s: %s must have no LOGS subscriber", step, addr)
+		}
+	}
+	got := map[string]int64{}
+	hub.logsAddrs.Range(func(key, value any) bool {
+		got[key.(string)] = value.(*atomic.Int64).Load()
+		return true
+	})
+	assert.Equal(t, want, got, "%s: per-address index", step)
+	assert.Equal(t, total, hub.logsSubscriberCount.Load(), "%s: index and count must agree", step)
+}
+
+// TestLogsSubscriberIndex_ConsistentWithCount drives the per-address LOGS index only
+// through the real insertion/removal/disconnect/shutdown paths, with several addresses and
+// two clients sharing one, so an address stays subscribed until its last LOGS client
+// leaves and the index never drifts from logsSubscriberCount.
+func TestLogsSubscriberIndex_ConsistentWithCount(t *testing.T) {
+	original := indexer.GetLogsSubscriberChecker()
+	t.Cleanup(func() { indexer.SetLogsSubscriberChecker(original) })
+
+	hub := newTestHub(nil)
+	c1 := newTestClient(hub)
+	c2 := newTestClient(hub)
+	logs := []indexer.EventType{indexer.LOGS}
+	accounts := []indexer.EventType{indexer.ACCOUNTS}
+
+	assertLogsIndex(t, hub, "empty hub", map[string]int64{})
+
+	require.NoError(t, hub.HandleClientInsertion(logs, []string{idxAddrA, idxAddrB}, c1))
+	assertLogsIndex(t, hub, "c1 LOGS on A,B", map[string]int64{idxAddrA: 1, idxAddrB: 1})
+
+	require.NoError(t, hub.HandleClientInsertion(accounts, []string{idxAddrC}, c1))
+	assertLogsIndex(t, hub, "c1 ACCOUNTS on C", map[string]int64{idxAddrA: 1, idxAddrB: 1})
+
+	require.NoError(t, hub.HandleClientInsertion(logs, []string{idxAddrC}, c1))
+	assertLogsIndex(t, hub, "c1 merges LOGS on C", map[string]int64{idxAddrA: 1, idxAddrB: 1, idxAddrC: 1})
+
+	require.NoError(t, hub.HandleClientInsertion(logs, []string{idxAddrA, idxAddrA}, c1))
+	assertLogsIndex(t, hub, "c1 re-subscribes A", map[string]int64{idxAddrA: 1, idxAddrB: 1, idxAddrC: 1})
+
+	require.NoError(t, hub.HandleClientInsertion(logs, []string{idxAddrA}, c2))
+	assertLogsIndex(t, hub, "c2 LOGS on A", map[string]int64{idxAddrA: 2, idxAddrB: 1, idxAddrC: 1})
+
+	hub.HandleClientRemoval(logs, []string{idxAddrA}, c1)
+	assertLogsIndex(t, hub, "c1 drops LOGS on A", map[string]int64{idxAddrA: 1, idxAddrB: 1, idxAddrC: 1})
+
+	hub.HandleClientRemoval(logs, []string{idxAddrA}, c1)
+	assertLogsIndex(t, hub, "c1 drops LOGS on A again", map[string]int64{idxAddrA: 1, idxAddrB: 1, idxAddrC: 1})
+
+	hub.HandleClientRemoval(accounts, []string{idxAddrC}, c1)
+	assertLogsIndex(t, hub, "c1 drops ACCOUNTS on C", map[string]int64{idxAddrA: 1, idxAddrB: 1, idxAddrC: 1})
+
+	killClient(c1)
+	hub.handleClientDelete(c1)
+	assertLogsIndex(t, hub, "c1 disconnects", map[string]int64{idxAddrA: 1})
+
+	hub.HandleClientRemoval(logs, []string{idxAddrA}, c2)
+	assertLogsIndex(t, hub, "c2 drops LOGS on A", map[string]int64{})
+
+	require.NoError(t, hub.HandleClientInsertion(logs, []string{idxAddrA, idxAddrB}, c2))
+	assertLogsIndex(t, hub, "c2 LOGS on A,B", map[string]int64{idxAddrA: 1, idxAddrB: 1})
+
+	killClient(c2)
+	hub.deleteAll()
+	assertLogsIndex(t, hub, "deleteAll", map[string]int64{})
+}
+
+// TestLogsSubscriberChecker_NeverBlocksOnHubMutex extends the HasLogsSubscriberOrMirror
+// guard to every checker method the commit goroutine calls: all of them must answer while
+// h.mu is held elsewhere. The positive control shows the held lock really blocks a reader
+// that does take it, so the quick returns are not an artefact of an unheld lock.
+func TestLogsSubscriberChecker_NeverBlocksOnHubMutex(t *testing.T) {
+	hub := NewHub("http://mirror.example", "", nil, Limits{MirrorLogs: true})
+	c := newTestClient(hub)
+	require.NoError(t, hub.HandleClientInsertion([]indexer.EventType{indexer.LOGS}, []string{idxAddrA}, c))
+
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+
+	var checker indexer.LogsSubscriberChecker = hub
+	var global, mirror, subscribed, other bool
+	assertReturnsQuickly(t, time.Second, "a LogsSubscriberChecker method blocked while h.mu was held elsewhere", func() {
+		global = checker.HasLogsSubscriberOrMirror()
+		mirror = checker.MirrorsLogs()
+		subscribed = checker.HasLogsSubscriber(idxAddrA)
+		other = checker.HasLogsSubscriber(idxAddrB)
+	})
+	assert.True(t, global)
+	assert.True(t, mirror)
+	assert.True(t, subscribed)
+	assert.False(t, other)
+
+	locked := make(chan struct{})
+	go func() {
+		hub.mu.RLock()
+		defer hub.mu.RUnlock()
+		close(locked)
+	}()
+	select {
+	case <-locked:
+		t.Fatal("positive control: a reader taking h.mu must block while it is held")
+	case <-time.After(50 * time.Millisecond):
+	}
 }
