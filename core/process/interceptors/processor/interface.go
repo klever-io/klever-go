@@ -17,6 +17,7 @@ type InterceptedTransactionHandler interface {
 	ValidatePermissionOperation([]byte) error
 	Signature() [][]byte
 	SignatureEnvelope() []*transaction.TxSignature
+	FeeTransaction() *transaction.Transaction
 }
 
 // TXDataPool is a perspective of the data pool

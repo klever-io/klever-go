@@ -124,17 +124,18 @@ func TestTxValidator_SignatureEnvelope(t *testing.T) {
 					return acc, nil
 				},
 			}
-			txValidator, err := dataValidators.NewTxValidator(
-				accounts,
-				storageTest,
-				getTxPoolsHolder(),
-				&mock.WhiteListHandlerStub{},
-				mock.NewPubkeyConverterMock(32),
-				signer,
-				keyGen,
-				getKAppControllerWithForks(t, &mock.ForkControllerStub{PQSignaturesV1Value: scenario.pq}),
-				core.MaxTxNonceDeltaAllowed,
-			)
+			txValidator, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+				Accounts:             accounts,
+				TxStorer:             storageTest,
+				DataPool:             getTxPoolsHolder(),
+				WhiteListHandler:     &mock.WhiteListHandlerStub{},
+				PubkeyConverter:      mock.NewPubkeyConverterMock(32),
+				SingleSigner:         signer,
+				KeyGen:               keyGen,
+				KAppController:       getKAppControllerWithForks(t, &mock.ForkControllerStub{PQSignaturesV1Value: scenario.pq}),
+				FeeHandler:           &mock.FeeHandlerStub{},
+				MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+			})
 			require.NoError(t, err)
 
 			handler := getTxValidatorHandler(first, 0, 0).(*mock.TxValidatorHandlerStub)

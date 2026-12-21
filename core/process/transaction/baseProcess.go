@@ -17,6 +17,7 @@ import (
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/kapps"
+	"github.com/klever-io/klever-go/tools"
 	"github.com/klever-io/klever-go/tools/marshal"
 )
 
@@ -148,6 +149,18 @@ func (txProc *baseTxProcessor) checkTxValues(tx *transaction.Transaction, acntSn
 		return err
 	}
 
+	// the fees first: they read only RawData and the permission, so a tx that underpays is
+	// refused before its signatures cost a verification, here and for requested txs too, which
+	// skip the pool's fee check. Either failure leaves the tx out of the block.
+	computedCost, err := txProc.economicsFee.CheckValidityTxValues(tx)
+	if err != nil {
+		return err
+	}
+
+	if err := txProc.checkSignatureFee(tx, permission, computedCost); err != nil {
+		return err
+	}
+
 	signedBy, err := txProc.validatePermission(tx, acntSnd, permission, txHash)
 	if err != nil {
 		return err
@@ -166,18 +179,38 @@ func (txProc *baseTxProcessor) checkTxValues(tx *transaction.Transaction, acntSn
 	tx.Result = transaction.Transaction_SUCCESS
 	tx.ResultCode = transaction.Transaction_Ok
 
-	// check if the transaction fee is valid based on contract types and network params
-	computedCost, err := txProc.economicsFee.CheckValidityTxValues(tx)
-	if err != nil {
-		return err
-	}
-
 	// check if the account has enough balance to pay the fees
 	if err := txProc.CheckPaymentFeeBalance(tx, acntSnd); err != nil {
 		return err
 	}
 
 	return txProc.UpdateTXGas(tx, computedCost)
+}
+
+// checkSignatureFee adds the fee for the post-quantum signatures the permission can need to the
+// computed bandwidth fee, and refuses a tx that declares less. The fee is part of the computed
+// cost from here on, so ComputeGas doesn't turn it into gas for a contract call. Paying more is
+// fine, as for any fee: the rest becomes gas, as today.
+func (txProc *baseTxProcessor) checkSignatureFee(tx *transaction.Transaction, permission *state.Permission, computedCost *transaction.CostResponse) error {
+	signatureFee, err := txProc.economicsFee.ComputeSignatureFee(permission)
+	if err != nil {
+		return err
+	}
+	if signatureFee == 0 {
+		return nil
+	}
+
+	bandwidthFee, err := tools.SafeAddI64(computedCost.BandwidthFee, signatureFee)
+	if err != nil {
+		return err
+	}
+	if tx.GetBandwidthFee() < bandwidthFee {
+		return fmt.Errorf("%w: bandwidth fee %d is below %d, of which %d pays for post-quantum signatures",
+			process.ErrInvalidTransactionFees, tx.GetBandwidthFee(), bandwidthFee, signatureFee)
+	}
+	computedCost.BandwidthFee = bandwidthFee
+
+	return nil
 }
 
 func (txProc *baseTxProcessor) CheckPaymentFeeBalance(tx *transaction.Transaction, acntSnd state.UserAccountHandler) error {

@@ -136,3 +136,8 @@ func (txProc *TxProcessorExportTest) SingleSigner() crypto.SingleSigner {
 func (txProc *TxProcessorExportTest) KeyGen() crypto.KeyGenerator {
 	return txProc.keyGen
 }
+
+// CheckSignatureFee -
+func (txProc *TxProcessorExportTest) CheckSignatureFee(tx *transaction.Transaction, permission *state.Permission, computedCost *transaction.CostResponse) error {
+	return txProc.checkSignatureFee(tx, permission, computedCost)
+}

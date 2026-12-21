@@ -65,6 +65,7 @@ enum EnumParameter {
     MaxGasPerBlock                   = 39;
     MaxGasPerTX                      = 40;
     MinKFIVoteAmount                 = 41;
+    FeePerPQSignature                = 42;
 }
 
 message ProposalController {

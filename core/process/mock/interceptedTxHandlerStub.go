@@ -39,6 +39,11 @@ func (iths *InterceptedTxHandlerStub) SignatureEnvelope() []*transaction.TxSigna
 	return nil
 }
 
+// FeeTransaction -
+func (iths *InterceptedTxHandlerStub) FeeTransaction() *transaction.Transaction {
+	return &transaction.Transaction{}
+}
+
 // ValidatePermission -
 func (iths *InterceptedTxHandlerStub) ValidatePermissionOperation([]byte) error {
 	return nil

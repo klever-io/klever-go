@@ -15,7 +15,9 @@ import (
 	disabledSig "github.com/klever-io/klever-go/crypto/signing/disabled/singlesig"
 	"github.com/klever-io/klever-go/data/retriever"
 	"github.com/klever-io/klever-go/data/state"
+	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/storage"
+	"github.com/klever-io/klever-go/tools"
 	"github.com/klever-io/klever-go/tools/check"
 )
 
@@ -33,56 +35,65 @@ type txValidator struct {
 	singleSigner         crypto.SingleSigner
 	keyGen               crypto.KeyGenerator
 	kAppController       kapp.KAppController
+	feeHandler           process.EconomicsDataHandler
 	maxNonceDeltaAllowed int
 }
 
+// ArgsTxValidator holds what NewTxValidator needs
+type ArgsTxValidator struct {
+	Accounts             state.AccountsAdapter
+	TxStorer             storage.Storer
+	DataPool             retriever.PoolsHolder
+	WhiteListHandler     process.WhiteListHandler
+	PubkeyConverter      core.PubkeyConverter
+	SingleSigner         crypto.SingleSigner
+	KeyGen               crypto.KeyGenerator
+	KAppController       kapp.KAppController
+	FeeHandler           process.EconomicsDataHandler
+	MaxNonceDeltaAllowed int
+}
+
 // NewTxValidator creates a new nil tx handler validator instance
-func NewTxValidator(
-	accounts state.AccountsAdapter,
-	txStorer storage.Storer,
-	dataPool retriever.PoolsHolder,
-	whiteListHandler process.WhiteListHandler,
-	pubkeyConverter core.PubkeyConverter,
-	singleSigner crypto.SingleSigner,
-	keyGen crypto.KeyGenerator,
-	kAppController kapp.KAppController,
-	maxNonceDeltaAllowed int,
-) (*txValidator, error) {
-	if check.IfNil(accounts) {
+func NewTxValidator(args ArgsTxValidator) (*txValidator, error) {
+	if check.IfNil(args.Accounts) {
 		return nil, common.ErrNilAccountsAdapter
 	}
-	if check.IfNil(whiteListHandler) {
+	if check.IfNil(args.WhiteListHandler) {
 		return nil, process.ErrNilWhiteListHandler
 	}
-	if check.IfNil(txStorer) {
+	if check.IfNil(args.TxStorer) {
 		return nil, process.ErrNilStorage
 	}
-	if check.IfNil(dataPool) {
+	if check.IfNil(args.DataPool) {
 		return nil, common.ErrNilDataPoolHolder
 	}
-	if check.IfNil(pubkeyConverter) {
+	if check.IfNil(args.PubkeyConverter) {
 		return nil, fmt.Errorf("%w in NewTxValidator", common.ErrNilPubkeyConverter)
 	}
-	if check.IfNil(singleSigner) {
+	if check.IfNil(args.SingleSigner) {
 		return nil, common.ErrNilSingleSigner
 	}
-	if check.IfNil(keyGen) {
+	if check.IfNil(args.KeyGen) {
 		return nil, common.ErrNilKeyGen
 	}
-	if check.IfNil(kAppController) {
+	if check.IfNil(args.KAppController) {
 		return nil, common.ErrNilKAppController
+	}
+	if check.IfNil(args.FeeHandler) {
+		return nil, process.ErrNilEconomicsFeeHandler
 	}
 
 	return &txValidator{
-		accounts:             accounts,
-		txStorer:             txStorer,
-		dataPool:             dataPool,
-		whiteListHandler:     whiteListHandler,
-		pubkeyConverter:      pubkeyConverter,
-		maxNonceDeltaAllowed: maxNonceDeltaAllowed,
-		singleSigner:         singleSigner,
-		kAppController:       kAppController,
-		keyGen:               keyGen,
+		accounts:             args.Accounts,
+		txStorer:             args.TxStorer,
+		dataPool:             args.DataPool,
+		whiteListHandler:     args.WhiteListHandler,
+		pubkeyConverter:      args.PubkeyConverter,
+		maxNonceDeltaAllowed: args.MaxNonceDeltaAllowed,
+		singleSigner:         args.SingleSigner,
+		kAppController:       args.KAppController,
+		feeHandler:           args.FeeHandler,
+		keyGen:               args.KeyGen,
 	}, nil
 }
 
@@ -117,7 +128,7 @@ func (txv *txValidator) CheckTxValidity(interceptedTx process.TxValidatorHandler
 		// during sync a requested tx may come from an account created in a block the
 		// node hasn't processed yet; a new account starts with the default owner permission
 		if isWhiteListed && errors.Is(err, common.ErrAccNotFound) {
-			return txv.checkSignatures(interceptedTx, txHash, state.NewUserAccountNoCheck(senderAddress))
+			return txv.checkSignatures(interceptedTx, txHash, state.NewUserAccountNoCheck(senderAddress), false)
 		}
 		return fmt.Errorf("%w for address %s, err: %s",
 			process.ErrAccountNotFound,
@@ -148,7 +159,7 @@ func (txv *txValidator) CheckTxValidity(interceptedTx process.TxValidatorHandler
 		}
 	}
 
-	return txv.checkSignatures(interceptedTx, txHash, account)
+	return txv.checkSignatures(interceptedTx, txHash, account, !isWhiteListed)
 }
 
 func (txv *txValidator) checkNonceAndBalance(
@@ -209,6 +220,7 @@ func (txv *txValidator) checkSignatures(
 	interceptedTx process.TxValidatorHandler,
 	txHash []byte,
 	account state.UserAccountHandler,
+	checkFees bool,
 ) error {
 	switch txv.singleSigner.(type) {
 	case *disabledSig.DisabledSingleSig:
@@ -228,12 +240,62 @@ func (txv *txValidator) checkSignatures(
 		return err
 	}
 
+	// before the signatures, so an underpaid tx costs no post-quantum verification
+	if checkFees {
+		err = txv.checkFees(interceptedTx, permission)
+		if err != nil {
+			return err
+		}
+	}
+
 	signWeight, err := txv.verifySignatures(interceptedTx, txHash, permission, account)
 	if err != nil {
 		return err
 	}
 
 	return process.CheckPermissionThreshold(permission, signWeight)
+}
+
+// checkFees prices the tx as block processing does (KLC-2924): its bandwidth fee must cover the
+// cost plus the post-quantum signatures its permission can need, and what is left becomes gas,
+// within the per-tx cap. Block processing refuses a tx that fails either before it charges any
+// fee, so without this check such a tx would cost its sender nothing. The interceptor can't tell
+// the signature fee from gas, so the gas it set is replaced with the exact one. A requested tx
+// skips this, like the balance check: earlier txs of its block may change the permission.
+func (txv *txValidator) checkFees(interceptedTx process.TxValidatorHandler, permission *state.Permission) error {
+	tx := interceptedTx.FeeTransaction()
+	if tx == nil {
+		return process.ErrNilTransaction
+	}
+	signatureFee, err := txv.feeHandler.ComputeSignatureFee(permission)
+	if err != nil {
+		return err
+	}
+	cost, err := txv.feeHandler.ComputeTransactionCost(tx, false)
+	if err != nil {
+		return err
+	}
+	required, err := tools.SafeAddI64(cost.BandwidthFee, signatureFee)
+	if err != nil {
+		return err
+	}
+	if tx.GetBandwidthFee() < required {
+		return fmt.Errorf("%w: bandwidth fee %d is below %d, of which %d pays for post-quantum signatures",
+			process.ErrInvalidTransactionFees, tx.GetBandwidthFee(), required, signatureFee)
+	}
+
+	gasLimit, gasMultiplier, err := txv.feeHandler.ComputeGas(tx, &transaction.CostResponse{
+		KAppFee:       cost.KAppFee,
+		BandwidthFee:  required,
+		GasMultiplier: cost.GasMultiplier,
+	})
+	if err != nil {
+		return err
+	}
+	tx.GasLimit = gasLimit
+	tx.GasMultiplier = gasMultiplier
+
+	return nil
 }
 
 // verifySignatures verifies the legacy signatures or the field-9 envelope, whichever the

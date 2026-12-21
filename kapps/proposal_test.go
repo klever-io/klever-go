@@ -12,6 +12,7 @@ import (
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/kapps"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func NewProposalControllerForTests() kapps.ActiveProposalController {
@@ -500,6 +501,24 @@ func TestInitialProposalParameters_MinKFIVoteAmountExistsOnlyAfterTheFork(t *tes
 	assert.Len(t, kapps.InitialProposalParameters(afterFork), len(kapps.InitialProposalParameters(beforeFork))+1)
 }
 
+func TestInitialProposalParameters_FeePerPQSignatureExistsOnlyAfterTheFork(t *testing.T) {
+	key := int32(kapps.EnumParameter_FeePerPQSignature)
+
+	afterFork := mock.NewForkControllerStub()
+	param, ok := kapps.InitialProposalParameters(afterFork)[key]
+	require.True(t, ok)
+	assert.Equal(t, kapps.EnumType_Int64, param.GetType())
+	assert.Equal(t, []byte("1000000"), param.GetValue())
+
+	beforeFork := mock.NewForkControllerStub()
+	beforeFork.PQSignaturesV1Value = false
+	assert.NotContains(t, kapps.InitialProposalParameters(beforeFork), key)
+	assert.Len(t, kapps.InitialProposalParameters(afterFork), len(kapps.InitialProposalParameters(beforeFork))+1)
+
+	controller := kapps.NewInitialProposalController(afterFork)
+	assert.Equal(t, int64(1_000_000), controller.GetParameterInt(kapps.EnumParameter_FeePerPQSignature))
+}
+
 func TestParseParamAndValidate_MinKFIVoteAmountBounds(t *testing.T) {
 	controller := NewProposalControllerForTests()
 	mockForks := mock.NewForkControllerStub()
@@ -568,7 +587,8 @@ func TestParseParamAndValidate_EveryBoundAtItsEdges(t *testing.T) {
 	iteration := [2]int64{1, core.MaxKappIterator}
 
 	edges := map[kapps.EnumParameter][2]int64{
-		kapps.EnumParameter_FeePerDataByte: {0, 4_000_000},
+		kapps.EnumParameter_FeePerDataByte:    {0, 4_000_000},
+		kapps.EnumParameter_FeePerPQSignature: kappFee,
 
 		kapps.EnumParameter_KAppFeeCreateValidator:         kappFee,
 		kapps.EnumParameter_KAppFeeCreateAsset:             kappFee,

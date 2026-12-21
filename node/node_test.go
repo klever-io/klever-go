@@ -196,6 +196,10 @@ func createNodeWithAccountsAdapter(t *testing.T, accAdapter *mock.AccountsStub) 
 }
 
 func createNodeWithFeeHandler(t *testing.T, feeHandler *mock.FeeHandlerStub) (*node.Node, error) {
+	return createNodeWithFeeHandlerAndAccounts(t, feeHandler, getAccAdapter(1e9))
+}
+
+func createNodeWithFeeHandlerAndAccounts(t *testing.T, feeHandler *mock.FeeHandlerStub, accAdapter *mock.AccountsStub) (*node.Node, error) {
 	uint64Converter := mock.NewNonceHashConverterMock()
 	storerMock := mock.NewStorerMock("", 0)
 
@@ -220,7 +224,6 @@ func createNodeWithFeeHandler(t *testing.T, feeHandler *mock.FeeHandlerStub) (*n
 
 	proposalController, _ := kapps.NewProposalController(forkController)
 
-	accAdapter := getAccAdapter(1e9)
 	kappController := getKAppController(t, accAdapter)
 
 	n, err := node.NewNode(

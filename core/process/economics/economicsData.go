@@ -2,6 +2,7 @@ package economics
 
 import (
 	"fmt"
+	"math"
 
 	logger "github.com/klever-io/klever-go-logger"
 	"github.com/klever-io/klever-go/common"
@@ -9,6 +10,7 @@ import (
 	"github.com/klever-io/klever-go/core/process"
 	"github.com/klever-io/klever-go/core/process/txsimulator"
 	"github.com/klever-io/klever-go/core/process/txsimulator/data"
+	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/kapps"
 	"github.com/klever-io/klever-go/tools/check"
@@ -238,6 +240,45 @@ func (ed *EconomicsData) ComputeGas(tx *transaction.Transaction, computedCost *t
 	}
 
 	return gasLimit, gasMultiplier, nil
+}
+
+// ComputeSignatureFee is the bandwidth fee a tx under the permission pays for its post-quantum
+// signatures: FeePerPQSignature for each one the permission can need (process.PQSignerCount).
+// It depends on the permission alone, never on the tx's signature fields, so every node computes
+// the same fee for a tx. Before PQSignaturesV1 the parameter doesn't exist and no permission holds
+// a post-quantum signer, so the fee is 0.
+func (ed *EconomicsData) ComputeSignatureFee(permission *state.Permission) (int64, error) {
+	return ed.signatureFeeFor(process.PQSignerCount(permission))
+}
+
+// MaxSignatureFee is the most any tx can pay for its post-quantum signatures: FeePerPQSignature
+// for each of core.MaxPermissionSigners. It needs no state, so the stateless interceptor uses it
+// to bound the part of a declared bandwidth fee that may be a signature fee rather than gas.
+func (ed *EconomicsData) MaxSignatureFee() (int64, error) {
+	return ed.signatureFeeFor(core.MaxPermissionSigners)
+}
+
+func (ed *EconomicsData) signatureFeeFor(count int) (int64, error) {
+	if count == 0 {
+		return 0, nil
+	}
+
+	controller := ed.proposalController.Get()
+	if check.IfNil(controller) {
+		return 0, process.ErrProposalNotInitialized
+	}
+
+	// governance bounds the price to [0, 1M KLV] and count is at most core.MaxPermissionSigners,
+	// so the product fits; the checks keep that true if the bounds ever move
+	price := controller.GetParameterInt(kapps.EnumParameter_FeePerPQSignature)
+	if price <= 0 {
+		return 0, nil
+	}
+	if price > math.MaxInt64/int64(count) {
+		return 0, common.ErrInt64Overflow
+	}
+
+	return price * int64(count), nil
 }
 
 // LeaderPercentage will return leader reward percentage

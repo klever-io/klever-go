@@ -70,19 +70,20 @@ func buildBenchValidator(tb testing.TB, numSigners int, keygenCost int) (process
 		},
 	}
 
-	v, err := dataValidators.NewTxValidator(
-		adb,
-		storageTest,
-		getTxPoolsHolder(),
-		&mock.WhiteListHandlerStub{},
-		mock.NewPubkeyConverterMock(32),
-		&cryptoMock.SingleSignerStub{
+	v, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:         adb,
+		TxStorer:         storageTest,
+		DataPool:         getTxPoolsHolder(),
+		WhiteListHandler: &mock.WhiteListHandlerStub{},
+		PubkeyConverter:  mock.NewPubkeyConverterMock(32),
+		SingleSigner: &cryptoMock.SingleSignerStub{
 			VerifyCalled: func(_ crypto.PublicKey, _, _ []byte) error { return nil },
 		},
-		benchKeyGen(keygenCost),
-		getKAppController(),
-		core.MaxTxNonceDeltaAllowed,
-	)
+		KeyGen:               benchKeyGen(keygenCost),
+		KAppController:       getKAppController(),
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 	if err != nil {
 		tb.Fatalf("NewTxValidator: %v", err)
 	}
@@ -275,14 +276,20 @@ func BenchmarkCheckTxValidity_RealEd25519(b *testing.B) {
 					return acc, nil
 				},
 			}
-			v, err := dataValidators.NewTxValidator(
-				adb, storageTest, getTxPoolsHolder(), &mock.WhiteListHandlerStub{},
-				mock.NewPubkeyConverterMock(32),
-				&cryptoMock.SingleSignerStub{
+			v, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+				Accounts:         adb,
+				TxStorer:         storageTest,
+				DataPool:         getTxPoolsHolder(),
+				WhiteListHandler: &mock.WhiteListHandlerStub{},
+				PubkeyConverter:  mock.NewPubkeyConverterMock(32),
+				SingleSigner: &cryptoMock.SingleSignerStub{
 					VerifyCalled: func(_ crypto.PublicKey, _, _ []byte) error { return nil },
 				},
-				kg, getKAppController(), core.MaxTxNonceDeltaAllowed,
-			)
+				KeyGen:               kg,
+				KAppController:       getKAppController(),
+				FeeHandler:           &mock.FeeHandlerStub{},
+				MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+			})
 			if err != nil {
 				b.Fatalf("NewTxValidator: %v", err)
 			}
@@ -324,21 +331,22 @@ func TestBenchScaffolding_MultiSignerPathExecutes(t *testing.T) {
 			return acc, nil
 		},
 	}
-	v, err := dataValidators.NewTxValidator(
-		adb,
-		storageTest,
-		getTxPoolsHolder(),
-		&mock.WhiteListHandlerStub{},
-		mock.NewPubkeyConverterMock(32),
-		&cryptoMock.SingleSignerStub{},
-		&cryptoMock.KeyGenMock{
+	v, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:         adb,
+		TxStorer:         storageTest,
+		DataPool:         getTxPoolsHolder(),
+		WhiteListHandler: &mock.WhiteListHandlerStub{},
+		PubkeyConverter:  mock.NewPubkeyConverterMock(32),
+		SingleSigner:     &cryptoMock.SingleSignerStub{},
+		KeyGen: &cryptoMock.KeyGenMock{
 			PublicKeyFromByteArrayMock: func(_ []byte) (crypto.PublicKey, error) {
 				return nil, errBenchInvalidPubKey
 			},
 		},
-		getKAppController(),
-		core.MaxTxNonceDeltaAllowed,
-	)
+		KAppController:       getKAppController(),
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 	if err != nil {
 		t.Fatalf("NewTxValidator: %v", err)
 	}

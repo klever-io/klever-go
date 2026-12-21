@@ -53,17 +53,18 @@ func TestTxValidator_MLDSA44ReadsTheSendersKey(t *testing.T) {
 					return acc, nil
 				},
 			}
-			txValidator, err := dataValidators.NewTxValidator(
-				accounts,
-				storageTest,
-				getTxPoolsHolder(),
-				&mock.WhiteListHandlerStub{},
-				mock.NewPubkeyConverterMock(32),
-				&singlesig.Ed25519Signer{},
-				signing.NewKeyGenerator(ed25519.NewEd25519()),
-				getKAppControllerWithForks(t, &mock.ForkControllerStub{PQSignaturesV1Value: true}),
-				core.MaxTxNonceDeltaAllowed,
-			)
+			txValidator, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+				Accounts:             accounts,
+				TxStorer:             storageTest,
+				DataPool:             getTxPoolsHolder(),
+				WhiteListHandler:     &mock.WhiteListHandlerStub{},
+				PubkeyConverter:      mock.NewPubkeyConverterMock(32),
+				SingleSigner:         &singlesig.Ed25519Signer{},
+				KeyGen:               signing.NewKeyGenerator(ed25519.NewEd25519()),
+				KAppController:       getKAppControllerWithForks(t, &mock.ForkControllerStub{PQSignaturesV1Value: true}),
+				FeeHandler:           &mock.FeeHandlerStub{},
+				MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+			})
 			require.NoError(t, err)
 
 			handler := getTxValidatorHandler(sender, 0, 0).(*mock.TxValidatorHandlerStub)

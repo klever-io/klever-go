@@ -2,6 +2,7 @@ package transaction
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 
 	logger "github.com/klever-io/klever-go-logger"
@@ -269,7 +270,7 @@ func (inTx *InterceptedTransaction) integrity() error {
 	}
 
 	// validate fees
-	gasLimit, gasMultiplier, err := inTx.feeHandler.ComputeGas(inTx.tx, transactionCost)
+	gasLimit, gasMultiplier, err := inTx.computeGas(transactionCost)
 	if err != nil {
 		return err
 	}
@@ -277,6 +278,35 @@ func (inTx *InterceptedTransaction) integrity() error {
 	inTx.tx.GasMultiplier = gasMultiplier
 
 	return err
+}
+
+// computeGas turns the declared bandwidth fee above the cost into gas. Part of it may pay for
+// post-quantum signatures instead, and only the sender's permission in state says how much, so a
+// tx over the per-tx gas cap is let through when the most any tx can pay for its signatures
+// explains the excess. The tx validator then prices the signatures from state, checks the exact
+// cap and sets the exact gas; block processing does the same.
+func (inTx *InterceptedTransaction) computeGas(cost *transaction.CostResponse) (uint64, uint64, error) {
+	gasLimit, gasMultiplier, err := inTx.feeHandler.ComputeGas(inTx.tx, cost)
+	if !errors.Is(err, process.ErrInvalidMaxGasLimitPerTx) {
+		return gasLimit, gasMultiplier, err
+	}
+
+	maxSignatureFee, feeErr := inTx.feeHandler.MaxSignatureFee()
+	if feeErr != nil || maxSignatureFee == 0 {
+		return 0, 0, err
+	}
+	// the signature fee is part of the declared fee, so the bandwidth fee covered is at most that
+	covered := inTx.tx.GetBandwidthFee()
+	if maxSignatureFee < covered-cost.BandwidthFee {
+		covered = cost.BandwidthFee + maxSignatureFee
+	}
+	withSignatures := &transaction.CostResponse{
+		KAppFee:       cost.KAppFee,
+		BandwidthFee:  covered,
+		GasMultiplier: cost.GasMultiplier,
+	}
+
+	return inTx.feeHandler.ComputeGas(inTx.tx, withSignatures)
 }
 
 // Transaction returns the transaction pointer that actually holds the data
@@ -327,6 +357,11 @@ func (inTx *InterceptedTransaction) SignatureEnvelope() []*transaction.TxSignatu
 		return inTx.tx.Signatures
 	}
 	return nil
+}
+
+// FeeTransaction returns the transaction whose fees admission checks
+func (inTx *InterceptedTransaction) FeeTransaction() *transaction.Transaction {
+	return inTx.tx
 }
 
 // SenderAddress returns the transaction sender address

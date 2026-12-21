@@ -354,6 +354,14 @@ func InitialProposalParameters(forks core.ForkController) map[int32]*Parameter {
 			Value: []byte("10000000"),
 		}
 	}
+	if forks.PQSignaturesV1() {
+		// paid in the bandwidth fee once for each post-quantum signer the tx's permission
+		// can need; ed25519 signers pay nothing
+		activeParameters[int32(EnumParameter_FeePerPQSignature)] = &Parameter{
+			Type:  EnumType_Int64,
+			Value: []byte("1000000"), // 1_000_000 = 1 KLV
+		}
+	}
 
 	return activeParameters
 }
@@ -452,6 +460,9 @@ var (
 // A parameter without a row is rejected, so one cannot be added without bounds.
 var paramBounds = map[EnumParameter]paramLimits{
 	EnumParameter_FeePerDataByte: {0, maxFeePerDataByte},
+
+	// a tx pays it at most core.MaxPermissionSigners times
+	EnumParameter_FeePerPQSignature: kappFeeLimits,
 
 	EnumParameter_KAppFeeCreateValidator:         kappFeeLimits,
 	EnumParameter_KAppFeeCreateAsset:             kappFeeLimits,

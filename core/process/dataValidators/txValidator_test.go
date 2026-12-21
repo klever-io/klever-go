@@ -106,13 +106,13 @@ func getAccAdapter(balance int64) *mock.AccountsStub {
 func generateTxValidator() process.TxValidator {
 	adb := getAccAdapter(0)
 
-	txValidator, _ := dataValidators.NewTxValidator(
-		adb,
-		storageTest,
-		getTxPoolsHolder(),
-		&mock.WhiteListHandlerStub{},
-		mock.NewPubkeyConverterMock(32),
-		&cryptoMock.SingleSignerStub{
+	txValidator, _ := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:         adb,
+		TxStorer:         storageTest,
+		DataPool:         getTxPoolsHolder(),
+		WhiteListHandler: &mock.WhiteListHandlerStub{},
+		PubkeyConverter:  mock.NewPubkeyConverterMock(32),
+		SingleSigner: &cryptoMock.SingleSignerStub{
 			VerifyCalled: func(public crypto.PublicKey, msg, sig []byte) error {
 				if bytes.Equal(sig, []byte("invalidSignature")) {
 					return common.ErrInvalidSignature
@@ -120,14 +120,15 @@ func generateTxValidator() process.TxValidator {
 				return nil
 			},
 		},
-		&cryptoMock.KeyGenMock{
+		KeyGen: &cryptoMock.KeyGenMock{
 			PublicKeyFromByteArrayMock: func(b []byte) (crypto.PublicKey, error) {
 				return &cryptoMock.PublicKeyMock{}, nil
 			},
 		},
-		getKAppController(),
-		core.MaxTxNonceDeltaAllowed,
-	)
+		KAppController:       getKAppController(),
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 
 	return txValidator
 }
@@ -169,17 +170,18 @@ func getTxValidatorHandler(
 func TestNewTxValidator_NilAccountsShouldErr(t *testing.T) {
 	t.Parallel()
 
-	txValidator, err := dataValidators.NewTxValidator(
-		nil,
-		storageTest,
-		getTxPoolsHolder(),
-		&mock.WhiteListHandlerStub{},
-		mock.NewPubkeyConverterMock(32),
-		&cryptoMock.SingleSignerStub{},
-		&cryptoMock.KeyGenMock{},
-		getKAppController(),
-		core.MaxTxNonceDeltaAllowed,
-	)
+	txValidator, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:             nil,
+		TxStorer:             storageTest,
+		DataPool:             getTxPoolsHolder(),
+		WhiteListHandler:     &mock.WhiteListHandlerStub{},
+		PubkeyConverter:      mock.NewPubkeyConverterMock(32),
+		SingleSigner:         &cryptoMock.SingleSignerStub{},
+		KeyGen:               &cryptoMock.KeyGenMock{},
+		KAppController:       getKAppController(),
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 
 	assert.Nil(t, txValidator)
 	assert.Equal(t, common.ErrNilAccountsAdapter, err)
@@ -189,17 +191,18 @@ func TestTxValidator_NewValidatorNilWhiteListHandlerShouldErr(t *testing.T) {
 	t.Parallel()
 
 	adb := getAccAdapter(0)
-	txValidator, err := dataValidators.NewTxValidator(
-		adb,
-		storageTest,
-		getTxPoolsHolder(),
-		nil,
-		mock.NewPubkeyConverterMock(32),
-		&cryptoMock.SingleSignerStub{},
-		&cryptoMock.KeyGenMock{},
-		getKAppController(),
-		core.MaxTxNonceDeltaAllowed,
-	)
+	txValidator, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:             adb,
+		TxStorer:             storageTest,
+		DataPool:             getTxPoolsHolder(),
+		WhiteListHandler:     nil,
+		PubkeyConverter:      mock.NewPubkeyConverterMock(32),
+		SingleSigner:         &cryptoMock.SingleSignerStub{},
+		KeyGen:               &cryptoMock.KeyGenMock{},
+		KAppController:       getKAppController(),
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 
 	assert.Nil(t, txValidator)
 	assert.Equal(t, common.ErrNilWhiteListHandler, err)
@@ -208,17 +211,18 @@ func TestTxValidator_NewValidatorNilWhiteListHandlerShouldErr(t *testing.T) {
 func TestNewTxValidator_NilTxStorerShouldErr(t *testing.T) {
 	t.Parallel()
 
-	txValidator, err := dataValidators.NewTxValidator(
-		getAccAdapter(0),
-		nil,
-		getTxPoolsHolder(),
-		&mock.WhiteListHandlerStub{},
-		mock.NewPubkeyConverterMock(32),
-		&cryptoMock.SingleSignerStub{},
-		&cryptoMock.KeyGenMock{},
-		getKAppController(),
-		core.MaxTxNonceDeltaAllowed,
-	)
+	txValidator, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:             getAccAdapter(0),
+		TxStorer:             nil,
+		DataPool:             getTxPoolsHolder(),
+		WhiteListHandler:     &mock.WhiteListHandlerStub{},
+		PubkeyConverter:      mock.NewPubkeyConverterMock(32),
+		SingleSigner:         &cryptoMock.SingleSignerStub{},
+		KeyGen:               &cryptoMock.KeyGenMock{},
+		KAppController:       getKAppController(),
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 
 	assert.Nil(t, txValidator)
 	assert.Equal(t, process.ErrNilStorage, err)
@@ -227,17 +231,18 @@ func TestNewTxValidator_NilTxStorerShouldErr(t *testing.T) {
 func TestNewTxValidator_NilDataPoolShouldErr(t *testing.T) {
 	t.Parallel()
 
-	txValidator, err := dataValidators.NewTxValidator(
-		getAccAdapter(0),
-		storageTest,
-		nil,
-		&mock.WhiteListHandlerStub{},
-		mock.NewPubkeyConverterMock(32),
-		&cryptoMock.SingleSignerStub{},
-		&cryptoMock.KeyGenMock{},
-		getKAppController(),
-		core.MaxTxNonceDeltaAllowed,
-	)
+	txValidator, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:             getAccAdapter(0),
+		TxStorer:             storageTest,
+		DataPool:             nil,
+		WhiteListHandler:     &mock.WhiteListHandlerStub{},
+		PubkeyConverter:      mock.NewPubkeyConverterMock(32),
+		SingleSigner:         &cryptoMock.SingleSignerStub{},
+		KeyGen:               &cryptoMock.KeyGenMock{},
+		KAppController:       getKAppController(),
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 
 	assert.Nil(t, txValidator)
 	assert.Equal(t, common.ErrNilDataPoolHolder, err)
@@ -247,17 +252,18 @@ func TestNewTxValidator_NilPubkeyConverterShouldErr(t *testing.T) {
 	t.Parallel()
 
 	adb := getAccAdapter(0)
-	txValidator, err := dataValidators.NewTxValidator(
-		adb,
-		storageTest,
-		getTxPoolsHolder(),
-		&mock.WhiteListHandlerStub{},
-		nil,
-		&cryptoMock.SingleSignerStub{},
-		&cryptoMock.KeyGenMock{},
-		getKAppController(),
-		core.MaxTxNonceDeltaAllowed,
-	)
+	txValidator, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:             adb,
+		TxStorer:             storageTest,
+		DataPool:             getTxPoolsHolder(),
+		WhiteListHandler:     &mock.WhiteListHandlerStub{},
+		PubkeyConverter:      nil,
+		SingleSigner:         &cryptoMock.SingleSignerStub{},
+		KeyGen:               &cryptoMock.KeyGenMock{},
+		KAppController:       getKAppController(),
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 
 	assert.Nil(t, txValidator)
 	assert.True(t, errors.Is(err, common.ErrNilPubkeyConverter))
@@ -266,17 +272,18 @@ func TestNewTxValidator_NilPubkeyConverterShouldErr(t *testing.T) {
 func TestNewTxValidator_NilSingleSignerShouldErr(t *testing.T) {
 	t.Parallel()
 
-	txValidator, err := dataValidators.NewTxValidator(
-		getAccAdapter(0),
-		storageTest,
-		getTxPoolsHolder(),
-		&mock.WhiteListHandlerStub{},
-		mock.NewPubkeyConverterMock(32),
-		nil,
-		&cryptoMock.KeyGenMock{},
-		getKAppController(),
-		core.MaxTxNonceDeltaAllowed,
-	)
+	txValidator, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:             getAccAdapter(0),
+		TxStorer:             storageTest,
+		DataPool:             getTxPoolsHolder(),
+		WhiteListHandler:     &mock.WhiteListHandlerStub{},
+		PubkeyConverter:      mock.NewPubkeyConverterMock(32),
+		SingleSigner:         nil,
+		KeyGen:               &cryptoMock.KeyGenMock{},
+		KAppController:       getKAppController(),
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 
 	assert.Nil(t, txValidator)
 	assert.Equal(t, common.ErrNilSingleSigner, err)
@@ -285,17 +292,18 @@ func TestNewTxValidator_NilSingleSignerShouldErr(t *testing.T) {
 func TestNewTxValidator_NilKeyGenShouldErr(t *testing.T) {
 	t.Parallel()
 
-	txValidator, err := dataValidators.NewTxValidator(
-		getAccAdapter(0),
-		storageTest,
-		getTxPoolsHolder(),
-		&mock.WhiteListHandlerStub{},
-		mock.NewPubkeyConverterMock(32),
-		&cryptoMock.SingleSignerStub{},
-		nil,
-		getKAppController(),
-		core.MaxTxNonceDeltaAllowed,
-	)
+	txValidator, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:             getAccAdapter(0),
+		TxStorer:             storageTest,
+		DataPool:             getTxPoolsHolder(),
+		WhiteListHandler:     &mock.WhiteListHandlerStub{},
+		PubkeyConverter:      mock.NewPubkeyConverterMock(32),
+		SingleSigner:         &cryptoMock.SingleSignerStub{},
+		KeyGen:               nil,
+		KAppController:       getKAppController(),
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 
 	assert.Nil(t, txValidator)
 	assert.Equal(t, common.ErrNilKeyGen, err)
@@ -304,17 +312,18 @@ func TestNewTxValidator_NilKeyGenShouldErr(t *testing.T) {
 func TestNewTxValidator_NilKAppControllerShouldErr(t *testing.T) {
 	t.Parallel()
 
-	txValidator, err := dataValidators.NewTxValidator(
-		getAccAdapter(0),
-		storageTest,
-		getTxPoolsHolder(),
-		&mock.WhiteListHandlerStub{},
-		mock.NewPubkeyConverterMock(32),
-		&cryptoMock.SingleSignerStub{},
-		&cryptoMock.KeyGenMock{},
-		nil,
-		core.MaxTxNonceDeltaAllowed,
-	)
+	txValidator, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:             getAccAdapter(0),
+		TxStorer:             storageTest,
+		DataPool:             getTxPoolsHolder(),
+		WhiteListHandler:     &mock.WhiteListHandlerStub{},
+		PubkeyConverter:      mock.NewPubkeyConverterMock(32),
+		SingleSigner:         &cryptoMock.SingleSignerStub{},
+		KeyGen:               &cryptoMock.KeyGenMock{},
+		KAppController:       nil,
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 
 	assert.Nil(t, txValidator)
 	assert.Equal(t, common.ErrNilKAppController, err)
@@ -324,17 +333,18 @@ func TestNewTxValidator_ShouldWork(t *testing.T) {
 	t.Parallel()
 
 	adb := getAccAdapter(0)
-	txValidator, err := dataValidators.NewTxValidator(
-		adb,
-		storageTest,
-		getTxPoolsHolder(),
-		&mock.WhiteListHandlerStub{},
-		mock.NewPubkeyConverterMock(32),
-		&cryptoMock.SingleSignerStub{},
-		&cryptoMock.KeyGenMock{},
-		getKAppController(),
-		core.MaxTxNonceDeltaAllowed,
-	)
+	txValidator, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:             adb,
+		TxStorer:             storageTest,
+		DataPool:             getTxPoolsHolder(),
+		WhiteListHandler:     &mock.WhiteListHandlerStub{},
+		PubkeyConverter:      mock.NewPubkeyConverterMock(32),
+		SingleSigner:         &cryptoMock.SingleSignerStub{},
+		KeyGen:               &cryptoMock.KeyGenMock{},
+		KAppController:       getKAppController(),
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 
 	assert.Nil(t, err)
 	assert.NotNil(t, txValidator)
@@ -351,17 +361,18 @@ func TestTxValidator_CheckTxValidityAccountBalanceIsLessThanTxTotalValueShouldRe
 	nonce := uint64(10)
 
 	adb := getAccAdapter(accountBalance)
-	txValidator, err := dataValidators.NewTxValidator(
-		adb,
-		storageTest,
-		getTxPoolsHolder(),
-		&mock.WhiteListHandlerStub{},
-		mock.NewPubkeyConverterMock(32),
-		&cryptoMock.SingleSignerStub{},
-		&cryptoMock.KeyGenMock{},
-		getKAppController(),
-		core.MaxTxNonceDeltaAllowed,
-	)
+	txValidator, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:             adb,
+		TxStorer:             storageTest,
+		DataPool:             getTxPoolsHolder(),
+		WhiteListHandler:     &mock.WhiteListHandlerStub{},
+		PubkeyConverter:      mock.NewPubkeyConverterMock(32),
+		SingleSigner:         &cryptoMock.SingleSignerStub{},
+		KeyGen:               &cryptoMock.KeyGenMock{},
+		KAppController:       getKAppController(),
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 	assert.Nil(t, err)
 
 	addressMock := []byte("address")
@@ -379,17 +390,18 @@ func TestTxValidator_CheckTxValidityAccountNotExitsShouldReturnFalse(t *testing.
 	accDB.GetExistingAccountCalled = func(address []byte) (handler state.AccountHandler, e error) {
 		return nil, errors.New("cannot find account")
 	}
-	txValidator, _ := dataValidators.NewTxValidator(
-		accDB,
-		storageTest,
-		getTxPoolsHolder(),
-		&mock.WhiteListHandlerStub{},
-		mock.NewPubkeyConverterMock(32),
-		&cryptoMock.SingleSignerStub{},
-		&cryptoMock.KeyGenMock{},
-		getKAppController(),
-		core.MaxTxNonceDeltaAllowed,
-	)
+	txValidator, _ := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:             accDB,
+		TxStorer:             storageTest,
+		DataPool:             getTxPoolsHolder(),
+		WhiteListHandler:     &mock.WhiteListHandlerStub{},
+		PubkeyConverter:      mock.NewPubkeyConverterMock(32),
+		SingleSigner:         &cryptoMock.SingleSignerStub{},
+		KeyGen:               &cryptoMock.KeyGenMock{},
+		KAppController:       getKAppController(),
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 
 	addressMock := []byte("address")
 	txValidatorHandler := getTxValidatorHandler(addressMock, 0, 0)
@@ -457,17 +469,18 @@ func TestTxValidator_CheckTxValidityWrongAccountTypeShouldReturnFalse(t *testing
 		return state.NewPeerAccount(address)
 	}
 
-	txValidator, _ := dataValidators.NewTxValidator(
-		accDB,
-		storageTest,
-		getTxPoolsHolder(),
-		&mock.WhiteListHandlerStub{},
-		mock.NewPubkeyConverterMock(32),
-		&cryptoMock.SingleSignerStub{},
-		&cryptoMock.KeyGenMock{},
-		getKAppController(),
-		core.MaxTxNonceDeltaAllowed,
-	)
+	txValidator, _ := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:             accDB,
+		TxStorer:             storageTest,
+		DataPool:             getTxPoolsHolder(),
+		WhiteListHandler:     &mock.WhiteListHandlerStub{},
+		PubkeyConverter:      mock.NewPubkeyConverterMock(32),
+		SingleSigner:         &cryptoMock.SingleSignerStub{},
+		KeyGen:               &cryptoMock.KeyGenMock{},
+		KAppController:       getKAppController(),
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 
 	addressMock := []byte("address")
 	txValidatorHandler := getTxValidatorHandler(addressMock, 0, 0)
@@ -500,21 +513,22 @@ func TestTxValidator_CheckTxWhiteList_ShouldReturnNilForWhitelistedTx(t *testing
 	t.Parallel()
 
 	adb := getAccAdapter(0)
-	txValidator, _ := dataValidators.NewTxValidator(
-		adb,
-		storageTest,
-		getTxPoolsHolder(),
-		&mock.WhiteListHandlerStub{
+	txValidator, _ := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts: adb,
+		TxStorer: storageTest,
+		DataPool: getTxPoolsHolder(),
+		WhiteListHandler: &mock.WhiteListHandlerStub{
 			IsWhiteListedCalled: func(interceptedData process.InterceptedData) bool {
 				return true
 			},
 		},
-		mock.NewPubkeyConverterMock(32),
-		&cryptoMock.SingleSignerStub{},
-		&cryptoMock.KeyGenMock{},
-		getKAppController(),
-		core.MaxTxNonceDeltaAllowed,
-	)
+		PubkeyConverter:      mock.NewPubkeyConverterMock(32),
+		SingleSigner:         &cryptoMock.SingleSignerStub{},
+		KeyGen:               &cryptoMock.KeyGenMock{},
+		KAppController:       getKAppController(),
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 
 	whitelistedTx := &mock.InterceptedDataStub{}
 
@@ -526,21 +540,22 @@ func TestTxValidator_CheckTxValidity_DisabledAccountShouldReturnNil(t *testing.T
 	t.Parallel()
 
 	adb := getAccAdapter(0)
-	txValidator, _ := dataValidators.NewTxValidator(
-		adb,
-		storageTest,
-		getTxPoolsHolder(),
-		&mock.WhiteListHandlerStub{
+	txValidator, _ := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts: adb,
+		TxStorer: storageTest,
+		DataPool: getTxPoolsHolder(),
+		WhiteListHandler: &mock.WhiteListHandlerStub{
 			IsWhiteListedCalled: func(interceptedData process.InterceptedData) bool {
 				return true
 			},
 		},
-		mock.NewPubkeyConverterMock(32),
-		&cryptoMock.SingleSignerStub{},
-		&cryptoMock.KeyGenMock{},
-		getKAppController(),
-		core.MaxTxNonceDeltaAllowed,
-	)
+		PubkeyConverter:      mock.NewPubkeyConverterMock(32),
+		SingleSigner:         &cryptoMock.SingleSignerStub{},
+		KeyGen:               &cryptoMock.KeyGenMock{},
+		KAppController:       getKAppController(),
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 
 	addressMock := []byte("address")
 	txValidatorHandler := getTxValidatorHandler(addressMock, 0, 0)
@@ -605,21 +620,22 @@ func TestTxValidator_CheckTxValidity_InvalidPubKeyShouldReturnError(t *testing.T
 	}
 
 	expectedErr := errors.New("invalid public key")
-	txValidator, _ := dataValidators.NewTxValidator(
-		adb,
-		storageTest,
-		getTxPoolsHolder(),
-		&mock.WhiteListHandlerStub{},
-		mock.NewPubkeyConverterMock(32),
-		&cryptoMock.SingleSignerStub{},
-		&cryptoMock.KeyGenMock{
+	txValidator, _ := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:         adb,
+		TxStorer:         storageTest,
+		DataPool:         getTxPoolsHolder(),
+		WhiteListHandler: &mock.WhiteListHandlerStub{},
+		PubkeyConverter:  mock.NewPubkeyConverterMock(32),
+		SingleSigner:     &cryptoMock.SingleSignerStub{},
+		KeyGen: &cryptoMock.KeyGenMock{
 			PublicKeyFromByteArrayMock: func(b []byte) (crypto.PublicKey, error) {
 				return nil, expectedErr
 			},
 		},
-		getKAppController(),
-		core.MaxTxNonceDeltaAllowed,
-	)
+		KAppController:       getKAppController(),
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 
 	txValidatorHandler := getTxValidatorHandler(addressMock, 0, 0)
 
@@ -656,21 +672,22 @@ func TestTxValidator_CheckTxValidity_ThresholdNotReachedShouldReturnError(t *tes
 		return acc, nil
 	}
 
-	txValidator, _ := dataValidators.NewTxValidator(
-		adb,
-		storageTest,
-		getTxPoolsHolder(),
-		&mock.WhiteListHandlerStub{},
-		mock.NewPubkeyConverterMock(32),
-		&cryptoMock.SingleSignerStub{},
-		&cryptoMock.KeyGenMock{
+	txValidator, _ := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:         adb,
+		TxStorer:         storageTest,
+		DataPool:         getTxPoolsHolder(),
+		WhiteListHandler: &mock.WhiteListHandlerStub{},
+		PubkeyConverter:  mock.NewPubkeyConverterMock(32),
+		SingleSigner:     &cryptoMock.SingleSignerStub{},
+		KeyGen: &cryptoMock.KeyGenMock{
 			PublicKeyFromByteArrayMock: func(b []byte) (crypto.PublicKey, error) {
 				return &cryptoMock.PublicKeyMock{}, nil
 			},
 		},
-		getKAppController(),
-		core.MaxTxNonceDeltaAllowed,
-	)
+		KAppController:       getKAppController(),
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 
 	txValidatorHandler := getTxValidatorHandler(addressMock, 0, 0)
 
@@ -709,21 +726,22 @@ func TestTxValidator_CheckTxValidity_NoUserPermissionShouldReturnError(t *testin
 		return acc, nil
 	}
 
-	txValidator, _ := dataValidators.NewTxValidator(
-		adb,
-		storageTest,
-		getTxPoolsHolder(),
-		&mock.WhiteListHandlerStub{},
-		mock.NewPubkeyConverterMock(32),
-		&cryptoMock.SingleSignerStub{},
-		&cryptoMock.KeyGenMock{
+	txValidator, _ := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:         adb,
+		TxStorer:         storageTest,
+		DataPool:         getTxPoolsHolder(),
+		WhiteListHandler: &mock.WhiteListHandlerStub{},
+		PubkeyConverter:  mock.NewPubkeyConverterMock(32),
+		SingleSigner:     &cryptoMock.SingleSignerStub{},
+		KeyGen: &cryptoMock.KeyGenMock{
 			PublicKeyFromByteArrayMock: func(b []byte) (crypto.PublicKey, error) {
 				return &cryptoMock.PublicKeyMock{}, nil
 			},
 		},
-		getKAppController(),
-		core.MaxTxNonceDeltaAllowed,
-	)
+		KAppController:       getKAppController(),
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 
 	txValidatorHandler := getTxValidatorHandler(addressMock, 0, 0)
 	txValidatorHandler.(*mock.TxValidatorHandlerStub).ValidatePermissionOperationCalled = func(permission []byte) error {
@@ -774,21 +792,22 @@ func TestTxValidator_CheckTxValidity_UserPermissionShouldWork(t *testing.T) {
 		return acc, nil
 	}
 
-	txValidator, _ := dataValidators.NewTxValidator(
-		adb,
-		storageTest,
-		getTxPoolsHolder(),
-		&mock.WhiteListHandlerStub{},
-		mock.NewPubkeyConverterMock(32),
-		&cryptoMock.SingleSignerStub{},
-		&cryptoMock.KeyGenMock{
+	txValidator, _ := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:         adb,
+		TxStorer:         storageTest,
+		DataPool:         getTxPoolsHolder(),
+		WhiteListHandler: &mock.WhiteListHandlerStub{},
+		PubkeyConverter:  mock.NewPubkeyConverterMock(32),
+		SingleSigner:     &cryptoMock.SingleSignerStub{},
+		KeyGen: &cryptoMock.KeyGenMock{
 			PublicKeyFromByteArrayMock: func(b []byte) (crypto.PublicKey, error) {
 				return &cryptoMock.PublicKeyMock{}, nil
 			},
 		},
-		getKAppController(),
-		core.MaxTxNonceDeltaAllowed,
-	)
+		KAppController:       getKAppController(),
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 
 	txValidatorHandler := getTxValidatorHandler(addressMock, 0, 0)
 	txValidatorHandler.(*mock.TxValidatorHandlerStub).ValidatePermissionOperationCalled = func(permission []byte) error {
@@ -821,17 +840,18 @@ func TestTxValidator_IsInterfaceNil(t *testing.T) {
 	t.Parallel()
 
 	adb := getAccAdapter(0)
-	txValidator, _ := dataValidators.NewTxValidator(
-		adb,
-		storageTest,
-		getTxPoolsHolder(),
-		&mock.WhiteListHandlerStub{},
-		mock.NewPubkeyConverterMock(32),
-		&cryptoMock.SingleSignerStub{},
-		&cryptoMock.KeyGenMock{},
-		getKAppController(),
-		core.MaxTxNonceDeltaAllowed,
-	)
+	txValidator, _ := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:             adb,
+		TxStorer:             storageTest,
+		DataPool:             getTxPoolsHolder(),
+		WhiteListHandler:     &mock.WhiteListHandlerStub{},
+		PubkeyConverter:      mock.NewPubkeyConverterMock(32),
+		SingleSigner:         &cryptoMock.SingleSignerStub{},
+		KeyGen:               &cryptoMock.KeyGenMock{},
+		KAppController:       getKAppController(),
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 	_ = txValidator
 	txValidator = nil
 
@@ -896,17 +916,18 @@ func TestTxValidator_CheckDup(t *testing.T) {
 				},
 			}
 
-			txValidator, _ := dataValidators.NewTxValidator(
-				getAccAdapter(0),
-				storerMock,
-				poolsHolder,
-				&mock.WhiteListHandlerStub{},
-				mock.NewPubkeyConverterMock(32),
-				&cryptoMock.SingleSignerStub{},
-				&cryptoMock.KeyGenMock{},
-				getKAppController(),
-				core.MaxTxNonceDeltaAllowed,
-			)
+			txValidator, _ := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+				Accounts:             getAccAdapter(0),
+				TxStorer:             storerMock,
+				DataPool:             poolsHolder,
+				WhiteListHandler:     &mock.WhiteListHandlerStub{},
+				PubkeyConverter:      mock.NewPubkeyConverterMock(32),
+				SingleSigner:         &cryptoMock.SingleSignerStub{},
+				KeyGen:               &cryptoMock.KeyGenMock{},
+				KAppController:       getKAppController(),
+				FeeHandler:           &mock.FeeHandlerStub{},
+				MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+			})
 
 			// Act
 			err := txValidator.CheckDup(tc.txHash)
@@ -918,17 +939,17 @@ func TestTxValidator_CheckDup(t *testing.T) {
 }
 
 func generateWhiteListedTxValidator(t *testing.T, adb state.AccountsAdapter, pools retriever.PoolsHolder, expectedHash []byte) process.TxValidator {
-	txValidator, _ := dataValidators.NewTxValidator(
-		adb,
-		storageTest,
-		pools,
-		&mock.WhiteListHandlerStub{
+	txValidator, _ := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts: adb,
+		TxStorer: storageTest,
+		DataPool: pools,
+		WhiteListHandler: &mock.WhiteListHandlerStub{
 			IsWhiteListedCalled: func(interceptedData process.InterceptedData) bool {
 				return true
 			},
 		},
-		mock.NewPubkeyConverterMock(32),
-		&cryptoMock.SingleSignerStub{
+		PubkeyConverter: mock.NewPubkeyConverterMock(32),
+		SingleSigner: &cryptoMock.SingleSignerStub{
 			VerifyCalled: func(public crypto.PublicKey, msg, sig []byte) error {
 				assert.Equal(t, expectedHash, msg)
 				if bytes.Equal(sig, []byte("invalidSignature")) {
@@ -937,14 +958,15 @@ func generateWhiteListedTxValidator(t *testing.T, adb state.AccountsAdapter, poo
 				return nil
 			},
 		},
-		&cryptoMock.KeyGenMock{
+		KeyGen: &cryptoMock.KeyGenMock{
 			PublicKeyFromByteArrayMock: func(b []byte) (crypto.PublicKey, error) {
 				return &cryptoMock.PublicKeyMock{}, nil
 			},
 		},
-		getKAppController(),
-		core.MaxTxNonceDeltaAllowed,
-	)
+		KAppController:       getKAppController(),
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 
 	return txValidator
 }

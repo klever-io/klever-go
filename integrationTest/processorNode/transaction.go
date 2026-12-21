@@ -3,6 +3,7 @@ package processorNode
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 
@@ -15,6 +16,7 @@ import (
 	disabledSig "github.com/klever-io/klever-go/crypto/signing/disabled/singlesig"
 	"github.com/klever-io/klever-go/data/api"
 	"github.com/klever-io/klever-go/data/retriever"
+	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/kapps"
 	"github.com/klever-io/klever-go/tools"
@@ -99,13 +101,43 @@ func (n *ProcessorNode) addContractsToTransaction(
 	return nil
 }
 
+// SignatureFee is the fee for the post-quantum signatures the sender's permission can need, as
+// the node's create and estimate endpoints add it
+func (n *ProcessorNode) SignatureFee(tx *transaction.Transaction) (int64, error) {
+	account, err := n.AccountsAdapter.GetExistingAccount(tx.GetSender())
+	if errors.Is(err, common.ErrAccNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+
+	userAccount, ok := account.(state.UserAccountHandler)
+	if !ok {
+		return 0, nil
+	}
+	permission, _, err := userAccount.GetPermission(tx.GetRawData().GetPermissionID())
+	if err != nil {
+		return 0, nil
+	}
+
+	return n.EconomicsData.ComputeSignatureFee(permission)
+}
+
 // Helper function to compute the transaction cost
 func (n *ProcessorNode) computeTransactionCost(tx *transaction.Transaction) error {
 	cost, err := n.EconomicsData.ComputeTransactionCost(tx, true)
 	if err != nil {
 		return err
 	}
-	tx.RawData.BandwidthFee = cost.BandwidthFee
+	signatureFee, err := n.SignatureFee(tx)
+	if err != nil {
+		return err
+	}
+	tx.RawData.BandwidthFee, err = tools.SafeAddI64(cost.BandwidthFee, signatureFee)
+	if err != nil {
+		return err
+	}
 	tx.RawData.KAppFee = cost.KAppFee
 
 	// Add up estimated gas into BandwidthFee
@@ -313,17 +345,18 @@ func (n *ProcessorNode) commonTransactionValidation(
 		txSingleSigner = &disabledSig.DisabledSingleSig{}
 	}
 
-	txValidator, err := dataValidators.NewTxValidator(
-		n.AccountsAdapter,
-		n.Store.GetStorer(retriever.TransactionUnit),
-		n.DataPool,
-		whiteListRequest,
-		n.AddressPubkeyConverter,
-		txSingleSigner,
-		n.NodeAccount.KeygenTxSign,
-		n.KappController,
-		core.MaxTxNonceDeltaAllowed,
-	)
+	txValidator, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:             n.AccountsAdapter,
+		TxStorer:             n.Store.GetStorer(retriever.TransactionUnit),
+		DataPool:             n.DataPool,
+		WhiteListHandler:     whiteListRequest,
+		PubkeyConverter:      n.AddressPubkeyConverter,
+		SingleSigner:         txSingleSigner,
+		KeyGen:               n.NodeAccount.KeygenTxSign,
+		KAppController:       n.KappController,
+		FeeHandler:           n.EconomicsData,
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 
 	if err != nil {
 		return nil, nil, err
