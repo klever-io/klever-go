@@ -278,7 +278,11 @@ func pqSignersAt(epoch *uint32) bool {
 			fmt.Fprintf(os.Stderr, "could not read the node's epoch, signers are shown by the algorithm they name: %v\n", err)
 			return true
 		}
-		current, _ := status.Data.Metrics[core.MetricEpochNumber].(float64)
+		current, ok := status.Data.Metrics[core.MetricEpochNumber].(float64)
+		if !ok {
+			fmt.Fprintln(os.Stderr, "the node reports no epoch, signers are shown by the algorithm they name")
+			return true
+		}
 		return uint32(current) >= activation // #nosec G115 -- an epoch number
 	}
 
