@@ -7,13 +7,16 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/klever-io/klever-go/common"
 	"github.com/klever-io/klever-go/common/mock"
+	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/core/kapp"
 	"github.com/klever-io/klever-go/core/process"
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/data/transaction"
 	indexerData "github.com/klever-io/klever-go/indexer/data"
 	"github.com/klever-io/klever-go/kvm/mock/stub"
+	"github.com/klever-io/klever-go/node"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -33,7 +36,8 @@ func permissionUpdateTx(t *testing.T, sender []byte) *transaction.Transaction {
 		PermissionName: "owner",
 		Threshold:      1,
 		Signers: []*transaction.AccKey{
-			{Address: sender, Weight: 1},
+			// public key bytes on an ed25519 signer are never registered, so never shown (KLC-3131)
+			{Address: sender, Weight: 1, PublicKey: envelopePublicKey},
 			{Address: envelopeKeyID, Weight: 1, Algorithm: transaction.SignatureAlgorithm_SigMLDSA44, PublicKey: envelopePublicKey},
 		},
 	}}})
@@ -76,10 +80,12 @@ func TestDecodeTransaction_ShowsTheSignersAndTheirAlgorithms(t *testing.T) {
 		require.NoError(t, err)
 		assert.Nil(t, decoded.Signature)
 		assert.Equal(t, []indexerData.TxSignature{{
-			Algorithm:     1,
-			AlgorithmName: "MLDSA44",
-			KeyID:         hex.EncodeToString(envelopeKeyID),
-			Signature:     hex.EncodeToString(envelopeSignature),
+			SignerAlgorithm: &indexerData.SignerAlgorithm{
+				Algorithm:     1,
+				AlgorithmName: "MLDSA44",
+				KeyID:         hex.EncodeToString(envelopeKeyID),
+			},
+			Signature: hex.EncodeToString(envelopeSignature),
 		}}, decoded.Signatures)
 	})
 
@@ -95,7 +101,7 @@ func TestDecodeTransaction_ShowsTheSignersAndTheirAlgorithms(t *testing.T) {
 		ed25519Signer, err := json.Marshal(signers[0])
 		require.NoError(t, err)
 		assert.JSONEq(t, `{"address":"`+decoded.Sender+`","weight":1}`, string(ed25519Signer),
-			"an ed25519 signer is shown as before")
+			"an ed25519 signer is shown as before, without the public key bytes it carries")
 
 		pqSigner, err := json.Marshal(signers[1])
 		require.NoError(t, err)
@@ -103,6 +109,64 @@ func TestDecodeTransaction_ShowsTheSignersAndTheirAlgorithms(t *testing.T) {
 			`"keyId":"`+hex.EncodeToString(envelopeKeyID)+`","publicKey":"`+hex.EncodeToString(envelopePublicKey)+`"}`,
 			string(pqSigner), "no address is derived from a key id")
 	})
+}
+
+// Before PQSignaturesV1 the chain ignores a permission signer's algorithm and public key and stores
+// it as ed25519, so decode shows it as one: the account address of its bytes, with no key id
+func TestDecodeTransaction_BeforeTheForkEverySignerIsEd25519(t *testing.T) {
+	t.Parallel()
+
+	sender, err := hex.DecodeString(createDummyHexAddress(64))
+	require.NoError(t, err)
+	n, err := createNode(t, node.WithForkController(&mock.ForkControllerStub{PQSignaturesV1Value: false}))
+	require.NoError(t, err)
+
+	decoded, err := n.DecodeTransaction(permissionUpdateTx(t, sender))
+	require.NoError(t, err)
+	contract, ok := decoded.Contracts[0].Parameter.(indexerData.UpdateAccountPermissionContract)
+	require.True(t, ok)
+
+	shown, err := json.Marshal(contract.Permissions[0].Signers[1])
+	require.NoError(t, err)
+	address, err := n.EncodeAddressPubkey(envelopeKeyID)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"address":"`+address+`","weight":1}`, string(shown))
+}
+
+// Decode refuses more signatures than the chain accepts in either field: every entry, even an
+// empty one, would add a signer to the response
+func TestDecodeTransaction_RefusesMoreSignaturesThanTheChainAccepts(t *testing.T) {
+	t.Parallel()
+
+	sender, err := hex.DecodeString(createDummyHexAddress(64))
+	require.NoError(t, err)
+	n, err := createNode(t)
+	require.NoError(t, err)
+
+	envelope := func(count int) *transaction.Transaction {
+		tx := permissionUpdateTx(t, sender)
+		for range count {
+			tx.Signatures = append(tx.Signatures, &transaction.TxSignature{})
+		}
+		return tx
+	}
+	legacy := func(count int) *transaction.Transaction {
+		tx := permissionUpdateTx(t, sender)
+		for range count {
+			tx.Signature = append(tx.Signature, nil)
+		}
+		return tx
+	}
+
+	_, err = n.DecodeTransaction(envelope(core.MaxPermissionSigners))
+	assert.NoError(t, err)
+	_, err = n.DecodeTransaction(envelope(core.MaxPermissionSigners + 1))
+	assert.ErrorIs(t, err, common.ErrExceedsMaxSignatures)
+
+	_, err = n.DecodeTransaction(legacy(core.MaxPermissionSigners))
+	assert.NoError(t, err)
+	_, err = n.DecodeTransaction(legacy(core.MaxPermissionSigners + 1))
+	assert.ErrorIs(t, err, common.ErrExceedsMaxSignatures)
 }
 
 // The fee depends on the sender's permission alone (KLC-2924), never on the signatures attached:

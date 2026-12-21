@@ -98,6 +98,7 @@ func NewElasticProcessor(arguments ArgElasticProcessor) (ElasticProcessor, error
 		arguments.Marshalizer,
 		arguments.AddressPubkeyConverter,
 		arguments.ValidatorPubkeyConverter,
+		arguments.ForkController,
 		arguments.IsInImportDBMode,
 	)
 
@@ -140,6 +141,9 @@ func checkArgElasticProcessor(arguments ArgElasticProcessor) error {
 	}
 	if check.IfNil(arguments.KAppController) {
 		return ErrNilKAppController
+	}
+	if check.IfNil(arguments.ForkController) {
+		return ErrNilForkGate
 	}
 
 	return nil

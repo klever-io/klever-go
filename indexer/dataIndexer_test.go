@@ -212,6 +212,7 @@ func testCreateIndexer(t *testing.T) {
 		Hasher:                   sha256.Sha256{},
 		AddressPubkeyConverter:   &mock.PubkeyConverterMock{},
 		ValidatorPubkeyConverter: &mock.PubkeyConverterMock{},
+		ForkController:           &mock.ForkControllerStub{PQSignaturesV1Value: true},
 		DBClient:                 dbClient,
 		CacheExpirationTime:      time.Hour,
 		CacheCleanUpInterval:     2 * time.Hour,

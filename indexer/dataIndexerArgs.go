@@ -40,6 +40,7 @@ type ArgElasticProcessor struct {
 	AccountsDB               state.AccountsAdapter
 	KappsDB                  state.AccountsAdapter
 	KAppController           kapp.KAppController
+	ForkController           ForkGate
 	Denomination             int
 	IsInImportDBMode         bool
 	CacheExpirationTime      time.Duration
@@ -55,4 +56,5 @@ type ArgEventsProcessor struct {
 	Indexer                  Indexer
 	KAppController           kapp.KAppController
 	AccountsDB               state.AccountsAdapter
+	ForkController           ForkGate
 }

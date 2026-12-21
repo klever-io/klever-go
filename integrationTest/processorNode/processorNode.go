@@ -1802,6 +1802,7 @@ func (n *ProcessorNode) createIndexer() (process.Indexer, error) {
 		AccountsDB:               n.AccountsAdapter,
 		KappsDB:                  n.KappsAdapter,
 		KAppController:           n.KappController,
+		ForkController:           n.ForkController,
 		Denomination:             6,
 		UseKibana:                true,
 		IsInImportDBMode:         false,

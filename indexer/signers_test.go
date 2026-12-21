@@ -8,7 +8,9 @@ import (
 	"testing"
 
 	"github.com/klever-io/klever-go/common/mock"
+	nodeData "github.com/klever-io/klever-go/data"
 	"github.com/klever-io/klever-go/data/block"
+	indexerPool "github.com/klever-io/klever-go/data/indexer"
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/indexer/data"
@@ -27,21 +29,131 @@ func TestAlgorithmName(t *testing.T) {
 	assert.Equal(t, "4294967295", AlgorithmName(math.MaxUint32), "a negative id read as uint32 is the same number")
 }
 
-func TestConvertSignatureEnvelope(t *testing.T) {
+func TestTransactionSignatures(t *testing.T) {
 	t.Parallel()
 
-	assert.Nil(t, ConvertSignatureEnvelope(nil), "no envelope, no field")
+	converter := mock.NewPubkeyConverterMock(32)
+
+	legacy, envelope := TransactionSignatures(converter, &transaction.Transaction{})
+	assert.Nil(t, legacy, "no legacy signature, no field")
+	assert.Nil(t, envelope, "no envelope, no field")
+
+	legacy, envelope = TransactionSignatures(converter, &transaction.Transaction{Signature: [][]byte{{5}, {6}}})
+	assert.Equal(t, []string{"05", "06"}, legacy)
+	assert.Nil(t, envelope)
 
 	keyID := bytes.Repeat([]byte{7}, 32)
-	converted := ConvertSignatureEnvelope([]*transaction.TxSignature{
+	ed25519Key := bytes.Repeat([]byte{1}, 32)
+	legacy, envelope = TransactionSignatures(converter, &transaction.Transaction{Signatures: []*transaction.TxSignature{
 		nil,
 		{Algorithm: transaction.SignatureAlgorithm_SigMLDSA44, KeyId: keyID, Signature: []byte{9}, PublicKey: []byte{0x0b}},
-		{KeyId: keyID[:2], Signature: []byte{5}},
-	})
-	assert.Equal(t, []data.TxSignature{
-		{Algorithm: 1, AlgorithmName: "MLDSA44", KeyID: hex.EncodeToString(keyID), Signature: "09", PublicKey: "0b"},
-		{Algorithm: 0, AlgorithmName: "Ed25519", KeyID: "0707", Signature: "05"},
-	}, converted)
+		{KeyId: ed25519Key, Signature: []byte{5}},
+	}})
+	assert.Nil(t, legacy)
+	require.Len(t, envelope, 2, "a nil entry is skipped")
+
+	pq, err := json.Marshal(envelope[0])
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"address":"","algorithm":1,"algorithmName":"MLDSA44","keyId":"`+hex.EncodeToString(keyID)+
+		`","signature":"09","publicKey":"0b"}`, string(pq), "a post-quantum signer is named by its key id")
+
+	ed25519, err := json.Marshal(envelope[1])
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"address":"`+converter.Encode(ed25519Key)+`","signature":"05"}`, string(ed25519),
+		"an ed25519 signer is named by its address, as in the permission it signs for")
+}
+
+// KLC-3131: an UpdateAccountPermission's signer is shown as the chain stores it. Before
+// PQSignaturesV1 the chain ignores a signer's algorithm and public key, so every signer is ed25519;
+// after, one that isn't ed25519 is named by its key id with the public key it registers. An ed25519
+// signer never shows a public key, which the chain never registers for it.
+func TestPermissionSigner(t *testing.T) {
+	t.Parallel()
+
+	converter := mock.NewPubkeyConverterMock(32)
+	address := bytes.Repeat([]byte{1}, 32)
+	publicKey := []byte{0x0b, 0x0c}
+	ed25519Shown := `{"address":"` + converter.Encode(address) + `","weight":2}`
+
+	for _, tc := range []struct {
+		name      string
+		signer    *transaction.AccKey
+		pqSigners bool
+		expected  string
+	}{
+		{
+			name:      "an ed25519 signer",
+			signer:    &transaction.AccKey{Address: address, Weight: 2},
+			pqSigners: true,
+			expected:  ed25519Shown,
+		},
+		{
+			name:      "an ed25519 signer carrying public key bytes the chain doesn't register",
+			signer:    &transaction.AccKey{Address: address, Weight: 2, PublicKey: publicKey},
+			pqSigners: true,
+			expected:  ed25519Shown,
+		},
+		{
+			name:      "an ML-DSA-44 signer after the fork",
+			signer:    &transaction.AccKey{Address: address, Weight: 2, Algorithm: transaction.SignatureAlgorithm_SigMLDSA44, PublicKey: publicKey},
+			pqSigners: true,
+			expected: `{"address":"","weight":2,"algorithm":1,"algorithmName":"MLDSA44","keyId":"` +
+				hex.EncodeToString(address) + `","publicKey":"0b0c"}`,
+		},
+		{
+			name:      "a signer naming ML-DSA-44 before the fork, stored as ed25519",
+			signer:    &transaction.AccKey{Address: address, Weight: 2, Algorithm: transaction.SignatureAlgorithm_SigMLDSA44, PublicKey: publicKey},
+			pqSigners: false,
+			expected:  ed25519Shown,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			shown, err := json.Marshal(permissionSigner(converter, tc.signer, tc.pqSigners))
+			require.NoError(t, err)
+			assert.JSONEq(t, tc.expected, string(shown))
+		})
+	}
+}
+
+// The indexer shows an UpdateAccountPermission's signers under the fork as it was at the block's
+// own epoch, not as it is now: a block from before the activation, indexed or re-indexed by a node
+// on which the fork is live, shows a signer that names ML-DSA-44 as the ed25519 signer it stored
+func TestPrepareTransactionsForDatabase_ShowsSignersByTheBlockEpoch(t *testing.T) {
+	t.Parallel()
+
+	keyID := bytes.Repeat([]byte{7}, 32)
+	contract := &transaction.UpdateAccountPermissionContract{Permissions: []*transaction.AccPermission{{
+		PermissionName: "owner",
+		Threshold:      1,
+		Signers:        []*transaction.AccKey{{Address: keyID, Weight: 1, Algorithm: transaction.SignatureAlgorithm_SigMLDSA44}},
+	}}}
+	tx, err := createTransactionHandlerMock(contract, transaction.TXContract_UpdateAccountPermissionContractType, bytes.Repeat([]byte{1}, 32))
+	require.NoError(t, err)
+
+	activation := uint32(5)
+	forkGate := &mock.ForkControllerStub{PQSignaturesV1Value: true, PQSignaturesV1Epoch: &activation}
+	converter := mock.NewPubkeyConverterMock(32)
+	processor := newTxDatabaseProcessor(&mock.HasherMock{}, &mock.MarshalizerMock{}, converter, converter, forkGate, false)
+
+	shownAt := func(epoch uint32) data.AccKey {
+		header := &block.Block{Header: &block.BlockHeader{Epoch: epoch}}
+		txs, _, _, err := processor.prepareTransactionsForDatabase(header, &indexerPool.Pool{Txs: map[string]nodeData.TransactionHandler{"tx": tx}})
+		require.NoError(t, err)
+		require.Len(t, txs, 1)
+		parameter, ok := txs[0].Contracts[0].Parameter.(data.UpdateAccountPermissionContract)
+		require.True(t, ok)
+		return parameter.Permissions[0].Signers[0]
+	}
+
+	before := shownAt(activation - 1)
+	assert.Equal(t, converter.Encode(keyID), before.Address)
+	assert.Nil(t, before.SignerAlgorithm, "before its activation epoch the signer is ed25519")
+
+	after := shownAt(activation)
+	assert.Empty(t, after.Address)
+	require.NotNil(t, after.SignerAlgorithm)
+	assert.Equal(t, hex.EncodeToString(keyID), after.KeyID)
 }
 
 // KLC-3131: the indexer's account documents name a signer that isn't ed25519 by its key id; an
@@ -91,7 +203,8 @@ func TestBuildTransaction_CarriesTheSignatureEnvelope(t *testing.T) {
 	}}
 	built = cp.BuildTransaction(envelope, "hash", header)
 	assert.Empty(t, built.Signature)
-	assert.Equal(t, []data.TxSignature{
-		{Algorithm: 1, AlgorithmName: "MLDSA44", KeyID: hex.EncodeToString(keyID), Signature: "09"},
-	}, built.Signatures)
+	assert.Equal(t, []data.TxSignature{{
+		SignerAlgorithm: &data.SignerAlgorithm{Algorithm: 1, AlgorithmName: "MLDSA44", KeyID: hex.EncodeToString(keyID)},
+		Signature:       "09",
+	}}, built.Signatures)
 }

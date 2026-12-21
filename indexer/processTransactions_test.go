@@ -58,6 +58,7 @@ func TestPrepareTransactionsForDatabase(t *testing.T) {
 		&mock.MarshalizerMock{},
 		&mock.PubkeyConverterMock{},
 		&mock.PubkeyConverterMock{},
+		&mock.ForkControllerStub{PQSignaturesV1Value: true},
 		false,
 	)
 

@@ -99,6 +99,10 @@ func getFacade(c *gin.Context) (FacadeHandler, bool) {
 }
 
 // @Summary returns an accountResponse
+// @Description The account as stored, with byte fields base64 encoded. Each permission signer has an address
+// @Description and a weight. When its algorithm is absent or 0 (ed25519), the address is the signer's public key,
+// @Description which encodes to its klv1 address. For any other algorithm (1 is ML-DSA-44), the address is the
+// @Description signer's 32-byte key id. Don't encode it as a klv1 address: no account has that address.
 // @Tags Address
 // @Produce json
 // @Param address path string true "address"

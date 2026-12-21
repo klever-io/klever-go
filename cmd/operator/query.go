@@ -243,7 +243,9 @@ func formatAndDumpRawTX(tx *transaction.Transaction) error {
 }
 
 func formatAndDumpTX(tx *api.Transaction, hash string, block *api.Block) error {
-	cp, err := indexer.NewCommonProcessor(walletPubKeyConverter, validatorPubKeyConverter)
+	// the operator has no chain config, so it can't tell whether PQSignaturesV1 was active for this
+	// block: it shows each permission signer by the algorithm the transaction names
+	cp, err := indexer.NewCommonProcessor(walletPubKeyConverter, validatorPubKeyConverter, true)
 	if err != nil {
 		return err
 	}

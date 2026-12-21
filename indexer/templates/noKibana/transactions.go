@@ -13,7 +13,7 @@ var Transactions = Object{
 	},
 
 	"mappings": Object{
-		"properties": Object{
+		"properties": templates.WithTransactionsAddedProperties(Object{
 			"nonce": Object{
 				"type": "long",
 			},
@@ -28,7 +28,6 @@ var Transactions = Object{
 					},
 				},
 			},
-			"scAddresses": templates.TransactionsAddedProperties["scAddresses"],
-		},
+		}),
 	},
 }

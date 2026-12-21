@@ -26,11 +26,17 @@ import (
 type commonProcessor struct {
 	addressPubkeyConverter   core.PubkeyConverter
 	validatorPubkeyConverter core.PubkeyConverter
+	// pqSigners is whether PQSignaturesV1 applies to the transactions this processor decodes: before
+	// it, the chain stores every permission signer as ed25519 (KLC-3131)
+	pqSigners bool
 }
 
+// NewCommonProcessor builds a processor that decodes transactions under the fork state pqSigners
+// gives: whether PQSignaturesV1 applies to them
 func NewCommonProcessor(
 	addressPubkeyConverter core.PubkeyConverter,
 	validatorPubkeyConverter core.PubkeyConverter,
+	pqSigners bool,
 ) (CommonProcessor, error) {
 	if check.IfNil(addressPubkeyConverter) {
 		return nil, ErrNilPubkeyConverter
@@ -42,6 +48,7 @@ func NewCommonProcessor(
 	return &commonProcessor{
 		addressPubkeyConverter:   addressPubkeyConverter,
 		validatorPubkeyConverter: validatorPubkeyConverter,
+		pqSigners:                pqSigners,
 	}, nil
 }
 
@@ -433,10 +440,7 @@ func (cm *commonProcessor) BuildTransaction(
 		status = "fail"
 	}
 
-	signatures := make([]string, 0)
-	for _, sig := range tx.Signature {
-		signatures = append(signatures, hex.EncodeToString(sig))
-	}
+	signature, signatures := TransactionSignatures(cm.addressPubkeyConverter, tx)
 
 	var parsedData []string
 	for _, d := range tx.RawData.Data {
@@ -469,8 +473,8 @@ func (cm *commonProcessor) BuildTransaction(
 		Version:      tx.RawData.Version,
 		Receipts:     receipts,
 		ChainID:      string(tx.RawData.ChainID),
-		Signature:    signatures,
-		Signatures:   ConvertSignatureEnvelope(tx.Signatures),
+		Signature:    signature,
+		Signatures:   signatures,
 	}
 }
 
@@ -2209,19 +2213,15 @@ func (cm *commonProcessor) convertConfigMarketplaceContract(configMarketplaceCon
 	return convertedContract
 }
 
+// convertUpdateAccountPermissionContract shows an UpdateAccountPermission, its signers as the fork
+// the processor decodes under stores them (permissionSigner)
 func (cm *commonProcessor) convertUpdateAccountPermissionContract(updateAccountPermissionContract *transaction.UpdateAccountPermissionContract) *data.TXContract {
 	permissions := make([]data.AccPermission, 0)
 
 	for _, p := range updateAccountPermissionContract.Permissions {
 		keys := make([]data.AccKey, 0)
 		for _, k := range p.Signers {
-			address, algorithm := signerIdentity(cm.addressPubkeyConverter, k.Address, uint32(k.Algorithm)) // #nosec G115
-			keys = append(keys, data.AccKey{
-				Address:         address,
-				Weight:          k.Weight,
-				SignerAlgorithm: algorithm,
-				PublicKey:       hex.EncodeToString(k.PublicKey),
-			})
+			keys = append(keys, permissionSigner(cm.addressPubkeyConverter, k, cm.pqSigners))
 		}
 		permissions = append(permissions, data.AccPermission{
 			Type:           int32(p.Type),

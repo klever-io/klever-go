@@ -744,6 +744,7 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		stateComponents.AccountsAdapter,
 		stateComponents.KAppsAdapter,
 		stateComponents.KAppController,
+		forkController,
 		int(genesisNodesConfig.KlvDenomination),
 		importDBConfigs.IsImportDBMode,
 	)
@@ -759,6 +760,7 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		Indexer:                  esIndexer,
 		KAppController:           stateComponents.KAppController,
 		AccountsDB:               stateComponents.AccountsAdapter,
+		ForkController:           forkController,
 	})
 	if err != nil {
 		return err
@@ -1402,6 +1404,7 @@ func createElasticIndexer(
 	accountsDB state.AccountsAdapter,
 	kappsDB state.AccountsAdapter,
 	kAppController kapp.KAppController,
+	forkController core.ForkController,
 	denomination int,
 	isInImportDBMode bool,
 ) (process.Indexer, error) {
@@ -1422,6 +1425,7 @@ func createElasticIndexer(
 		AccountsDB:               accountsDB,
 		KappsDB:                  kappsDB,
 		KAppController:           kAppController,
+		ForkController:           forkController,
 		Denomination:             denomination,
 		UseKibana:                elasticSearchConfig.UseKibana,
 		IsInImportDBMode:         isInImportDBMode,

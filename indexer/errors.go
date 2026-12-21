@@ -26,6 +26,9 @@ var ErrCouldNotCreateTemplate = errors.New("could not create template")
 // ErrNilPubkeyConverter signals that an operation has been attempted to or with a nil public key converter implementation
 var ErrNilPubkeyConverter = errors.New("nil pubkey converter")
 
+// ErrNilForkGate signals that the fork gate the indexer shows signers by is nil
+var ErrNilForkGate = errors.New("nil fork gate")
+
 // ErrNilDataDispatcher signals that an operation has been attempted to or with a nil data dispatcher implementation
 var ErrNilDataDispatcher = errors.New("nil data dispatcher")
 

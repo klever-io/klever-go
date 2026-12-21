@@ -449,21 +449,30 @@ type AccKey struct {
 	PublicKey string `json:"publicKey,omitempty"`
 }
 
-// SignerAlgorithm names a permission signer that is not ed25519: its address is a key id, not a
-// public key (KLC-3131). Absent for an ed25519 signer, whose address is its public key.
+// SignerAlgorithm names a signer that is not ed25519: its address is a key id, not a public key
+// (KLC-3131). Absent for an ed25519 signer, whose address is its public key.
 type SignerAlgorithm struct {
-	Algorithm     uint32 `json:"algorithm"`
+	// Algorithm is the transaction proto's SignatureAlgorithm id: 1 is ML-DSA-44
+	Algorithm uint32 `json:"algorithm"`
+	// AlgorithmName is the proto name without its "Sig" prefix, such as "MLDSA44"
 	AlgorithmName string `json:"algorithmName"`
-	KeyID         string `json:"keyId"`
+	// KeyID is the signer's 32-byte key id, hex encoded
+	KeyID string `json:"keyId"`
 }
 
-// TxSignature is one signer of a transaction's signature envelope (field 9), hex encoded
+// TxSignature is one signer of a transaction's signature envelope (field 9), named as a permission
+// signer is: an ed25519 signer by its address, with no algorithm field; any other by its algorithm
+// and hex key id, with an empty address (KLC-3131). Signature and publicKey are hex here, as every
+// byte field of a decoded or indexed transaction is; a transaction sent as JSON carries them, and
+// the key id, base64 encoded, as protobuf JSON does.
 type TxSignature struct {
-	Algorithm     uint32 `json:"algorithm"`
-	AlgorithmName string `json:"algorithmName"`
-	KeyID         string `json:"keyId"`
-	Signature     string `json:"signature"`
-	PublicKey     string `json:"publicKey,omitempty"`
+	// Address is the ed25519 signer's account address; empty for any other algorithm
+	Address string `json:"address"`
+	*SignerAlgorithm
+	// Signature is hex encoded
+	Signature string `json:"signature"`
+	// PublicKey is hex encoded, as sent; absent when the entry carries none
+	PublicKey string `json:"publicKey,omitempty"`
 }
 
 type AccPermission struct {

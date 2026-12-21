@@ -32,6 +32,7 @@ func createMockIndexerFactoryArgs() *ArgsIndexerFactory {
 		AccountsDB:               &mock.AccountsStub{},
 		KappsDB:                  &mock.KappsDBMock{},
 		KAppController:           &mock.KappsControllerMock{},
+		ForkController:           &mock.ForkControllerStub{PQSignaturesV1Value: true},
 		IsInImportDBMode:         false,
 	}
 }
@@ -59,6 +60,15 @@ func TestNewIndexerFactory(t *testing.T) {
 				return args
 			},
 			exError: indexer.ErrNilPubkeyConverter,
+		},
+		{
+			name: "NilForkController",
+			argsFunc: func() *ArgsIndexerFactory {
+				args := createMockIndexerFactoryArgs()
+				args.ForkController = nil
+				return args
+			},
+			exError: indexer.ErrNilForkGate,
 		},
 		{
 			name: "NilValidatorPubkeyConverter",

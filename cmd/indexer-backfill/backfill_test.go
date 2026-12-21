@@ -21,6 +21,7 @@ import (
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/crypto/pubkeyConverter"
 	"github.com/klever-io/klever-go/indexer"
+	"github.com/klever-io/klever-go/indexer/templates"
 	"github.com/stretchr/testify/require"
 )
 
@@ -151,7 +152,7 @@ func TestSearchBody_BoundsTheScrollOnlyWhenAsked(t *testing.T) {
 type fakeES struct {
 	mu            sync.Mutex
 	aliases       []string
-	fieldType     string // "" means scAddresses is not mapped on the target
+	fieldType     string // "" means nothing added is mapped on the target; else scAddresses' type, every other added property mapped as wanted
 	logs          map[string]logDocument
 	counts        []int64
 	failBulk      bool
@@ -163,6 +164,21 @@ type fakeES struct {
 	bulkBody      bytes.Buffer
 	scrollNext    []byte
 	scrollClear   []byte
+}
+
+// fieldMappings answers a field mapping read: scAddresses with the fake's type, every other added
+// property with the type the indexer wants for it
+func (f *fakeES) fieldMappings(fields []string) string {
+	entries := make([]string, 0, len(fields))
+	for _, field := range fields {
+		fieldType := f.fieldType
+		if field != fieldName {
+			fieldType, _ = templates.TransactionsAddedProperties[field].(templates.Object)["type"].(string)
+		}
+		leaf := field[strings.LastIndex(field, ".")+1:]
+		entries = append(entries, `"`+field+`":{"full_name":"`+field+`","mapping":{"`+leaf+`":{"type":"`+fieldType+`"}}}`)
+	}
+	return strings.Join(entries, ",")
 }
 
 func (f *fakeES) handler() http.Handler {
@@ -183,12 +199,13 @@ func (f *fakeES) handler() http.Handler {
 				indices[name] = map[string]interface{}{"aliases": map[string]interface{}{transactionsAlias: map[string]interface{}{}}}
 			}
 			_ = json.NewEncoder(w).Encode(indices)
-		case strings.HasSuffix(r.URL.Path, "/_mapping/field/"+fieldName):
+		case strings.Contains(r.URL.Path, "/_mapping/field/"):
 			if f.fieldType == "" {
 				_, _ = io.WriteString(w, `{"transactions-000001":{"mappings":{}}}`)
 				return
 			}
-			_, _ = io.WriteString(w, `{"transactions-000001":{"mappings":{"scAddresses":{"full_name":"scAddresses","mapping":{"scAddresses":{"type":"`+f.fieldType+`"}}}}}}`)
+			fields := strings.Split(r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:], ",")
+			_, _ = io.WriteString(w, `{"transactions-000001":{"mappings":{`+f.fieldMappings(fields)+`}}}`)
 		case strings.HasSuffix(r.URL.Path, "/_mapping") && r.Method == http.MethodPut:
 			f.fieldType = "keyword"
 			_, _ = io.WriteString(w, `{"acknowledged":true}`)
@@ -420,7 +437,9 @@ func TestBackfill_DryRunWritesNothingAndReportsTheMapping(t *testing.T) {
 
 	require.Equal(t, 0, cluster.countPath("/_bulk"), "a dry run must not touch the documents")
 	require.Equal(t, 0, cluster.countPath("/transactions-000001/_mapping"), "a dry run must not touch the mapping either")
-	require.Contains(t, out.String(), "mapping: scAddresses not mapped on transactions-000001 yet; a real run puts it before writing")
+	require.Contains(t, out.String(), "mapping: contract.parameter.permissions.signers.publicKey, scAddresses, signatures.address, "+
+		"signatures.algorithm, signatures.algorithmName, signatures.keyId, signatures.publicKey, signatures.signature "+
+		"not mapped on transactions-000001 yet; a real run maps them before writing")
 	require.Contains(t, out.String(), "with contracts: 1 (dry run, nothing written)")
 }
 

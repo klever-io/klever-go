@@ -28,8 +28,39 @@ func (o *Object) ToBuffer() *bytes.Buffer {
 // first written without a mapping is typed dynamically, as text with a keyword subfield,
 // which is not the keyword type a filter on it is written for. One definition, two uses,
 // so the template and the live index cannot disagree on the type.
+//
+// A field inside an object is named by its dotted path, which Elasticsearch expands into the
+// object mapping, so each entry stays one field with one type, as the live-index check reads it.
 var TransactionsAddedProperties = Object{
-	"scAddresses": Object{
-		"type": "keyword",
-	},
+	"scAddresses": keyword,
+
+	// the signature envelope (KLC-3131): a signer is looked up by its key id or address, and by
+	// algorithm; a signature or public key is kept with the document but never searched, and at
+	// thousands of hex characters each, full-text indexing them would only cost space
+	"signatures.address":       keyword,
+	"signatures.keyId":         keyword,
+	"signatures.algorithm":     Object{mappingType: "integer"},
+	"signatures.algorithmName": keyword,
+	"signatures.signature":     storedOnly,
+	"signatures.publicKey":     storedOnly,
+
+	// the public key an UpdateAccountPermission registers for a post-quantum signer (KLC-3131)
+	"contract.parameter.permissions.signers.publicKey": storedOnly,
+}
+
+const mappingType = "type"
+
+var (
+	keyword = Object{mappingType: "keyword"}
+	// storedOnly keeps a value with its document without indexing it: it is never searched
+	storedOnly = Object{mappingType: "keyword", "index": false}
+)
+
+// WithTransactionsAddedProperties adds every TransactionsAddedProperties entry to a transactions
+// template's properties, so neither template can miss one
+func WithTransactionsAddedProperties(properties Object) Object {
+	for name, mapping := range TransactionsAddedProperties {
+		properties[name] = mapping
+	}
+	return properties
 }

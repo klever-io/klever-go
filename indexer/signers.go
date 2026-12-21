@@ -36,9 +36,43 @@ func signerIdentity(converter core.PubkeyConverter, address []byte, algorithm ui
 	}
 }
 
-// ConvertSignatureEnvelope shows a transaction's signature envelope (field 9), one entry for each
-// signer, with its algorithm, key id and signature (KLC-3131). Nil when the transaction has none.
-func ConvertSignatureEnvelope(signatures []*transaction.TxSignature) []data.TxSignature {
+// permissionSigner shows a signer of an UpdateAccountPermission (KLC-3131). Before PQSignaturesV1
+// the chain ignores a signer's algorithm and public key and stores it as ed25519, so pqSigners
+// false shows every signer as ed25519, as it is on chain; that is the gate at the transaction's
+// block epoch, so re-indexing history shows it as it was. A public key is shown only for a signer
+// that isn't ed25519: the chain never registers one for an ed25519 signer.
+func permissionSigner(converter core.PubkeyConverter, signer *transaction.AccKey, pqSigners bool) data.AccKey {
+	algorithm := uint32(transaction.SignatureAlgorithm_SigEd25519)
+	if pqSigners {
+		algorithm = uint32(signer.GetAlgorithm()) // #nosec G115
+	}
+	address, signerAlgorithm := signerIdentity(converter, signer.GetAddress(), algorithm)
+	shown := data.AccKey{Address: address, Weight: signer.GetWeight(), SignerAlgorithm: signerAlgorithm}
+	if signerAlgorithm != nil {
+		shown.PublicKey = hex.EncodeToString(signer.GetPublicKey())
+	}
+	return shown
+}
+
+// TransactionSignatures shows both signature fields of a transaction as sent: the legacy one
+// (field 2), each signature hex encoded, and the envelope (field 9). Decode and the indexer both
+// build them here, so the two can't drift apart. Each is nil when the transaction has none.
+func TransactionSignatures(converter core.PubkeyConverter, tx *transaction.Transaction) ([]string, []data.TxSignature) {
+	var legacy []string
+	if len(tx.GetSignature()) > 0 {
+		legacy = make([]string, 0, len(tx.GetSignature()))
+		for _, signature := range tx.GetSignature() {
+			legacy = append(legacy, hex.EncodeToString(signature))
+		}
+	}
+	return legacy, convertSignatureEnvelope(converter, tx.GetSignatures())
+}
+
+// convertSignatureEnvelope shows a transaction's signature envelope (field 9), one entry for each
+// signer (KLC-3131). Each signer is named as a permission signer is: an ed25519 signer by its
+// address, any other by its algorithm and key id, so a client matches who signed against the
+// permission's signers directly. The envelope is refused before PQSignaturesV1, so it needs no gate.
+func convertSignatureEnvelope(converter core.PubkeyConverter, signatures []*transaction.TxSignature) []data.TxSignature {
 	if len(signatures) == 0 {
 		return nil
 	}
@@ -47,13 +81,12 @@ func ConvertSignatureEnvelope(signatures []*transaction.TxSignature) []data.TxSi
 		if s == nil {
 			continue
 		}
-		algorithm := uint32(s.GetAlgorithm()) // #nosec G115
+		address, algorithm := signerIdentity(converter, s.GetKeyId(), uint32(s.GetAlgorithm())) // #nosec G115
 		converted = append(converted, data.TxSignature{
-			Algorithm:     algorithm,
-			AlgorithmName: AlgorithmName(algorithm),
-			KeyID:         hex.EncodeToString(s.GetKeyId()),
-			Signature:     hex.EncodeToString(s.GetSignature()),
-			PublicKey:     hex.EncodeToString(s.GetPublicKey()),
+			Address:         address,
+			SignerAlgorithm: algorithm,
+			Signature:       hex.EncodeToString(s.GetSignature()),
+			PublicKey:       hex.EncodeToString(s.GetPublicKey()),
 		})
 	}
 	return converted

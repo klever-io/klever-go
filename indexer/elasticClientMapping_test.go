@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -41,16 +42,17 @@ func (c *mappingCluster) handler() http.Handler {
 		c.requests = append(c.requests, r.Method+" "+r.URL.Path)
 
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/"+txIndex+"/_mapping/field/scAddresses":
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, mappingFieldPath):
+			fields := strings.Split(strings.TrimPrefix(r.URL.Path, mappingFieldPath), ",")
 			first := `"transactions-000001":{"mappings":{}}`
 			if c.fieldType != "" {
-				first = `"transactions-000001":{"mappings":{"scAddresses":{"full_name":"scAddresses","mapping":{"scAddresses":{"type":"` + c.fieldType + `"}}}}}`
+				first = `"transactions-000001":{"mappings":{` + fieldMappings(fields, c.fieldType) + `}}`
 			}
 			switch c.secondIndex {
 			case "unmapped":
 				c.write(w, `{`+first+`,"transactions-000002":{"mappings":{}}}`)
 			case "empty":
-				c.write(w, `{`+first+`,"transactions-000002":{"mappings":{"scAddresses":{"full_name":"scAddresses","mapping":{}}}}}`)
+				c.write(w, `{`+first+`,"transactions-000002":{"mappings":{`+fieldMappings(fields, "")+`}}}`)
 			default:
 				c.write(w, `{`+first+`}`)
 			}
@@ -97,6 +99,31 @@ func (c *mappingCluster) handler() http.Handler {
 			c.write(w, `{"error":{"type":"resource_not_found_exception"}}`)
 		}
 	})
+}
+
+const (
+	// mappingFieldPath is where a field mapping read for the transactions index starts
+	mappingFieldPath = "/" + txIndex + "/_mapping/field/"
+	// mappingPut is the request that writes the transactions index's missing properties
+	mappingPut = "PUT /" + txIndex + "/_mapping"
+	// scAddressesRead is the field mapping read for scAddresses alone
+	scAddressesRead = "GET " + mappingFieldPath + "scAddresses"
+)
+
+// fieldMappings answers a field mapping read for each field, as the cluster does: keyed by the
+// field's full name, its leaf keyed by the last segment of that name. An empty type gives an
+// empty mapping object, which is not a mapping.
+func fieldMappings(fields []string, fieldType string) string {
+	entries := make([]string, 0, len(fields))
+	for _, field := range fields {
+		mapping := `{}`
+		if fieldType != "" {
+			leaf := field[strings.LastIndex(field, ".")+1:]
+			mapping = `{"` + leaf + `":{"type":"` + fieldType + `"}}`
+		}
+		entries = append(entries, `"`+field+`":{"full_name":"`+field+`","mapping":`+mapping+`}`)
+	}
+	return strings.Join(entries, ",")
 }
 
 // write and read record the first I/O failure inside the handler, which holds c.mu, so a
@@ -162,7 +189,9 @@ func newMappingClient(t *testing.T, url string) *elasticClient {
 	return ec
 }
 
-var addedProperties = templates.Object{"properties": templates.TransactionsAddedProperties}
+// addedProperties is one property, so each test reads the client's behaviour for a single field;
+// TestCheckAndUpdateMapping_PutsEveryAddedProperty covers the whole set
+var addedProperties = templates.Object{"properties": templates.Object{"scAddresses": templates.TransactionsAddedProperties["scAddresses"]}}
 
 // TestCheckAndUpdateMapping covers the three states a live index can be in and the one
 // thing the bootstrap must never do: report success for a mapping the cluster rejected,
@@ -178,7 +207,7 @@ func TestCheckAndUpdateMapping(t *testing.T) {
 
 		require.NoError(t, newMappingClient(t, server.URL).CheckAndUpdateMapping(txIndex, addedProperties))
 
-		require.Equal(t, []string{"GET /transactions/_mapping/field/scAddresses", "PUT /transactions/_mapping"}, cluster.seen(),
+		require.Equal(t, []string{scAddressesRead, mappingPut}, cluster.seen(),
 			"the live mapping is read first, then the missing property is written")
 		require.True(t, bytes.Contains(cluster.mappingPutBody(), []byte(`"scAddresses":{"type":"keyword"}`)), "body: %s", cluster.mappingPutBody())
 	})
@@ -190,7 +219,7 @@ func TestCheckAndUpdateMapping(t *testing.T) {
 		server := serve(t, cluster)
 
 		require.NoError(t, newMappingClient(t, server.URL).CheckAndUpdateMapping(txIndex, addedProperties))
-		require.Equal(t, []string{"GET /transactions/_mapping/field/scAddresses"}, cluster.seen(),
+		require.Equal(t, []string{scAddressesRead}, cluster.seen(),
 			"a node on an up-to-date index must not need the manage privilege at start-up")
 	})
 
@@ -203,7 +232,7 @@ func TestCheckAndUpdateMapping(t *testing.T) {
 		err := newMappingClient(t, server.URL).CheckAndUpdateMapping(txIndex, addedProperties)
 		require.ErrorIs(t, err, ErrCouldNotUpdateMapping)
 		require.ErrorContains(t, err, `maps scAddresses as "text"`, "the operator must learn which type the index carries")
-		require.Equal(t, []string{"GET /transactions/_mapping/field/scAddresses"}, cluster.seen(), "no write may follow")
+		require.Equal(t, []string{scAddressesRead}, cluster.seen(), "no write may follow")
 	})
 
 	t.Run("a rejected write is an error, not a closed response", func(t *testing.T) {
@@ -241,7 +270,7 @@ func TestCheckAndUpdateMapping_WritesWhenAnyBackingIndexLacksTheField(t *testing
 			server := serve(t, cluster)
 
 			require.NoError(t, newMappingClient(t, server.URL).CheckAndUpdateMapping(txIndex, addedProperties))
-			require.Equal(t, []string{"GET /transactions/_mapping/field/scAddresses", "PUT /transactions/_mapping"}, cluster.seen(),
+			require.Equal(t, []string{scAddressesRead, mappingPut}, cluster.seen(),
 				"one index carrying the field must not suppress the write for the one that lacks it")
 		})
 	}
@@ -256,7 +285,7 @@ func TestCheckFieldMapping_ReportsWhatIsMissing(t *testing.T) {
 	missing, err := newMappingClient(t, server.URL).CheckFieldMapping(txIndex, addedProperties)
 	require.NoError(t, err)
 	require.Equal(t, []string{"scAddresses"}, missing)
-	require.Equal(t, []string{"GET /transactions/_mapping/field/scAddresses"}, cluster.seen(), "a check reads and never writes")
+	require.Equal(t, []string{scAddressesRead}, cluster.seen(), "a check reads and never writes")
 }
 
 // TestCheckAndCreateTemplate_LeavesTheBufferForTheNextRequest pins the contract the start-up
@@ -400,4 +429,36 @@ func TestPutTemplate_WritesWhetherOrNotOneExists(t *testing.T) {
 		require.ErrorIs(t, newMappingClient(t, server.URL).PutTemplate(txIndex, nil), ErrCouldNotCreateTemplate)
 		require.Empty(t, cluster.seen(), "a consumed buffer must not turn into an empty template on the cluster")
 	})
+}
+
+// TestCheckAndUpdateMapping_PutsEveryAddedProperty reads every added property in one request and
+// puts the missing ones in one write, each under its dotted path: the signature envelope's
+// identifiers are keyword fields to look a signer up by, and its signature and public key are
+// kept but not indexed (KLC-3131).
+func TestCheckAndUpdateMapping_PutsEveryAddedProperty(t *testing.T) {
+	t.Parallel()
+
+	cluster := &mappingCluster{}
+	server := serve(t, cluster)
+
+	all := templates.Object{"properties": templates.TransactionsAddedProperties}
+	require.NoError(t, newMappingClient(t, server.URL).CheckAndUpdateMapping(txIndex, all))
+
+	names := make([]string, 0, len(templates.TransactionsAddedProperties))
+	for name := range templates.TransactionsAddedProperties {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	require.Equal(t, []string{"GET " + mappingFieldPath + strings.Join(names, ","), mappingPut}, cluster.seen())
+
+	body := string(cluster.mappingPutBody())
+	for _, expected := range []string{
+		`"signatures.keyId":{"type":"keyword"}`,
+		`"signatures.address":{"type":"keyword"}`,
+		`"signatures.algorithm":{"type":"integer"}`,
+		`"signatures.signature":{"index":false,"type":"keyword"}`,
+		`"contract.parameter.permissions.signers.publicKey":{"index":false,"type":"keyword"}`,
+	} {
+		require.Contains(t, body, expected)
+	}
 }

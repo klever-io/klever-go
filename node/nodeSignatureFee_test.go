@@ -107,3 +107,34 @@ func TestEstimateTransactionFees_AddsTheSignatureFee(t *testing.T) {
 		})
 	}
 }
+
+// Simulate builds the transaction through CreateTransaction, so the bandwidth fee it answers
+// carries the fee for the post-quantum signatures the sender's permission can need (KLC-2924)
+func TestCreateTransaction_TheSimulatedBandwidthFeeIncludesTheSignatureFee(t *testing.T) {
+	t.Parallel()
+
+	const baseFee, signatureFee = int64(1e6), int64(3e6)
+	feeHandler := &mock.FeeHandlerStub{
+		ComputeTransactionCostCalled: func(process.TransactionWithFeeHandler) (*transaction.CostResponse, error) {
+			return &transaction.CostResponse{BandwidthFee: baseFee}, nil
+		},
+		ComputeSignatureFeeCalled: func(*state.Permission) (int64, error) { return signatureFee, nil },
+	}
+	accounts := &mock.AccountsStub{GetExistingAccountCalled: func(address []byte) (state.AccountHandler, error) {
+		acc, err := state.NewUserAccount(address)
+		require.NoError(t, err)
+		acc.Permissions = []*state.Permission{{ID: 0, Type: state.Permission_Owner, Threshold: 1}}
+		require.NoError(t, acc.AddToBalance(1e9, nil, true))
+		return acc, nil
+	}}
+	n, err := createNodeWithFeeHandlerAndAccounts(t, feeHandler, accounts)
+	require.NoError(t, err)
+
+	transfer, err := json.Marshal(map[string]any{"Receiver": createDummyHexAddress(64), "Amount": 10, "Asset": "KLV"})
+	require.NoError(t, err)
+	base := &transaction.TXBaseInfo{Sender: createDummyHexAddress(64)}
+
+	tx, _, err := n.CreateTransaction(0, base, []json.RawMessage{transfer}, false)
+	require.NoError(t, err)
+	assert.Equal(t, baseFee+signatureFee, tx.GetBandwidthFee())
+}

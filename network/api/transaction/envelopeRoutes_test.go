@@ -107,12 +107,14 @@ func TestTransactionRoutes_KeepTheSignatureEnvelope(t *testing.T) {
 	}
 }
 
-// KLC-3131: decode shows each envelope signer by algorithm and hex key id and signature
+// KLC-3131: decode shows each envelope signer as a permission signer is named, a post-quantum one by
+// algorithm and hex key id and an ed25519 one by address, with its hex signature
 func TestDecodeTX_ShowsTheSignatureEnvelope(t *testing.T) {
 	t.Parallel()
 
 	decoded := &indexerData.Transaction{Signatures: []indexerData.TxSignature{
-		{Algorithm: 1, AlgorithmName: "MLDSA44", KeyID: "0707", Signature: "0909"},
+		{SignerAlgorithm: &indexerData.SignerAlgorithm{Algorithm: 1, AlgorithmName: "MLDSA44", KeyID: "0707"}, Signature: "0909"},
+		{Address: "klv1signer", Signature: "0505"},
 	}}
 	ws := startNodeServer(&mock.Facade{DecodeTransactionHandler: func(*transaction.Transaction) (*indexerData.Transaction, error) {
 		return decoded, nil
@@ -129,5 +131,6 @@ func TestDecodeTX_ShowsTheSignatureEnvelope(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &body))
 	assert.Contains(t, string(body.Data.Tx),
-		`"signatures":[{"algorithm":1,"algorithmName":"MLDSA44","keyId":"0707","signature":"0909"}]`)
+		`"signatures":[{"address":"","algorithm":1,"algorithmName":"MLDSA44","keyId":"0707","signature":"0909"},`+
+			`{"address":"klv1signer","signature":"0505"}]`)
 }

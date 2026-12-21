@@ -37,6 +37,7 @@ type ArgsIndexerFactory struct {
 	AccountsDB               state.AccountsAdapter
 	KappsDB                  state.AccountsAdapter
 	KAppController           kapp.KAppController
+	ForkController           indexer.ForkGate
 	IsInImportDBMode         bool
 }
 
@@ -116,6 +117,7 @@ func createElasticProcessor(args *ArgsIndexerFactory) (indexer.ElasticProcessor,
 		AccountsDB:               args.AccountsDB,
 		KappsDB:                  args.KappsDB,
 		KAppController:           args.KAppController,
+		ForkController:           args.ForkController,
 		Denomination:             args.Denomination,
 		IsInImportDBMode:         args.IsInImportDBMode,
 		CacheExpirationTime:      time.Hour,
@@ -149,6 +151,9 @@ func checkDataIndexerParams(arguments *ArgsIndexerFactory) error {
 	}
 	if check.IfNil(arguments.EpochStartNotifier) {
 		return common.ErrNilEpochStartNotifier
+	}
+	if check.IfNil(arguments.ForkController) {
+		return indexer.ErrNilForkGate
 	}
 
 	return nil

@@ -404,11 +404,18 @@ func (n *Node) DecodeTransaction(tx *transaction.Transaction) (*indexerData.Tran
 			return nil, common.ErrInvalidContract
 		}
 	}
+	// the chain accepts at most this many signatures in either field; the body is caller-controlled,
+	// and every entry, even an empty one, would add a signer to the response
+	if len(tx.Signature) > core.MaxPermissionSigners || len(tx.Signatures) > core.MaxPermissionSigners {
+		return nil, common.ErrExceedsMaxSignatures
+	}
 
 	// the body is caller-controlled, so wrong-size addresses must not reach the
 	// converter's per-call warning and stack trace
 	addressConverter := &quietPubkeyConverter{PubkeyConverter: n.addressPubkeyConverter}
-	cp, err := indexer.NewCommonProcessor(addressConverter, n.validatorPubkeyConverter)
+	// the transaction is not in a block yet: it would be processed under the fork as it is now
+	pqSigners := !check.IfNil(n.forkController) && n.forkController.PQSignaturesV1()
+	cp, err := indexer.NewCommonProcessor(addressConverter, n.validatorPubkeyConverter, pqSigners)
 	if err != nil {
 		return nil, err
 	}
@@ -418,6 +425,7 @@ func (n *Node) DecodeTransaction(tx *transaction.Transaction) (*indexerData.Tran
 		parsedData = append(parsedData, hex.EncodeToString(d))
 	}
 
+	signature, signatures := indexer.TransactionSignatures(addressConverter, tx)
 	decodedTX := &indexerData.Transaction{
 		Sender:       addressConverter.Encode(tx.RawData.Sender),
 		Nonce:        tx.RawData.Nonce,
@@ -429,8 +437,8 @@ func (n *Node) DecodeTransaction(tx *transaction.Transaction) (*indexerData.Tran
 		Version:      tx.RawData.Version,
 		ChainID:      string(tx.RawData.ChainID),
 		// both signature fields, as sent: the legacy one (field 2) and the envelope (field 9)
-		Signature:  hexStrings(tx.Signature),
-		Signatures: indexer.ConvertSignatureEnvelope(tx.Signatures),
+		Signature:  signature,
+		Signatures: signatures,
 	}
 
 	err = cp.DecodeContract(decodedTX, tx, nil, nil, nil, time.Now().Unix())
@@ -446,18 +454,6 @@ func (n *Node) DecodeTransaction(tx *transaction.Transaction) (*indexerData.Tran
 	decodedTX.Hash = hex.EncodeToString(hash)
 
 	return decodedTX, nil
-}
-
-// hexStrings hex encodes each value; nil when there is none
-func hexStrings(values [][]byte) []string {
-	if len(values) == 0 {
-		return nil
-	}
-	encoded := make([]string, 0, len(values))
-	for _, v := range values {
-		encoded = append(encoded, hex.EncodeToString(v))
-	}
-	return encoded
 }
 
 // quietPubkeyConverter returns an empty string for wrong-size input instead of

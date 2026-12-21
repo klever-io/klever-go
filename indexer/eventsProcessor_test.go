@@ -73,6 +73,7 @@ func createTestEventsProcessor(t *testing.T) *eventsProcessor {
 		Hasher:                   &mock.HasherMock{},
 		AddressPubkeyConverter:   mock.NewPubkeyConverterMock(32),
 		ValidatorPubkeyConverter: mock.NewPubkeyConverterMock(32),
+		ForkController:           &mock.ForkControllerStub{PQSignaturesV1Value: true},
 		Indexer:                  nil,
 	})
 	require.NoError(t, err)
@@ -85,6 +86,7 @@ func createTestEventsProcessorWithIndexer(idx Indexer) *eventsProcessor {
 		Hasher:                   &mock.HasherMock{},
 		AddressPubkeyConverter:   mock.NewPubkeyConverterMock(32),
 		ValidatorPubkeyConverter: mock.NewPubkeyConverterMock(32),
+		ForkController:           &mock.ForkControllerStub{PQSignaturesV1Value: true},
 		Indexer:                  idx,
 	})
 	return ep
@@ -97,6 +99,7 @@ func createTestEventsProcessorWithKApp(t *testing.T, ctrl kapp.KAppController) *
 		Hasher:                   &mock.HasherMock{},
 		AddressPubkeyConverter:   mock.NewPubkeyConverterMock(32),
 		ValidatorPubkeyConverter: mock.NewPubkeyConverterMock(32),
+		ForkController:           &mock.ForkControllerStub{PQSignaturesV1Value: true},
 		Indexer:                  nil,
 		KAppController:           ctrl,
 	})
@@ -111,6 +114,7 @@ func createTestEventsProcessorWithAccountsDB(t *testing.T, accountsDB state.Acco
 		Hasher:                   &mock.HasherMock{},
 		AddressPubkeyConverter:   mock.NewPubkeyConverterMock(32),
 		ValidatorPubkeyConverter: mock.NewPubkeyConverterMock(32),
+		ForkController:           &mock.ForkControllerStub{PQSignaturesV1Value: true},
 		AccountsDB:               accountsDB,
 	})
 	require.NoError(t, err)
@@ -222,8 +226,20 @@ func TestNewEventsProcessor(t *testing.T) {
 			Hasher:                   &mock.HasherMock{},
 			AddressPubkeyConverter:   mock.NewPubkeyConverterMock(32),
 			ValidatorPubkeyConverter: mock.NewPubkeyConverterMock(32),
+			ForkController:           &mock.ForkControllerStub{PQSignaturesV1Value: true},
 		})
 		require.NotNil(t, err)
+	})
+
+	t.Run("nil fork gate should error", func(t *testing.T) {
+		t.Parallel()
+		_, err := NewEventsProcessor(ArgEventsProcessor{
+			Marshalizer:              &mock.MarshalizerMock{},
+			Hasher:                   &mock.HasherMock{},
+			AddressPubkeyConverter:   mock.NewPubkeyConverterMock(32),
+			ValidatorPubkeyConverter: mock.NewPubkeyConverterMock(32),
+		})
+		require.ErrorIs(t, err, ErrNilForkGate)
 	})
 
 	t.Run("nil hasher should error", func(t *testing.T) {
@@ -233,6 +249,7 @@ func TestNewEventsProcessor(t *testing.T) {
 			Hasher:                   nil,
 			AddressPubkeyConverter:   mock.NewPubkeyConverterMock(32),
 			ValidatorPubkeyConverter: mock.NewPubkeyConverterMock(32),
+			ForkController:           &mock.ForkControllerStub{PQSignaturesV1Value: true},
 		})
 		require.NotNil(t, err)
 	})
@@ -244,6 +261,7 @@ func TestNewEventsProcessor(t *testing.T) {
 			Hasher:                   &mock.HasherMock{},
 			AddressPubkeyConverter:   nil,
 			ValidatorPubkeyConverter: mock.NewPubkeyConverterMock(32),
+			ForkController:           &mock.ForkControllerStub{PQSignaturesV1Value: true},
 		})
 		require.NotNil(t, err)
 	})
@@ -255,6 +273,7 @@ func TestNewEventsProcessor(t *testing.T) {
 			Hasher:                   &mock.HasherMock{},
 			AddressPubkeyConverter:   mock.NewPubkeyConverterMock(32),
 			ValidatorPubkeyConverter: nil,
+			ForkController:           &mock.ForkControllerStub{PQSignaturesV1Value: true},
 		})
 		require.NotNil(t, err)
 	})
@@ -266,6 +285,7 @@ func TestNewEventsProcessor(t *testing.T) {
 			Hasher:                   &mock.HasherMock{},
 			AddressPubkeyConverter:   mock.NewPubkeyConverterMock(32),
 			ValidatorPubkeyConverter: mock.NewPubkeyConverterMock(32),
+			ForkController:           &mock.ForkControllerStub{PQSignaturesV1Value: true},
 		})
 		require.Nil(t, err)
 		require.NotNil(t, ep)
@@ -548,6 +568,7 @@ func TestEventsProcessor_SaveBlock_DispatchesAllEventsAndPreparesIndexer(t *test
 		Hasher:                   &mock.HasherMock{},
 		AddressPubkeyConverter:   mock.NewPubkeyConverterMock(32),
 		ValidatorPubkeyConverter: mock.NewPubkeyConverterMock(32),
+		ForkController:           &mock.ForkControllerStub{PQSignaturesV1Value: true},
 		Indexer:                  idx,
 		AccountsDB:               accountsDB,
 	})
@@ -610,6 +631,7 @@ func TestEventsProcessor_SaveBlock_DoesNotMutatePool(t *testing.T) {
 		Hasher:                   &mock.HasherMock{},
 		AddressPubkeyConverter:   mock.NewPubkeyConverterMock(32),
 		ValidatorPubkeyConverter: mock.NewPubkeyConverterMock(32),
+		ForkController:           &mock.ForkControllerStub{PQSignaturesV1Value: true},
 		Indexer:                  idx,
 		AccountsDB:               accountsDB,
 	})
@@ -662,6 +684,7 @@ func TestEventsProcessor_SaveBlock_IndexerOnlyLeavesPrepToIndexer(t *testing.T) 
 		Hasher:                   &mock.HasherMock{},
 		AddressPubkeyConverter:   mock.NewPubkeyConverterMock(32),
 		ValidatorPubkeyConverter: mock.NewPubkeyConverterMock(32),
+		ForkController:           &mock.ForkControllerStub{PQSignaturesV1Value: true},
 		Indexer:                  idx,
 		AccountsDB:               accountsDB,
 	})
@@ -1283,6 +1306,7 @@ func TestEventsProcessor_WebsocketAndIndexerProduceSameAddressSet(t *testing.T) 
 		&mock.MarshalizerMock{},
 		mock.NewPubkeyConverterMock(32),
 		mock.NewPubkeyConverterMock(32),
+		&mock.ForkControllerStub{PQSignaturesV1Value: true},
 		false,
 	)
 	_, _, ad, err := proc.prepareTransactionsForDatabase(header,
@@ -1357,6 +1381,7 @@ func benchSaveBlock(b *testing.B, transferTxs int, wsEnabled bool, indexerEnable
 		Hasher:                   &mock.HasherMock{},
 		AddressPubkeyConverter:   mock.NewPubkeyConverterMock(32),
 		ValidatorPubkeyConverter: mock.NewPubkeyConverterMock(32),
+		ForkController:           &mock.ForkControllerStub{PQSignaturesV1Value: true},
 		AccountsDB:               accountsDB,
 	}
 	if indexerEnabled {
