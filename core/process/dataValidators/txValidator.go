@@ -228,17 +228,46 @@ func (txv *txValidator) checkSignatures(
 		return err
 	}
 
-	signerKeys, err := process.LoadPermissionSignerKeys(txv.keyGen, permission.Signers)
-	if err != nil {
-		return err
-	}
-
-	_, signWeight, err := process.VerifyPermissionSignatures(txv.singleSigner, permission, signerKeys, interceptedTx.Signature(), txHash)
+	signWeight, err := txv.verifySignatures(interceptedTx, txHash, permission)
 	if err != nil {
 		return err
 	}
 
 	return process.CheckPermissionThreshold(permission, signWeight)
+}
+
+// verifySignatures verifies the legacy signatures or the field-9 envelope, whichever the
+// transaction carries, and returns the weight that signed
+func (txv *txValidator) verifySignatures(
+	interceptedTx process.TxValidatorHandler,
+	txHash []byte,
+	permission *state.Permission,
+) (int64, error) {
+	envelope := interceptedTx.SignatureEnvelope()
+	err := process.CheckSignatureFields(interceptedTx.Signature(), envelope, txv.envelopeEnabled())
+	if err != nil {
+		return 0, err
+	}
+
+	if len(envelope) > 0 {
+		_, signWeight, err := process.VerifyPermissionEnvelope(txv.keyGen, txv.singleSigner, permission, envelope, txHash)
+		return signWeight, err
+	}
+
+	signerKeys, err := process.LoadPermissionSignerKeys(txv.keyGen, permission.Signers)
+	if err != nil {
+		return 0, err
+	}
+
+	_, signWeight, err := process.VerifyPermissionSignatures(txv.singleSigner, permission, signerKeys, interceptedTx.Signature(), txHash)
+	return signWeight, err
+}
+
+// envelopeEnabled reports whether PQSignaturesV1 is active. The epoch-start bootstrap wires a
+// disabled kApp controller with no fork controller; the envelope is refused there.
+func (txv *txValidator) envelopeEnabled() bool {
+	forkController := txv.kAppController.GetForkController()
+	return !check.IfNil(forkController) && forkController.PQSignaturesV1()
 }
 
 // CheckTxWhiteList will check if the transactions are whitelisted and could be added in pools

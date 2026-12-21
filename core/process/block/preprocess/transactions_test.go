@@ -1393,6 +1393,10 @@ func TestTransactions_RestoreBlockDataIntoPoolsKeepsGas(t *testing.T) {
 		GasMultiplier: 4,
 		Block:         7,
 		Result:        transaction.Transaction_FAILED,
+		Signatures: []*transaction.TxSignature{{
+			KeyId:     bytes.Repeat([]byte{1}, 32),
+			Signature: bytes.Repeat([]byte{2}, 64),
+		}},
 	}
 	txBuff, err := marshalizer.Marshal(storedTx)
 	require.NoError(t, err)
@@ -1430,6 +1434,7 @@ func TestTransactions_RestoreBlockDataIntoPoolsKeepsGas(t *testing.T) {
 
 	require.NotNil(t, restored)
 	assert.Equal(t, uint64(123), restored.GasLimit)
+	assert.True(t, proto.Equal(storedTx.Signatures[0], restored.Signatures[0]), "the signature envelope survives a restore")
 	assert.Equal(t, uint64(4), restored.GasMultiplier)
 	assert.Equal(t, uint64(0), restored.Block)
 	assert.Equal(t, transaction.Transaction_SUCCESS, restored.Result)
@@ -1548,4 +1553,60 @@ func TestTransactions_CreateAndProcessBlockSkipsTxOverGasBound(t *testing.T) {
 	assert.Equal(t, uint64(2), cache.CountTx())
 	assert.Equal(t, uint64(7), first.GasLimit)
 	assert.Equal(t, uint64(7), second.GasLimit)
+}
+
+// KLC-2923: the copy that block processing runs on keeps the signature envelope
+// (field 9), on the proposer path and on the validator path, or an envelope tx
+// would reach signature verification with no signatures at all.
+func TestTransactions_ProcessingCopyKeepsSignatureEnvelope(t *testing.T) {
+	t.Parallel()
+
+	envelope := []*transaction.TxSignature{{
+		Algorithm: transaction.SignatureAlgorithm_SigEd25519,
+		KeyId:     bytes.Repeat([]byte{1}, 32),
+		Signature: bytes.Repeat([]byte{2}, 64),
+	}}
+	newPool := func(t *testing.T) *commonMock.PoolsHolderStub {
+		return createCacheWithTransactions(t, []*txcache.WrappedTransaction{
+			{TxHash: []byte("TX_E"), Tx: &transaction.Transaction{
+				RawData:    &transaction.Transaction_Raw{Nonce: 1, Sender: []byte("addr1"), Data: [][]byte{}},
+				Signatures: envelope,
+			}},
+		})
+	}
+	captureEnvelope := func(txs *preprocess.Transactions, seen *[]*transaction.TxSignature) {
+		txProc := txs.GetTXProcessor().(*mock.TxProcessorMock)
+		txProc.PreProcessTransactionCalled = func(tx *transaction.Transaction) (state.UserAccountHandler, []byte, error) {
+			*seen = tx.Signatures
+			return nil, nil, nil
+		}
+		txProc.ProcessTransactionCalled = func(_ *block.Block, _ []byte, _ *transaction.Transaction) error {
+			return nil
+		}
+	}
+
+	t.Run("proposer", func(t *testing.T) {
+		t.Parallel()
+		txs := createGoodPreprocessor(newPool(t))
+		var seen []*transaction.TxSignature
+		captureEnvelope(txs, &seen)
+
+		processResult, err := txs.CreateAndProcessBlockTransactions(&block.Block{Header: &block.BlockHeader{Nonce: 42}}, func() bool { return true })
+		require.NoError(t, err)
+		require.Equal(t, 1, processResult.Length())
+		assert.Equal(t, envelope, seen)
+	})
+	t.Run("validator from FixAuditChangesV6", func(t *testing.T) {
+		t.Parallel()
+		forkController := commonMock.NewForkControllerStub().SetFork("FixAuditChangesV6", true)
+		txs := createGoodPreprocessorWithFork(newPool(t), forkController)
+		var seen []*transaction.TxSignature
+		captureEnvelope(txs, &seen)
+
+		blk := &block.Block{Header: &block.BlockHeader{Nonce: 42}, TxHashes: [][]byte{[]byte("TX_E")}}
+		processResult, err := txs.ProcessBlockTransactions(blk, func() bool { return true })
+		require.NoError(t, err)
+		require.Equal(t, 1, processResult.Length())
+		assert.Equal(t, envelope, seen)
+	})
 }

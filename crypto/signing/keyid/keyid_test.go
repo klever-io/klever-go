@@ -340,3 +340,19 @@ func TestKeyID_NilPublicKey(t *testing.T) {
 		assert.True(t, errors.Is(err, keyid.ErrInvalidPublicKeySize), alg.String())
 	}
 }
+
+func TestKnown_ListsTheRegistryInOrder(t *testing.T) {
+	t.Parallel()
+
+	known := keyid.Known()
+	require.Equal(t, []keyid.Algorithm{
+		keyid.Ed25519, keyid.MLDSA44, keyid.MLDSA65, keyid.MLDSA87, keyid.FNDSA512,
+		keyid.FNDSA1024, keyid.SLHDSASHA2128s, keyid.WebAuthnES256, keyid.Falcon512Round3,
+	}, known)
+	for _, alg := range known {
+		require.True(t, alg.IsKnown(), "%s", alg)
+	}
+
+	known[0] = 99
+	require.Equal(t, keyid.Ed25519, keyid.Known()[0], "callers get a copy")
+}

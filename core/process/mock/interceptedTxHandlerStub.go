@@ -2,6 +2,7 @@ package mock
 
 import (
 	"github.com/klever-io/klever-go/data"
+	"github.com/klever-io/klever-go/data/transaction"
 )
 
 // InterceptedTxHandlerStub -
@@ -30,6 +31,11 @@ func (iths *InterceptedTxHandlerStub) PermissionID() int32 {
 
 // Signature -
 func (iths *InterceptedTxHandlerStub) Signature() [][]byte {
+	return nil
+}
+
+// SignatureEnvelope -
+func (iths *InterceptedTxHandlerStub) SignatureEnvelope() []*transaction.TxSignature {
 	return nil
 }
 
