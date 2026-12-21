@@ -85,9 +85,13 @@ func (l *lifecycle) refuse(tx *transaction.Transaction, want error, sites site) 
 	_, err = l.nodes[0].SendTransaction(tx)
 	require.ErrorIs(l.t, err, want, "admission")
 
+	if l.chain.slot%slotsPerEpoch == 0 { // an epoch start block carries no transactions
+		l.nodes = proposeOneBlock(l.t, l.nodes, l.chain)
+	}
 	addToEveryPool(l.t, l.nodes, tx)
 	l.nodes = proposeOneBlock(l.t, l.nodes, l.chain)
 	for _, n := range l.nodes {
+		require.False(l.t, n.Blkc.GetCurrentBlockHeader().GetIsEpochStart(), "block processing never saw the transaction")
 		require.Equal(l.t, l.settled, nonce(n, l.owner), "block processing ran what admission refused")
 	}
 	l.dropFromPools(tx)
