@@ -81,7 +81,7 @@ func convertSignatureEnvelope(converter core.PubkeyConverter, signatures []*tran
 		if s == nil {
 			continue
 		}
-		address, algorithm := signerIdentity(converter, s.GetKeyId(), uint32(s.GetAlgorithm())) // #nosec G115
+		address, algorithm := envelopeSignerIdentity(converter, s)
 		converted = append(converted, data.TxSignature{
 			Address:         address,
 			SignerAlgorithm: algorithm,
@@ -90,4 +90,19 @@ func convertSignatureEnvelope(converter core.PubkeyConverter, signatures []*tran
 		})
 	}
 	return converted
+}
+
+// envelopeSignerIdentity names an envelope signer as signerIdentity does. An ed25519 key id that
+// isn't an address's size names no account, so decode, which shows a transaction before any check,
+// shows it by its key id rather than as an empty address; a block never carries one.
+func envelopeSignerIdentity(converter core.PubkeyConverter, signature *transaction.TxSignature) (string, *data.SignerAlgorithm) {
+	algorithm := uint32(signature.GetAlgorithm()) // #nosec G115
+	if algorithm == uint32(transaction.SignatureAlgorithm_SigEd25519) && len(signature.GetKeyId()) != converter.Len() {
+		return "", &data.SignerAlgorithm{
+			Algorithm:     algorithm,
+			AlgorithmName: AlgorithmName(algorithm),
+			KeyID:         hex.EncodeToString(signature.GetKeyId()),
+		}
+	}
+	return signerIdentity(converter, signature.GetKeyId(), algorithm)
 }

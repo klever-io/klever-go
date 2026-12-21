@@ -106,8 +106,11 @@ const (
 	mappingFieldPath = "/" + txIndex + "/_mapping/field/"
 	// mappingPut is the request that writes the transactions index's missing properties
 	mappingPut = "PUT /" + txIndex + "/_mapping"
+	// mappingFieldRead is a field mapping read for the transactions index, before its field list
+	mappingFieldRead = "GET " + mappingFieldPath
 	// scAddressesRead is the field mapping read for scAddresses alone
-	scAddressesRead = "GET " + mappingFieldPath + "scAddresses"
+	scAddressesRead = mappingFieldRead + scAddresses
+	scAddresses     = "scAddresses"
 )
 
 // fieldMappings answers a field mapping read for each field, as the cluster does: keyed by the
@@ -191,7 +194,16 @@ func newMappingClient(t *testing.T, url string) *elasticClient {
 
 // addedProperties is one property, so each test reads the client's behaviour for a single field;
 // TestCheckAndUpdateMapping_PutsEveryAddedProperty covers the whole set
-var addedProperties = templates.Object{"properties": templates.Object{"scAddresses": templates.TransactionsAddedProperties["scAddresses"]}}
+var addedProperties = mappingOf(scAddresses)
+
+// mappingOf is the put-mapping body for the named added properties
+func mappingOf(names ...string) templates.Object {
+	properties := templates.Object{}
+	for _, name := range names {
+		properties[name] = templates.TransactionsAddedProperties[name]
+	}
+	return templates.Object{"properties": properties}
+}
 
 // TestCheckAndUpdateMapping covers the three states a live index can be in and the one
 // thing the bootstrap must never do: report success for a mapping the cluster rejected,
@@ -284,7 +296,7 @@ func TestCheckFieldMapping_ReportsWhatIsMissing(t *testing.T) {
 
 	missing, err := newMappingClient(t, server.URL).CheckFieldMapping(txIndex, addedProperties)
 	require.NoError(t, err)
-	require.Equal(t, []string{"scAddresses"}, missing)
+	require.Equal(t, []string{scAddresses}, missing)
 	require.Equal(t, []string{scAddressesRead}, cluster.seen(), "a check reads and never writes")
 }
 
@@ -449,16 +461,31 @@ func TestCheckAndUpdateMapping_PutsEveryAddedProperty(t *testing.T) {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	require.Equal(t, []string{"GET " + mappingFieldPath + strings.Join(names, ","), mappingPut}, cluster.seen())
+	require.Equal(t, []string{mappingFieldRead + strings.Join(names, ","), mappingPut}, cluster.seen())
 
 	body := string(cluster.mappingPutBody())
 	for _, expected := range []string{
 		`"signatures.keyId":{"type":"keyword"}`,
 		`"signatures.address":{"type":"keyword"}`,
 		`"signatures.algorithm":{"type":"integer"}`,
-		`"signatures.signature":{"index":false,"type":"keyword"}`,
-		`"contract.parameter.permissions.signers.publicKey":{"index":false,"type":"keyword"}`,
+		`"signatures.signature":{"doc_values":false,"index":false,"type":"keyword"}`,
+		`"contract.parameter.permissions.signers.publicKey":{"doc_values":false,"index":false,"type":"keyword"}`,
 	} {
 		require.Contains(t, body, expected)
 	}
+}
+
+// A dotted property the index already carries with another type, such as one typed dynamically
+// before the mapping existed, is an error naming it, and nothing is written
+func TestCheckAndUpdateMapping_ADottedPropertyWithAnotherTypeIsAnError(t *testing.T) {
+	t.Parallel()
+
+	cluster := &mappingCluster{fieldType: "long"}
+	server := serve(t, cluster)
+
+	const field = "signatures.algorithmName"
+	err := newMappingClient(t, server.URL).CheckAndUpdateMapping(txIndex, mappingOf(field))
+	require.ErrorIs(t, err, ErrCouldNotUpdateMapping)
+	require.ErrorContains(t, err, `maps `+field+` as "long"`)
+	require.Equal(t, []string{mappingFieldRead + field}, cluster.seen(), "no write may follow")
 }

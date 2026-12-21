@@ -48,9 +48,10 @@ func TestTransactionSignatures(t *testing.T) {
 		nil,
 		{Algorithm: transaction.SignatureAlgorithm_SigMLDSA44, KeyId: keyID, Signature: []byte{9}, PublicKey: []byte{0x0b}},
 		{KeyId: ed25519Key, Signature: []byte{5}},
+		{KeyId: ed25519Key[:2], Signature: []byte{6}},
 	}})
 	assert.Nil(t, legacy)
-	require.Len(t, envelope, 2, "a nil entry is skipped")
+	require.Len(t, envelope, 3, "a nil entry is skipped")
 
 	pq, err := json.Marshal(envelope[0])
 	require.NoError(t, err)
@@ -61,6 +62,11 @@ func TestTransactionSignatures(t *testing.T) {
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"address":"`+converter.Encode(ed25519Key)+`","signature":"05"}`, string(ed25519),
 		"an ed25519 signer is named by its address, as in the permission it signs for")
+
+	wrongSize, err := json.Marshal(envelope[2])
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"address":"","algorithm":0,"algorithmName":"Ed25519","keyId":"0101","signature":"06"}`, string(wrongSize),
+		"an ed25519 key id that names no account is shown as sent")
 }
 
 // KLC-3131: an UpdateAccountPermission's signer is shown as the chain stores it. Before

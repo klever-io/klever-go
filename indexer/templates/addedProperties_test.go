@@ -24,7 +24,7 @@ func TestTransactionsTemplatesCarryTheAddedProperties(t *testing.T) {
 
 	// KLC-3131: a signer is looked up by its key id, address or algorithm; a signature or public
 	// key is thousands of hex characters with no search use, so it is kept but not indexed
-	storedOnly := templates.Object{fieldType: keywordType, "index": false}
+	storedOnly := templates.Object{fieldType: keywordType, "index": false, "doc_values": false}
 	for field, expected := range map[string]templates.Object{
 		"signatures.keyId":                                 keyword,
 		"signatures.address":                               keyword,

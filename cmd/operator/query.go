@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"os"
 	"strings"
 
 	"github.com/klever-io/klever-go/cmd/operator/utils"
+	"github.com/klever-io/klever-go/config"
+	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/core/process/kda/kdautils"
 	"github.com/klever-io/klever-go/data/api"
 	"github.com/klever-io/klever-go/data/block"
@@ -194,7 +197,14 @@ func getTXByID(hash string) error {
 		return err
 	}
 
-	return formatAndDumpTX(tx, hash, blockResult)
+	// a pending transaction is not in a block yet: it is processed under the fork as it is now
+	var epoch *uint32
+	if tx.Status != api.TRANSACTION_STATUS_PENDING {
+		blockEpoch := blockResult.GetEpoch()
+		epoch = &blockEpoch
+	}
+
+	return formatAndDumpTX(tx, hash, blockResult, epoch)
 }
 
 func fetchBlockByNonce(nonce uint64) (*api.Block, error) {
@@ -239,13 +249,44 @@ func formatAndDumpRawTX(tx *transaction.Transaction) error {
 		Hash:         "",
 		Status:       "",
 		Transactions: nil,
-	})
+	}, nil)
 }
 
-func formatAndDumpTX(tx *api.Transaction, hash string, block *api.Block) error {
-	// the operator has no chain config, so it can't tell whether PQSignaturesV1 was active for this
-	// block: it shows each permission signer by the algorithm the transaction names
-	cp, err := indexer.NewCommonProcessor(walletPubKeyConverter, validatorPubKeyConverter, true)
+// pqSignersAt asks the node whether PQSignaturesV1 applies at an epoch; a nil epoch is the epoch
+// the node is at now, for a transaction that is not in a block yet. Before the fork the chain
+// stores every permission signer as ed25519, and the transaction is shown that way (KLC-3131). A
+// node that can't answer leaves each signer shown by the algorithm the transaction names.
+func pqSignersAt(epoch *uint32) bool {
+	enableEpochs := struct {
+		Data struct {
+			Config config.EnableEpochsConfig `json:"config"`
+		} `json:"data"`
+	}{}
+	if err := utils.GetURL(fmt.Sprintf("%s/node/enable-epochs", nodeAPI), &enableEpochs); err != nil {
+		fmt.Fprintf(os.Stderr, "could not read the node's enable epochs, signers are shown by the algorithm they name: %v\n", err)
+		return true
+	}
+	activation := enableEpochs.Data.Config.EnableEpochs.PQSignaturesV1
+
+	if epoch == nil {
+		status := struct {
+			Data struct {
+				Metrics map[string]any `json:"metrics"`
+			} `json:"data"`
+		}{}
+		if err := utils.GetURL(fmt.Sprintf("%s/node/status", nodeAPI), &status); err != nil {
+			fmt.Fprintf(os.Stderr, "could not read the node's epoch, signers are shown by the algorithm they name: %v\n", err)
+			return true
+		}
+		current, _ := status.Data.Metrics[core.MetricEpochNumber].(float64)
+		return uint32(current) >= activation // #nosec G115 -- an epoch number
+	}
+
+	return *epoch >= activation
+}
+
+func formatAndDumpTX(tx *api.Transaction, hash string, block *api.Block, epoch *uint32) error {
+	cp, err := indexer.NewCommonProcessor(walletPubKeyConverter, validatorPubKeyConverter, pqSignersAt(epoch))
 	if err != nil {
 		return err
 	}

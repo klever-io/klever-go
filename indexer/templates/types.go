@@ -52,8 +52,9 @@ const mappingType = "type"
 
 var (
 	keyword = Object{mappingType: "keyword"}
-	// storedOnly keeps a value with its document without indexing it: it is never searched
-	storedOnly = Object{mappingType: "keyword", "index": false}
+	// storedOnly keeps a value in its document's source only: it is never searched or aggregated,
+	// so it gets no index and no doc values, which also caps nothing on a long signature
+	storedOnly = Object{mappingType: "keyword", "index": false, "doc_values": false}
 )
 
 // WithTransactionsAddedProperties adds every TransactionsAddedProperties entry to a transactions

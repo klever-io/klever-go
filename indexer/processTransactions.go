@@ -44,6 +44,8 @@ func newTxDatabaseProcessor(
 		hasher:      hasher,
 		marshalizer: marshalizer,
 		forkGate:    forkGate,
+		// builds transaction documents; contracts are decoded by a per-block copy that carries the
+		// fork state at the block's epoch (prepareTransactionsForDatabase), never by this one
 		commonProcessor: &commonProcessor{
 			addressPubkeyConverter:   addressPubkeyConverter,
 			validatorPubkeyConverter: validatorPubkeyConverter,
