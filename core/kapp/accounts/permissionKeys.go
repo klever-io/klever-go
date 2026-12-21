@@ -141,16 +141,16 @@ func (a *accountsKapp) planSigner(plan *permissionKeyPlan, signer *transaction.A
 	hasBytes := len(signer.GetPublicKey()) > 0 || len(signer.GetProof()) > 0
 
 	if alg != keyid.Ed25519 && !a.signerAlgorithmEnabled(alg) {
-		return fmt.Errorf("%w: %s", ErrSignerAlgorithmNotEnabled, alg)
+		return fmt.Errorf("%w: %s", ErrSignerAlgorithmNotEnabled, algorithmText(alg))
 	}
 	// A stored key keeps its algorithm, so one update can't silently turn it into another kind
 	// of signer and orphan its stored bytes. Changing it takes two explicit updates: one that
 	// drops the key, then one that lists the id again.
 	if storedAlg, stored := plan.stored[address]; stored && storedAlg != alg {
-		return fmt.Errorf("%w: stored as %s, listed as %s", ErrSignerAlgorithmMismatch, storedAlg, alg)
+		return fmt.Errorf("%w: stored as %s, listed as %s", ErrSignerAlgorithmMismatch, algorithmText(storedAlg), algorithmText(alg))
 	}
 	if listedAlg, seen := plan.listed[address]; seen && listedAlg != alg {
-		return fmt.Errorf("%w: %s and %s", ErrSignerAlgorithmMismatch, listedAlg, alg)
+		return fmt.Errorf("%w: %s and %s", ErrSignerAlgorithmMismatch, algorithmText(listedAlg), algorithmText(alg))
 	}
 
 	if alg == keyid.Ed25519 {
@@ -181,9 +181,13 @@ func (plan *permissionKeyPlan) planKeyBytes(alg keyid.Algorithm, signer *transac
 	}
 	plan.withBytes[address] = true
 
+	size, _ := alg.PublicKeySize() // enabled algorithms have a pinned size
+	if len(signer.GetPublicKey()) != size {
+		return fmt.Errorf("%w: %d bytes, want %d", ErrInvalidSignerPublicKey, len(signer.GetPublicKey()), size)
+	}
 	id, err := keyid.KeyID(alg, signer.GetPublicKey())
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalidSignerPublicKey, err)
+		return fmt.Errorf("%w: no key id for %s", ErrInvalidSignerPublicKey, algorithmText(alg))
 	}
 	if !bytes.Equal(id, signer.GetAddress()) {
 		return fmt.Errorf("%w: the address is not the key id of the public key", ErrInvalidSignerPublicKey)
@@ -252,4 +256,10 @@ func (plan *permissionKeyPlan) apply(acc state.UserAccountHandler) error {
 		}
 	}
 	return nil
+}
+
+// algorithmText names an algorithm in receipts by its number. Receipts are consensus output, so
+// they never carry the keyid package's names, which may change wording between versions.
+func algorithmText(alg keyid.Algorithm) string {
+	return fmt.Sprintf("algorithm %d", uint32(alg))
 }

@@ -244,20 +244,23 @@ func TestUpdatePermission_RefusesBadNewKeys(t *testing.T) {
 	edWithProof := ed25519Signer(0x0b)
 	edWithProof.Proof = key.proof
 
+	// text pins receipts that name an algorithm or a size: they are consensus output, so they
+	// never take their wording from the keyid package
 	cases := map[string]struct {
 		signer *transaction.AccKey
 		want   error
+		text   string
 	}{
-		"no proof":                  {noProof, ErrInvalidSignerProof},
-		"another key's proof":       {otherProof, ErrInvalidSignerProof},
-		"public key one byte short": {shortKey, ErrInvalidSignerPublicKey},
-		"address not the key id":    {wrongID, ErrInvalidSignerPublicKey},
-		"new key without its bytes": {noKey, ErrInvalidSignerPublicKey},
-		"ML-DSA-65 not enabled":     {notEnabled, ErrSignerAlgorithmNotEnabled},
-		"unknown algorithm":         {unknown, ErrSignerAlgorithmNotEnabled},
-		"negative algorithm":        {negative, ErrSignerAlgorithmNotEnabled},
-		"ed25519 with a public key": {edWithKey, ErrUnexpectedSignerKeyBytes},
-		"ed25519 with a proof":      {edWithProof, ErrUnexpectedSignerKeyBytes},
+		"no proof":                  {noProof, ErrInvalidSignerProof, ""},
+		"another key's proof":       {otherProof, ErrInvalidSignerProof, ""},
+		"public key one byte short": {shortKey, ErrInvalidSignerPublicKey, "invalid signer public key: 1311 bytes, want 1312"},
+		"address not the key id":    {wrongID, ErrInvalidSignerPublicKey, ""},
+		"new key without its bytes": {noKey, ErrInvalidSignerPublicKey, ""},
+		"ML-DSA-65 not enabled":     {notEnabled, ErrSignerAlgorithmNotEnabled, "signer algorithm not enabled: algorithm 2"},
+		"unknown algorithm":         {unknown, ErrSignerAlgorithmNotEnabled, "signer algorithm not enabled: algorithm 99"},
+		"negative algorithm":        {negative, ErrSignerAlgorithmNotEnabled, "signer algorithm not enabled: algorithm 4294967295"},
+		"ed25519 with a public key": {edWithKey, ErrUnexpectedSignerKeyBytes, ""},
+		"ed25519 with a proof":      {edWithProof, ErrUnexpectedSignerKeyBytes, ""},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -266,6 +269,9 @@ func TestUpdatePermission_RefusesBadNewKeys(t *testing.T) {
 			code, err := newPQAccountsKapp(t, acc, true).UpdatePermission(pqOwnerAddress, pqOwnerAddress,
 				update(ownerPermission(1, ed25519Signer(0x0a), c.signer)))
 			assert.ErrorIs(t, err, c.want)
+			if c.text != "" {
+				assert.EqualError(t, err, c.text)
+			}
 			assert.Equal(t, transaction.Transaction_ParameterInvalid, code)
 			assert.Zero(t, acc.setPermsCalls, "permissions unchanged")
 			assert.Empty(t, acc.storage, "nothing written")
@@ -414,11 +420,11 @@ func TestUpdatePermission_OneAddressIsOneSignerWhateverItsAlgorithm(t *testing.T
 	}{
 		"ML-DSA-44 first": {
 			[]*transaction.AccPermission{ownerPermission(2, ed25519Signer(0x0a), key.withProof(1)), userPermission(asEd25519)},
-			"signer listed under two algorithms: ML-DSA-44 and Ed25519",
+			"signer listed under two algorithms: algorithm 1 and algorithm 0",
 		},
 		"ed25519 first": {
 			[]*transaction.AccPermission{ownerPermission(2, ed25519Signer(0x0a), asEd25519), userPermission(key.withProof(1))},
-			"signer listed under two algorithms: Ed25519 and ML-DSA-44",
+			"signer listed under two algorithms: algorithm 0 and algorithm 1",
 		},
 	}
 	for name, c := range cases {

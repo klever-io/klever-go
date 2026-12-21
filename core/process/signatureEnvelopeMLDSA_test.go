@@ -226,6 +226,12 @@ func TestVerifyPermissionEnvelope_Hybrid(t *testing.T) {
 	require.NoError(t, err)
 	assert.ErrorIs(t, process.CheckPermissionThreshold(permission, weight), common.ErrSignatureThreshold,
 		"the ed25519 key alone no longer moves funds")
+
+	_, weight, err = process.VerifyPermissionEnvelope(keyGen, edSigner, keys, permission, both[:1], txHash)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), weight)
+	assert.ErrorIs(t, process.CheckPermissionThreshold(permission, weight), common.ErrSignatureThreshold,
+		"the ML-DSA-44 key alone does not either")
 }
 
 // Ten ML-DSA-44 signers, the most a permission holds, fit an envelope: about 24 KB, which the
