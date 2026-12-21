@@ -182,7 +182,7 @@ func TestVerifyPermissionEnvelope(t *testing.T) {
 	t.Run("each signer verified and weighed", func(t *testing.T) {
 		t.Parallel()
 
-		signedBy, weight, err := process.VerifyPermissionEnvelope(keyGen, signer, permission, envelopeEntries(t, txHash, second, first), txHash)
+		signedBy, weight, err := process.VerifyPermissionEnvelope(keyGen, signer, nil, permission, envelopeEntries(t, txHash, second, first), txHash)
 		require.NoError(t, err)
 		assert.Equal(t, int64(3), weight)
 		assert.Equal(t, [][]byte{second.address, []byte("2"), first.address, []byte("1")}, signedBy)
@@ -191,14 +191,14 @@ func TestVerifyPermissionEnvelope(t *testing.T) {
 	t.Run("same signer twice", func(t *testing.T) {
 		t.Parallel()
 
-		_, _, err := process.VerifyPermissionEnvelope(keyGen, signer, permission, envelopeEntries(t, txHash, first, first), txHash)
+		_, _, err := process.VerifyPermissionEnvelope(keyGen, signer, nil, permission, envelopeEntries(t, txHash, first, first), txHash)
 		assert.ErrorIs(t, err, common.ErrDupSignature)
 	})
 
 	t.Run("signer outside the permission", func(t *testing.T) {
 		t.Parallel()
 
-		_, _, err := process.VerifyPermissionEnvelope(keyGen, signer, permission, envelopeEntries(t, txHash, outsider), txHash)
+		_, _, err := process.VerifyPermissionEnvelope(keyGen, signer, nil, permission, envelopeEntries(t, txHash, outsider), txHash)
 		assert.ErrorIs(t, err, common.ErrInvalidSignature)
 	})
 
@@ -207,14 +207,14 @@ func TestVerifyPermissionEnvelope(t *testing.T) {
 
 		entries := envelopeEntries(t, txHash, outsider)
 		entries[0].KeyId = first.address
-		_, _, err := process.VerifyPermissionEnvelope(keyGen, signer, permission, entries, txHash)
+		_, _, err := process.VerifyPermissionEnvelope(keyGen, signer, nil, permission, entries, txHash)
 		assert.ErrorIs(t, err, common.ErrInvalidSignature)
 	})
 
 	t.Run("signature over another hash", func(t *testing.T) {
 		t.Parallel()
 
-		_, _, err := process.VerifyPermissionEnvelope(keyGen, signer, permission, envelopeEntries(t, []byte("other"), first), txHash)
+		_, _, err := process.VerifyPermissionEnvelope(keyGen, signer, nil, permission, envelopeEntries(t, []byte("other"), first), txHash)
 		assert.ErrorIs(t, err, common.ErrInvalidSignature)
 	})
 
@@ -222,8 +222,8 @@ func TestVerifyPermissionEnvelope(t *testing.T) {
 		t.Parallel()
 
 		entries := envelopeEntries(t, txHash, first)
-		entries[0].Algorithm = transaction.SignatureAlgorithm_SigMLDSA44
-		_, _, err := process.VerifyPermissionEnvelope(keyGen, signer, permission, entries, txHash)
+		entries[0].Algorithm = transaction.SignatureAlgorithm_SigMLDSA65
+		_, _, err := process.VerifyPermissionEnvelope(keyGen, signer, nil, permission, entries, txHash)
 		assert.ErrorIs(t, err, process.ErrSignatureAlgorithmNotEnabled)
 	})
 
@@ -232,7 +232,7 @@ func TestVerifyPermissionEnvelope(t *testing.T) {
 
 		entries := envelopeEntries(t, txHash, first)
 		entries[0].Signature = entries[0].Signature[:63]
-		_, _, err := process.VerifyPermissionEnvelope(keyGen, signer, permission, entries, txHash)
+		_, _, err := process.VerifyPermissionEnvelope(keyGen, signer, nil, permission, entries, txHash)
 		assert.ErrorIs(t, err, common.ErrInvalidSignatureLength)
 	})
 
@@ -242,7 +242,7 @@ func TestVerifyPermissionEnvelope(t *testing.T) {
 		pqPermission := &state.Permission{Threshold: 1, Signers: []*state.Key{
 			{Address: first.address, Weight: 1, Algorithm: uint32(keyid.MLDSA44)},
 		}}
-		_, _, err := process.VerifyPermissionEnvelope(keyGen, signer, pqPermission, envelopeEntries(t, txHash, first), txHash)
+		_, _, err := process.VerifyPermissionEnvelope(keyGen, signer, nil, pqPermission, envelopeEntries(t, txHash, first), txHash)
 		assert.ErrorIs(t, err, common.ErrInvalidSignature)
 	})
 }
@@ -296,7 +296,7 @@ func TestVerifyPermissionEnvelope_RefusesSurplusSignatures(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			_, weight, err := process.VerifyPermissionEnvelope(keyGen, signer, tc.permission, envelopeEntries(t, txHash, tc.signers...), txHash)
+			_, weight, err := process.VerifyPermissionEnvelope(keyGen, signer, nil, tc.permission, envelopeEntries(t, txHash, tc.signers...), txHash)
 			if tc.wantErr != nil {
 				require.ErrorIs(t, err, tc.wantErr)
 				return
@@ -310,7 +310,7 @@ func TestVerifyPermissionEnvelope_RefusesSurplusSignatures(t *testing.T) {
 		t.Parallel()
 
 		entries := envelopeEntries(t, []byte("other hash"), first, second, third)
-		_, _, err := process.VerifyPermissionEnvelope(keyGen, signer, permission(2, 1, 1, 1), entries, txHash)
+		_, _, err := process.VerifyPermissionEnvelope(keyGen, signer, nil, permission(2, 1, 1, 1), entries, txHash)
 		assert.ErrorIs(t, err, process.ErrSurplusSignatures)
 	})
 }
@@ -366,7 +366,7 @@ func ExampleVerifyPermissionEnvelope() {
 		Signature: signature,
 	}}
 
-	_, weight, err := process.VerifyPermissionEnvelope(keyGen, &singlesig.Ed25519Signer{}, permission, envelope, txHash)
+	_, weight, err := process.VerifyPermissionEnvelope(keyGen, &singlesig.Ed25519Signer{}, nil, permission, envelope, txHash)
 	fmt.Println(weight, err)
 	// Output: 1 <nil>
 }
@@ -377,5 +377,9 @@ func TestEnvelopeAlgorithms_AreRegistered(t *testing.T) {
 	for _, alg := range process.EnabledEnvelopeAlgorithms() {
 		assert.True(t, alg.IsKnown(), "%s is enabled in the envelope but not in the keyid registry", alg)
 	}
-	assert.Equal(t, []keyid.Algorithm{keyid.Ed25519}, process.EnabledEnvelopeAlgorithms(), "KLC-2923 enables ed25519 only")
+	assert.Equal(t, []keyid.Algorithm{keyid.Ed25519, keyid.MLDSA44}, process.EnabledEnvelopeAlgorithms(), "KLC-2925 adds ML-DSA-44")
+	for _, alg := range process.EnabledEnvelopeAlgorithms() {
+		assert.True(t, process.EnvelopeAlgorithmEnabled(alg))
+	}
+	assert.False(t, process.EnvelopeAlgorithmEnabled(keyid.MLDSA65))
 }

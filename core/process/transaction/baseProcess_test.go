@@ -498,7 +498,7 @@ func TestValidatePermission_SignatureEnvelope(t *testing.T) {
 	oneOfTwo := permission(keyid.Ed25519)
 	oneOfTwo.Threshold = 1
 	wrongAlgorithm := entry(second, secondKey)
-	wrongAlgorithm.Algorithm = dt.SignatureAlgorithm_SigMLDSA44
+	wrongAlgorithm.Algorithm = dt.SignatureAlgorithm_SigMLDSA65
 	wrongSize := entry(second, secondKey)
 	wrongSize.Signature = wrongSize.Signature[:63]
 

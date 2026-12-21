@@ -228,7 +228,7 @@ func (txv *txValidator) checkSignatures(
 		return err
 	}
 
-	signWeight, err := txv.verifySignatures(interceptedTx, txHash, permission)
+	signWeight, err := txv.verifySignatures(interceptedTx, txHash, permission, account)
 	if err != nil {
 		return err
 	}
@@ -242,6 +242,7 @@ func (txv *txValidator) verifySignatures(
 	interceptedTx process.TxValidatorHandler,
 	txHash []byte,
 	permission *state.Permission,
+	account state.UserAccountHandler,
 ) (int64, error) {
 	envelope := interceptedTx.SignatureEnvelope()
 	err := process.CheckSignatureFields(interceptedTx.Signature(), envelope, txv.envelopeEnabled())
@@ -250,7 +251,7 @@ func (txv *txValidator) verifySignatures(
 	}
 
 	if len(envelope) > 0 {
-		_, signWeight, err := process.VerifyPermissionEnvelope(txv.keyGen, txv.singleSigner, permission, envelope, txHash)
+		_, signWeight, err := process.VerifyPermissionEnvelope(txv.keyGen, txv.singleSigner, account, permission, envelope, txHash)
 		return signWeight, err
 	}
 

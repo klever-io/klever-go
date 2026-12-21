@@ -12,6 +12,7 @@ import (
 	"github.com/klever-io/klever-go/crypto/signing"
 	"github.com/klever-io/klever-go/crypto/signing/ed25519"
 	"github.com/klever-io/klever-go/crypto/signing/ed25519/singlesig"
+	"github.com/klever-io/klever-go/crypto/signing/keyid"
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -145,6 +146,28 @@ func TestVerifyPermissionSignatures(t *testing.T) {
 		// the same map can't count first again
 		_, _, err = process.VerifyPermissionSignatures(singleSigner, permission, keys, signAll(t, txHash, first), txHash)
 		assert.Equal(t, common.ErrInvalidSignature, err)
+	})
+
+	// validateSigners refuses an address listed twice, whatever the algorithms; this does not
+	// depend on that
+	t.Run("only an ed25519 signer is credited for a field-2 signature", func(t *testing.T) {
+		t.Parallel()
+
+		shared := &state.Permission{
+			Type:      state.Permission_Owner,
+			Threshold: 1,
+			Signers: []*state.Key{
+				{Address: first.address, Weight: 5, Algorithm: uint32(keyid.MLDSA44)},
+				{Address: first.address, Weight: 1},
+			},
+		}
+		keys, err := process.LoadPermissionSignerKeys(keyGen, shared.Signers)
+		require.Nil(t, err)
+
+		signedBy, weight, err := process.VerifyPermissionSignatures(singleSigner, shared, keys, signAll(t, txHash, first), txHash)
+		require.Nil(t, err)
+		assert.Equal(t, int64(1), weight)
+		assert.Equal(t, [][]byte{first.address, []byte("1")}, signedBy)
 	})
 
 	t.Run("weight below the threshold is not an error here", func(t *testing.T) {

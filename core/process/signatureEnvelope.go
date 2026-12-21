@@ -9,8 +9,10 @@ import (
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/crypto"
 	"github.com/klever-io/klever-go/crypto/signing/keyid"
+	"github.com/klever-io/klever-go/crypto/signing/mldsa44"
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/data/transaction"
+	"github.com/klever-io/klever-go/kapps"
 )
 
 // The checks below cover the field-9 signature envelope (PQSignaturesV1, design doc §4.3 and §4.4).
@@ -40,11 +42,18 @@ var ErrSurplusSignatures = errors.New("signature envelope carries a signature th
 // ed25519SignatureSize is the exact length of an ed25519 signature (RFC 8032)
 const ed25519SignatureSize = 64
 
+// PermissionKeyReader reads a permission signer's stored public key: the sending account's data
+// trie, where registration wrote it (KLC-2925). state.UserAccountHandler implements it.
+type PermissionKeyReader interface {
+	RetrieveValue(key []byte) ([]byte, error)
+}
+
 // envelopeVerifyFunc verifies one envelope signature over message against the permission signer
-// it names
+// it names. Any error it returns is reported as common.ErrInvalidSignature.
 type envelopeVerifyFunc func(
 	keyGen crypto.KeyGenerator,
 	singleSigner crypto.SingleSigner,
+	keys PermissionKeyReader,
 	signer *state.Key,
 	message []byte,
 	signature []byte,
@@ -58,15 +67,28 @@ type envelopeAlgorithm struct {
 
 // envelopeAlgorithms lists the algorithms enabled in the envelope under PQSignaturesV1. It is a
 // subset of the closed keyid registry, so an id that isn't listed here is refused whether it is
-// unknown, reserved or not enabled yet. KLC-2923 enables ed25519 only; ML-DSA-44 joins in KLC-2925.
+// unknown, reserved or not enabled yet. Account registration accepts exactly these algorithms
+// (EnvelopeAlgorithmEnabled), so an account can't register a signer it can't sign with.
 var envelopeAlgorithms = map[keyid.Algorithm]envelopeAlgorithm{
 	keyid.Ed25519: {signatureSize: ed25519SignatureSize, verify: verifyEd25519Signer},
+	keyid.MLDSA44: {signatureSize: mldsa44.SignatureSize, verify: verifyMLDSA44Signer},
+}
+
+// errStoredKeyMismatch signals a stored public key whose key id is not the signer's address
+var errStoredKeyMismatch = errors.New("stored public key does not match the signer's key id")
+
+// EnvelopeAlgorithmEnabled reports whether the envelope verifies an algorithm once PQSignaturesV1
+// is active. Ed25519 is always enabled.
+func EnvelopeAlgorithmEnabled(alg keyid.Algorithm) bool {
+	_, ok := envelopeAlgorithms[alg]
+	return ok
 }
 
 // verifyEd25519Signer verifies an ed25519 signature: an ed25519 signer's key id is its public key
 func verifyEd25519Signer(
 	keyGen crypto.KeyGenerator,
 	singleSigner crypto.SingleSigner,
+	_ PermissionKeyReader,
 	signer *state.Key,
 	message []byte,
 	signature []byte,
@@ -78,6 +100,38 @@ func verifyEd25519Signer(
 
 	return singleSigner.Verify(publicKey, message, signature)
 }
+
+// verifyMLDSA44Signer verifies an ML-DSA-44 signature with the public key stored for the signer.
+// The stored key's id is checked against the signer's address, so verification doesn't rest on
+// every data-trie writer honouring the protected prefix.
+func verifyMLDSA44Signer(
+	_ crypto.KeyGenerator,
+	_ crypto.SingleSigner,
+	keys PermissionKeyReader,
+	signer *state.Key,
+	message []byte,
+	signature []byte,
+) error {
+	if keys == nil {
+		return ErrNilPermissionKeyReader
+	}
+	publicKey, err := keys.RetrieveValue(kapps.PermissionKeyStorageKey(signer.Address))
+	if err != nil {
+		return err
+	}
+	id, err := keyid.KeyID(keyid.MLDSA44, publicKey)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(id, signer.Address) {
+		return errStoredKeyMismatch
+	}
+
+	return mldsa44.Verify(publicKey, message, signature)
+}
+
+// ErrNilPermissionKeyReader signals an envelope verified without the account's stored keys
+var ErrNilPermissionKeyReader = errors.New("nil permission key reader")
 
 // CheckSignatureFields returns an error if a transaction carries the envelope before
 // PQSignaturesV1, or carries both the legacy signatures and the envelope. A transaction without
@@ -186,10 +240,12 @@ func FindEnvelopeSigner(signers []*state.Key, alg keyid.Algorithm, keyID []byte)
 // that key id. It returns the signers that signed, each followed by its weight, and their total
 // weight, in the same form as VerifyPermissionSignatures. A signature that doesn't verify, or names
 // no signer of the permission, is common.ErrInvalidSignature. Whether the weight reaches the
-// threshold is left to CheckPermissionThreshold.
+// threshold is left to CheckPermissionThreshold. keys reads the public keys of the account's
+// non-ed25519 signers.
 func VerifyPermissionEnvelope(
 	keyGen crypto.KeyGenerator,
 	singleSigner crypto.SingleSigner,
+	keys PermissionKeyReader,
 	permission *state.Permission,
 	envelope []*transaction.TxSignature,
 	txHash []byte,
@@ -214,7 +270,7 @@ func VerifyPermissionEnvelope(
 
 	for i, entry := range envelope {
 		signer := signers[i].key
-		if signers[i].algorithm.verify(keyGen, singleSigner, signer, txHash, entry.Signature) != nil {
+		if signers[i].algorithm.verify(keyGen, singleSigner, keys, signer, txHash, entry.Signature) != nil {
 			return nil, 0, common.ErrInvalidSignature
 		}
 

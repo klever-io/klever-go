@@ -1,0 +1,2 @@
+# The shared signature vectors are pinned by SHA-256: keep them byte-exact on every checkout
+crypto/signing/keyid/testdata/* -text

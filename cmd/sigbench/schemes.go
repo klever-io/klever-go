@@ -10,11 +10,12 @@ import (
 
 	falcon3 "falcon.round3/fndsa/fndsa"
 	"github.com/klever-io/klever-go/crypto/signing/keyid"
+	"github.com/klever-io/klever-go/crypto/signing/mldsa44"
 	fndsa "github.com/pornin/go-fn-dsa/fndsa"
 )
 
 // txContext is the ML-DSA context string fixed by the design (decision 4).
-const txContext = "klever-tx-v1"
+const txContext = mldsa44.Context
 
 // mldsaLibrary names the Go standard library verifier and its settings.
 const mldsaLibrary = "Go crypto/mldsa, pure ML-DSA, context \"" + txContext + "\""

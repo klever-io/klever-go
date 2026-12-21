@@ -18,6 +18,7 @@ import (
 	"github.com/klever-io/klever-go/core/process/kda/kdautils"
 	txProcess "github.com/klever-io/klever-go/core/process/transaction"
 	"github.com/klever-io/klever-go/crypto/hashing"
+	"github.com/klever-io/klever-go/crypto/signing/keyid"
 	"github.com/klever-io/klever-go/data/block"
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/data/transaction"
@@ -2134,13 +2135,24 @@ func (a *accountsKapp) validateSigners(pType transaction.AccPermission_AccPermis
 		if err != nil {
 			return 0, nil, err
 		}
-		stateSigners = append(stateSigners, &state.Key{
-			Address: append([]byte{}, signer.Address...),
-			Weight:  signer.Weight,
-		})
+		stateSigners = append(stateSigners, a.stateSigner(signer))
 	}
 
 	return weightSum, stateSigners, nil
+}
+
+// stateSigner is the stored form of a signer. Before PQSignaturesV1 it keeps only address and
+// weight, as v1.7 does with fields it doesn't know; from the fork on it keeps the algorithm too.
+// The public key never goes in the leaf: it lives in the account's data trie.
+func (a *accountsKapp) stateSigner(signer *transaction.AccKey) *state.Key {
+	key := &state.Key{
+		Address: append([]byte{}, signer.Address...),
+		Weight:  signer.Weight,
+	}
+	if a.forkController.PQSignaturesV1() {
+		key.Algorithm = uint32(signerAlgorithm(signer))
+	}
+	return key
 }
 
 func (a *accountsKapp) accumulateSignerWeight(weightSum, weight int64) (int64, error) {
@@ -2206,10 +2218,27 @@ func (a *accountsKapp) createDefaultOwnerPermission(ownerAcc state.UserAccountHa
 	}
 }
 
+// withOwnerPermission returns the update's permissions with an Owner. One the update doesn't list
+// is added at the end as the default, the account's own key, unless checkOwnerListed refuses it.
+func (a *accountsKapp) withOwnerPermission(ownerAcc state.UserAccountHandler, permissions []*state.Permission, hasOwner bool) ([]*state.Permission, error) {
+	if err := a.checkOwnerListed(ownerAcc.GetPermissions(), hasOwner); err != nil {
+		return nil, err
+	}
+	if !hasOwner {
+		permissions = append(permissions, a.createDefaultOwnerPermission(ownerAcc, len(permissions)))
+	}
+	return permissions, nil
+}
+
+// authorizerCanUpdatePermission reports whether authorizer is an ed25519 signer that alone may
+// update the permissions. It only runs when authorizer differs from the target account, which is
+// a contract calling kleverUpdateAccountPermission. A transaction's own signers are checked with
+// its signatures instead, where every enabled algorithm counts. A signer of another algorithm is
+// never matched by address here: its address is a key id, not an account (KLC-2928).
 func authorizerCanUpdatePermission(permissions []*state.Permission, authorizer []byte) bool {
 	for _, permission := range permissions {
 		for _, signer := range permission.Signers {
-			if !bytes.Equal(signer.Address, authorizer) {
+			if keyid.Algorithm(signer.Algorithm) != keyid.Ed25519 || !bytes.Equal(signer.Address, authorizer) {
 				continue
 			}
 
@@ -2267,14 +2296,25 @@ func (a *accountsKapp) UpdatePermission(authorizer []byte, target []byte, tc *tr
 		permissions = append(permissions, permission)
 	}
 
-	// Add default owner permission if none provided
-	// Owner permission is required and added to the end of the list
-	if !hasOwner {
-		permissions = append(permissions, a.createDefaultOwnerPermission(ownerAcc, len(permissions)))
+	permissions, err = a.withOwnerPermission(ownerAcc, permissions, hasOwner)
+	if err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidPermission, err.Error())
+		return transaction.Transaction_ParameterInvalid, err
+	}
+
+	// Check the non-ed25519 keys before anything changes
+	keyPlan, err := a.planUpdatePermissionKeys(ownerAcc, tc)
+	if err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidPermissionSigs, err.Error())
+		return transaction.Transaction_ParameterInvalid, err
 	}
 
 	// Update account permissions
 	ownerAcc.SetPermissions(permissions)
+
+	if err := keyPlan.apply(ownerAcc); err != nil {
+		return transaction.Transaction_SaveAccountError, err
+	}
 
 	if err := a.accountsCacher.UpdateUser(ownerAcc); err != nil {
 		return transaction.Transaction_SaveAccountError, err

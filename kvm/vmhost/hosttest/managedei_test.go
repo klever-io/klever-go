@@ -12,6 +12,7 @@ import (
 	"time"
 
 	blockchainConfig "github.com/klever-io/klever-go/config"
+	"github.com/klever-io/klever-go/crypto/signing/keyid"
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/kapps"
@@ -1673,6 +1674,26 @@ func TestManagedei_ManagedAccHasPerm_Helper_Func_ValidatePerm(t *testing.T) {
 		)
 		assert.Equal(t, tv.expected, result, tv.name)
 	}
+}
+
+// KLC-2928: accHasPerm never matches a post-quantum signer. Its address is a key id, and a key id
+// that decodes as an ed25519 point is also an address someone could transact from.
+func TestManagedei_ValidatePerm_MatchesOnlyEd25519Signers(t *testing.T) {
+	keyID := bytes.Repeat([]byte{7}, 32)
+	owner := func(algorithm uint32) []*state.Permission {
+		return []*state.Permission{{
+			Type: state.Permission_Owner, Threshold: 1,
+			Signers: []*state.Key{{Address: keyID, Weight: 1, Algorithm: algorithm}},
+		}}
+	}
+	ops := opsValue(transaction.TXContract_TransferContractType)
+
+	account := state.NewEmptyUserAccount()
+	account.SetPermissions(owner(uint32(keyid.MLDSA44)))
+	assert.Equal(t, int32(0), vmhooks.ValidatePerm(account, keyID, ops), "an ML-DSA-44 key id")
+
+	account.SetPermissions(owner(uint32(keyid.Ed25519)))
+	assert.Equal(t, int32(1), vmhooks.ValidatePerm(account, keyID, ops), "the same bytes as an ed25519 signer")
 }
 
 // A key or signature buffer longer than its scheme's size must never verify. Checking only a prefix

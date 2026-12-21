@@ -115,7 +115,18 @@ func (txProc *TxProcessorExportTest) GetEconomicsFee() process.EconomicsDataHand
 }
 
 func (txProc *TxProcessorExportTest) ValidatePermissionOperation(tx *transaction.Transaction, permission *state.Permission, txHash []byte) ([][]byte, error) {
-	return txProc.validatePermission(tx, permission, txHash)
+	return txProc.validatePermission(tx, nil, permission, txHash)
+}
+
+// ValidateSenderPermission validates a permission of the sender, whose data trie holds its
+// non-ed25519 public keys
+func (txProc *TxProcessorExportTest) ValidateSenderPermission(
+	tx *transaction.Transaction,
+	sender state.UserAccountHandler,
+	permission *state.Permission,
+	txHash []byte,
+) ([][]byte, error) {
+	return txProc.validatePermission(tx, sender, permission, txHash)
 }
 
 func (txProc *TxProcessorExportTest) SingleSigner() crypto.SingleSigner {

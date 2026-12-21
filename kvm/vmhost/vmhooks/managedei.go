@@ -9,6 +9,7 @@ import (
 
 	"github.com/klever-io/klever-go/core/process"
 	"github.com/klever-io/klever-go/core/process/kda/kdautils"
+	"github.com/klever-io/klever-go/crypto/signing/keyid"
 	"github.com/klever-io/klever-go/tools/check"
 
 	"github.com/klever-io/klever-go/data/state"
@@ -1583,12 +1584,17 @@ func ManagedAccHasPermWithHost(
 	return ValidatePerm(acc, tgtAddBytes, uint64(ops))
 }
 
+// ValidatePerm returns 1 when tgtAddBytes is an ed25519 signer of one of acc's permissions that
+// alone meets its threshold and grants ops. A signer of another algorithm is never matched: its
+// address is a key id, and a key id that decodes as an ed25519 point is also an address someone
+// could transact from (KLC-2928). Before PQSignaturesV1 every signer is ed25519.
 func ValidatePerm(acc state.UserAccountHandler, tgtAddBytes []byte, ops uint64) int32 {
 	perms := acc.GetPermissions()
 
 	for _, perm := range perms {
 		for _, signer := range perm.Signers {
-			if !bytes.Equal(signer.GetAddress(), tgtAddBytes) ||
+			if keyid.Algorithm(signer.GetAlgorithm()) != keyid.Ed25519 ||
+				!bytes.Equal(signer.GetAddress(), tgtAddBytes) ||
 				signer.GetWeight() < perm.GetThreshold() {
 				continue
 			}

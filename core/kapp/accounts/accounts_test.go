@@ -24,6 +24,7 @@ import (
 	"github.com/klever-io/klever-go/core/process/kda/kdautils"
 	txProcess "github.com/klever-io/klever-go/core/process/transaction"
 	cryptoMock "github.com/klever-io/klever-go/crypto/mock"
+	"github.com/klever-io/klever-go/crypto/signing/keyid"
 	"github.com/klever-io/klever-go/data/block"
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/data/transaction"
@@ -5373,6 +5374,17 @@ func TestAuthorizerCanUpdatePermission(t *testing.T) {
 			},
 		}
 		assert.True(t, authorizerCanUpdatePermission(permissions, []byte("recipient")))
+	})
+
+	// KLC-2928: a post-quantum signer's address is a key id, never an address that can act
+	t.Run("NotAnMLDSASignerKeyID", func(t *testing.T) {
+		permissions := []*state.Permission{
+			{
+				Signers:   []*state.Key{{Address: []byte("recipient"), Weight: 1, Algorithm: uint32(keyid.MLDSA44)}},
+				Threshold: 1,
+			},
+		}
+		assert.False(t, authorizerCanUpdatePermission(permissions, []byte("recipient")))
 	})
 }
 

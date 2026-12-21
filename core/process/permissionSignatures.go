@@ -62,6 +62,11 @@ func VerifyPermissionSignatures(
 	for _, signature := range signatures {
 		match := false
 		for _, signer := range permission.Signers {
+			// signerKeys holds ed25519 keys only, keyed by address: a signer of another
+			// algorithm that shared an address would otherwise be credited for them
+			if keyid.Algorithm(signer.Algorithm) != keyid.Ed25519 {
+				continue
+			}
 			publicKey, ok := signerKeys[string(signer.Address)]
 			if !ok {
 				continue

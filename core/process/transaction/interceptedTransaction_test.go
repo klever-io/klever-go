@@ -1412,7 +1412,7 @@ func TestInterceptedTransaction_SignatureEnvelopeUnderPQSignaturesV1(t *testing.
 		{name: "same key id twice", envelope: []*dataTransaction.TxSignature{ed25519EnvelopeEntry(keyA), ed25519EnvelopeEntry(keyA)}, want: common.ErrDupSignature},
 		{name: "more entries than signers", envelope: tooMany, want: common.ErrExceedsMaxSignatures},
 		{name: "algorithm not enabled", envelope: []*dataTransaction.TxSignature{{
-			Algorithm: dataTransaction.SignatureAlgorithm_SigMLDSA44, KeyId: keyA, Signature: make([]byte, 2420),
+			Algorithm: dataTransaction.SignatureAlgorithm_SigMLDSA65, KeyId: keyA, Signature: make([]byte, 3309),
 		}}, want: process.ErrSignatureAlgorithmNotEnabled},
 		{name: "wrong signature size", envelope: []*dataTransaction.TxSignature{{KeyId: keyA, Signature: make([]byte, 63)}}, want: common.ErrInvalidSignatureLength},
 		{name: "public key revealed", envelope: []*dataTransaction.TxSignature{{KeyId: keyA, Signature: make([]byte, 64), PublicKey: keyA}}, want: process.ErrEnvelopePublicKeyNotAccepted},
