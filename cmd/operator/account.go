@@ -11,6 +11,7 @@ import (
 	"github.com/klever-io/klever-go/crypto/signing/ed25519"
 	"github.com/klever-io/klever-go/network/api/models"
 	"github.com/klever-io/klever-go/tools"
+	"github.com/klever-io/klever-go/tools/check"
 	"github.com/spf13/cobra"
 )
 
@@ -25,6 +26,9 @@ func subAccount() []*cobra.Command {
 		Use:     "create",
 		Aliases: []string{"new"},
 		Short:   "create new wallet pem file",
+		Annotations: map[string]string{
+			skipKeyLoadAnnotation: skipKeyLoadAlways,
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			pwd, err := utils.GetPassphraseWithConfirm(pwd, pwdFilePath)
 			if err != nil {
@@ -43,6 +47,9 @@ func subAccount() []*cobra.Command {
 		Aliases: []string{"sk"},
 		Args:    cobra.ExactArgs(1),
 		Short:   "import-sk creates pem file from hex encoded secret key",
+		Annotations: map[string]string{
+			skipKeyLoadAnnotation: skipKeyLoadAlways,
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			pwd, err := utils.GetPassphraseWithConfirm(pwd, pwdFilePath)
 			if err != nil {
@@ -72,7 +79,7 @@ func subAccount() []*cobra.Command {
 		Args:    cobra.NoArgs,
 		Short:   "export-sk print hex encoded private key from pem file",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			sk, err := privateKey.ToByteArray()
+			sk, err := loadedSecretKey()
 			if err != nil {
 				return err
 			}
@@ -90,6 +97,9 @@ func subAccount() []*cobra.Command {
 	}
 
 	cmdBalance := &cobra.Command{
+		Annotations: map[string]string{
+			skipKeyLoadAnnotation: skipKeyLoadWithAddress,
+		},
 		Use:     "balance <address>",
 		Aliases: []string{"b"},
 		Short:   "returns wallet balance",
@@ -112,6 +122,9 @@ func subAccount() []*cobra.Command {
 	}
 
 	cmdInfo := &cobra.Command{
+		Annotations: map[string]string{
+			skipKeyLoadAnnotation: skipKeyLoadWithAddress,
+		},
 		Use:     "info <address>",
 		Aliases: []string{"i"},
 		Short:   "returns account details",
@@ -405,4 +418,14 @@ func init() {
 	}
 	cmdAccount.AddCommand(subAccount()...)
 	rootCmd.AddCommand(cmdAccount)
+}
+
+// loadedSecretKey returns the bytes of the key the command loaded. The default key file is
+// allowed to be absent, which leaves no key.
+func loadedSecretKey() ([]byte, error) {
+	if check.IfNil(privateKey) {
+		return nil, fmt.Errorf("no key loaded from %s", walletPemFile)
+	}
+
+	return privateKey.ToByteArray()
 }

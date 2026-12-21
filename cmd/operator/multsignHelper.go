@@ -355,6 +355,9 @@ func init() {
 	}
 
 	cmdBroadcast := &cobra.Command{
+		Annotations: map[string]string{
+			skipKeyLoadAnnotation: skipKeyLoadAlways,
+		},
 		Use:   "broadcast [Transaction]",
 		Args:  cobra.ExactArgs(1),
 		Short: "broadcast a transaction",
@@ -373,6 +376,9 @@ func init() {
 	}
 
 	cmdForceBroadcast := &cobra.Command{
+		Annotations: map[string]string{
+			skipKeyLoadAnnotation: skipKeyLoadAlways,
+		},
 		Use:   "fb [Address/TXHASH]",
 		Args:  cobra.ExactArgs(1),
 		Short: "",

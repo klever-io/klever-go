@@ -184,6 +184,9 @@ func subSC() []*cobra.Command {
 	}
 
 	cmdRunScenarios := &cobra.Command{
+		Annotations: map[string]string{
+			skipKeyLoadAnnotation: skipKeyLoadAlways,
+		},
 		Use:     "run-scenarios",
 		Aliases: []string{"rs"},
 		Short:   "run smart contract scenarios: PathToScenarios",
@@ -254,6 +257,9 @@ func subSC() []*cobra.Command {
 	cmdRunScenarios.Flags().BoolVar(&traceGas, "traceGas", false, "force gas trace")
 
 	cmdParseScOutput := &cobra.Command{
+		Annotations: map[string]string{
+			skipKeyLoadAnnotation: skipKeyLoadAlways,
+		},
 		Use:     "parse-output [hex | query] [endpoint/view]",
 		Aliases: []string{"scpo"},
 		Short:   "parse smart contract hex/query output",

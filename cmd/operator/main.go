@@ -66,6 +66,31 @@ const (
 	NONCE_CHECK_PENDING       = "pending"
 )
 
+// skipKeyLoadAnnotation marks the commands that never read the loaded key, the address it
+// gives or the multi-sign keys, and so must run whatever state the key file is in: commands
+// that write a key file, and commands that only query, convert or relay data that is
+// already signed. Every other command stops when its key file cannot be loaded.
+const (
+	skipKeyLoadAnnotation = "skipKeyLoad"
+	// skipKeyLoadAlways: the command never uses the key
+	skipKeyLoadAlways = "always"
+	// skipKeyLoadWithAddress: the command uses the key's address only when none is given
+	// as an argument
+	skipKeyLoadWithAddress = "withAddress"
+)
+
+// skipsKeyLoad tells whether this run of cmd goes ahead without loading the key file
+func skipsKeyLoad(cmd *cobra.Command, args []string) bool {
+	switch cmd.Annotations[skipKeyLoadAnnotation] {
+	case skipKeyLoadAlways:
+		return true
+	case skipKeyLoadWithAddress:
+		return len(args) > 0
+	default:
+		return false
+	}
+}
+
 var allowDisabledLogsCommand = []string{
 	"convert-address",
 	"parse-output",
@@ -109,7 +134,7 @@ var rootCmd = &cobra.Command{
 			log.SetLevel(logger.LogNone)
 		}
 
-		if cmd.Short == "create new wallet pem file" {
+		if skipsKeyLoad(cmd, args) {
 			return nil
 		}
 
@@ -154,9 +179,17 @@ var rootCmd = &cobra.Command{
 
 		if len(multiSign) > 0 {
 			for _, signKey := range multiSign {
-				skPK, _, _, err := utils.LoadKey(signKey, 0, walletPubKeyConverter, pwd, pwdFilePath)
+				if len(signKey) == 0 {
+					return fmt.Errorf("multi-sign key file path is empty")
+				}
+
+				skPK, _, addr, err := utils.LoadKey(signKey, 0, walletPubKeyConverter, pwd, pwdFilePath)
 				if err != nil {
 					return err
+				}
+				// LoadKey reports an absent file as no key and no error
+				if len(addr) == 0 {
+					return fmt.Errorf("multi-sign key file %s not found", signKey)
 				}
 
 				suite := ed25519.NewEd25519()
@@ -223,6 +256,9 @@ func main() {
 	}
 
 	rootCmd.AddCommand(&cobra.Command{
+		Annotations: map[string]string{
+			skipKeyLoadAnnotation: skipKeyLoadAlways,
+		},
 		Use:   "version",
 		Short: "Show version",
 		RunE: func(cmd *cobra.Command, args []string) error {

@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/fatih/color"
 	logger "github.com/klever-io/klever-go-logger"
@@ -66,6 +65,9 @@ var (
 )
 
 var appVersion = core.UnVersionedAppString
+
+// backupFileIfExists is a variable only so that a test can make the backup fail
+var backupFileIfExists = tools.BackupFileIfExists
 
 // rootCmd represents the base command when called without any subcommands
 var rootCmd = &cobra.Command{
@@ -351,10 +353,16 @@ func generateFile(index int, numKeys int, noSplit bool, baseFilenameTemplate str
 		return nil, err
 	}
 
-	filename := filepath.Join(folder, baseFilenameTemplate)
-	backupFileIfExists(filename)
+	filenameTemplate := filepath.Join(folder, baseFilenameTemplate)
 	//replace the %s with empty string
-	filename = fmt.Sprintf(filename, "")
+	filename := fmt.Sprintf(filenameTemplate, "")
+	err = backupFileIfExists(filename, func(suffix string) string {
+		return fmt.Sprintf(filenameTemplate, suffix)
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	err = os.Remove(filename)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
@@ -382,15 +390,4 @@ func generateFolder(index int, numKeys int, noSplit bool) (string, error) {
 	}
 
 	return absPath, nil
-}
-
-func backupFileIfExists(filenameTemplate string) {
-	existingFilename := fmt.Sprintf(filenameTemplate, "")
-	if _, err := os.Stat(existingFilename); err != nil {
-		if os.IsNotExist(err) {
-			return
-		}
-	}
-	//if we reached here the file probably exists, make a timestamped backup
-	_ = os.Rename(existingFilename, fmt.Sprintf(filenameTemplate, fmt.Sprintf("_%d", time.Now().Unix())))
 }
