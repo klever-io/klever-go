@@ -1164,10 +1164,12 @@ func (mp *metaProcessor) applyHeader(blk *block.Block) error {
 		return process.ErrNilBlockHeader
 	}
 
-	var err error
-
 	blk.Header.Epoch = mp.epochStartTrigger.Epoch()
-	blk.Header.TrieRoot = mp.getRootHashAccount()
+	trieRoot, err := mp.getRootHashAccount()
+	if err != nil {
+		return fmt.Errorf("applyHeader: accounts trie root hash: %w", err)
+	}
+	blk.Header.TrieRoot = trieRoot
 	blk.Header.TxCount = uint32(len(blk.TxHashes)) // #nosec G115
 	blk.Header.TxFees = mp.feeHandler.GetAccumulatedTxFees()
 	blk.Header.TxBurnedFees = mp.feeHandler.GetAccumulatedTxFees() - mp.validatorStatisticsProcessor.LeaderRewards(blk.GetTxFees())
@@ -1197,7 +1199,11 @@ func (mp *metaProcessor) applyHeader(blk *block.Block) error {
 	if err != nil {
 		return err
 	}
-	blk.Header.KAppsTrieRoot = mp.getRootHashKApp()
+	kAppsTrieRoot, err := mp.getRootHashKApp()
+	if err != nil {
+		return fmt.Errorf("applyHeader: kapps trie root hash: %w", err)
+	}
+	blk.Header.KAppsTrieRoot = kAppsTrieRoot
 
 	marshalizedBody, err := mp.marshalizer.Marshal(blk)
 	if err != nil {

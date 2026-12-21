@@ -338,43 +338,35 @@ func (bp *baseProcessor) validateTxRootHash(headerHandler data.HeaderHandler) er
 // verifyStateRootAccount verifies the state root hash given as parameter against the
 // Merkle trie root hash stored for accounts and returns if equal or not
 func (bp *baseProcessor) verifyStateRootAccount(rootHash []byte) bool {
-	trieRootHash, err := bp.accountsDB[state.UserAccountsState].RootHash()
-	if err != nil {
-		log.Debug("verify account.RootHash", "error", err.Error())
-	}
-
-	return bytes.Equal(trieRootHash, rootHash)
+	return bp.verifyStateRoot(state.UserAccountsState, "accounts", rootHash)
 }
 
 // getRootHashAccount returns the accounts merkle tree root hash
-func (bp *baseProcessor) getRootHashAccount() []byte {
-	rootHash, err := bp.accountsDB[state.UserAccountsState].RootHash()
-	if err != nil {
-		log.Trace("get account.RootHash", "error", err.Error())
-	}
-
-	return rootHash
+func (bp *baseProcessor) getRootHashAccount() ([]byte, error) {
+	return bp.accountsDB[state.UserAccountsState].RootHash()
 }
 
 // verifyStateRootKApp verifies the state root hash given as parameter against the
 // Merkle trie root hash stored for kapps and returns if equal or not
 func (bp *baseProcessor) verifyStateRootKApp(rootHash []byte) bool {
-	trieRootHash, err := bp.accountsDB[state.KAppAccountsState].RootHash()
+	return bp.verifyStateRoot(state.KAppAccountsState, "kapps", rootHash)
+}
+
+// getRootHashKApp returns the kapps merkle tree root hash
+func (bp *baseProcessor) getRootHashKApp() ([]byte, error) {
+	return bp.accountsDB[state.KAppAccountsState].RootHash()
+}
+
+// verifyStateRoot fails closed: a trie whose root cannot be computed matches no
+// header root, so a nil or empty root in the header is not accepted unchecked
+func (bp *baseProcessor) verifyStateRoot(id state.AccountsDbIdentifier, trieName string, rootHash []byte) bool {
+	trieRootHash, err := bp.accountsDB[id].RootHash()
 	if err != nil {
-		log.Debug("verify kapps.RootHash", "error", err.Error())
+		log.Warn("verifyStateRoot: cannot compute the trie root hash", "trie", trieName, "error", err.Error())
+		return false
 	}
 
 	return bytes.Equal(trieRootHash, rootHash)
-}
-
-// getRootHashKApp returns the accounts merkle tree root hash
-func (bp *baseProcessor) getRootHashKApp() []byte {
-	rootHash, err := bp.accountsDB[state.KAppAccountsState].RootHash()
-	if err != nil {
-		log.Trace("get account.RootHash", "error", err.Error())
-	}
-
-	return rootHash
 }
 
 func displayHeader(headerHandler data.HeaderHandler, headerHash []byte) []*display.LineData {
