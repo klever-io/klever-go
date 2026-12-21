@@ -616,3 +616,65 @@ func TestUpdatePermission_ReportsADataTrieWriteError(t *testing.T) {
 	assert.ErrorIs(t, err, errSaveFailed)
 	assert.Equal(t, transaction.Transaction_SaveAccountError, code)
 }
+
+func TestUpdatePermission_AnAccountWithPostQuantumKeysMustListItsOwner(t *testing.T) {
+	t.Parallel()
+
+	key := newPQKey(t, 1)
+	contract := bytes.Repeat([]byte{0x0c}, 32)
+	hybridOwner := update(ownerPermission(1, ed25519Signer(0x0a), &transaction.AccKey{Address: contract, Weight: 1}, key.withProof(1)))
+	keyInAUserPermission := update(ownerPermission(1, ed25519Signer(0x0a)), userPermission(key.withProof(1)))
+	cases := map[string]struct {
+		registered *transaction.UpdateAccountPermissionContract
+		authorizer []byte
+		update     *transaction.UpdateAccountPermissionContract
+	}{
+		"only a user permission":            {hybridOwner, pqOwnerAddress, update(userPermission(ed25519Signer(0x0b)))},
+		"a user permission keeps the key":   {hybridOwner, pqOwnerAddress, update(userPermission(key.byID(1)))},
+		"a contract updating the account":   {hybridOwner, contract, update(userPermission(ed25519Signer(0x0b)))},
+		"the key only in a user permission": {keyInAUserPermission, pqOwnerAddress, update(userPermission(ed25519Signer(0x0b)))},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			acc := newPQAccount()
+			accKapp := newPQAccountsKapp(t, acc, true)
+			_, err := accKapp.UpdatePermission(pqOwnerAddress, pqOwnerAddress, c.registered)
+			require.NoError(t, err)
+
+			code, err := accKapp.UpdatePermission(c.authorizer, pqOwnerAddress, c.update)
+			require.ErrorIs(t, err, ErrOwnerPermissionRequired)
+			assert.EqualError(t, err, "owner permission required: the account stores post-quantum keys")
+			assert.Equal(t, transaction.Transaction_ParameterInvalid, code)
+			assert.Equal(t, 1, acc.setPermsCalls, "permissions untouched")
+			assert.Equal(t, key.publicKey, acc.storedKey(key.id))
+		})
+	}
+}
+
+func TestUpdatePermission_WithoutStoredKeysOrBeforeTheFork_TheOwnerDefaultsAsBefore(t *testing.T) {
+	t.Parallel()
+
+	key := newPQKey(t, 1)
+	cases := map[string]struct {
+		current []*state.Permission
+		pqFork  bool
+	}{
+		"no stored key":   {nil, true},
+		"before the fork": {[]*state.Permission{{Type: state.Permission_Owner, Threshold: 1, Signers: []*state.Key{{Address: key.id, Weight: 1, Algorithm: uint32(keyid.MLDSA44)}}}}, false},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			acc := newPQAccount()
+			acc.permissions = c.current
+			code, err := newPQAccountsKapp(t, acc, c.pqFork).UpdatePermission(pqOwnerAddress, pqOwnerAddress,
+				update(userPermission(ed25519Signer(0x0b))))
+			require.NoError(t, err)
+			require.Equal(t, transaction.Transaction_Ok, code)
+			require.Len(t, acc.permissions, 2)
+			assert.Equal(t, state.Permission_Owner, acc.permissions[1].Type)
+			assert.Equal(t, []*state.Key{{Address: pqOwnerAddress, Weight: 1}}, acc.permissions[1].Signers)
+		})
+	}
+}

@@ -37,7 +37,20 @@ var (
 	ErrPermissionKeysTooLarge = errors.New("stored permission keys too large")
 	// ErrInvalidSignerProof signals carried key bytes whose proof of possession doesn't verify
 	ErrInvalidSignerProof = errors.New("invalid signer proof of possession")
+	// ErrOwnerPermissionRequired signals an update without an Owner on an account that stores non-ed25519 keys
+	ErrOwnerPermissionRequired = errors.New("owner permission required: the account stores post-quantum keys")
 )
+
+// checkOwnerListed refuses, from PQSignaturesV1, an update that lists no Owner on an account that
+// stores non-ed25519 keys. Such an update would get the default Owner, the account's own ed25519
+// key alone, and drop every key it doesn't list: post-quantum protection would end without the
+// update ever saying so. To drop the keys, an update lists the Owner it wants.
+func (a *accountsKapp) checkOwnerListed(current []*state.Permission, hasOwner bool) error {
+	if hasOwner || !a.forkController.PQSignaturesV1() || len(storedPermissionKeys(current)) == 0 {
+		return nil
+	}
+	return ErrOwnerPermissionRequired
+}
 
 // signerAlgorithm is a signer's registry id. The wire enum is an int32; a negative value
 // becomes an id far outside the registry (never 0, ed25519), so it is refused as unknown.

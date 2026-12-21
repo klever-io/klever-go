@@ -2218,6 +2218,18 @@ func (a *accountsKapp) createDefaultOwnerPermission(ownerAcc state.UserAccountHa
 	}
 }
 
+// withOwnerPermission returns the update's permissions with an Owner. One the update doesn't list
+// is added at the end as the default, the account's own key, unless checkOwnerListed refuses it.
+func (a *accountsKapp) withOwnerPermission(ownerAcc state.UserAccountHandler, permissions []*state.Permission, hasOwner bool) ([]*state.Permission, error) {
+	if err := a.checkOwnerListed(ownerAcc.GetPermissions(), hasOwner); err != nil {
+		return nil, err
+	}
+	if !hasOwner {
+		permissions = append(permissions, a.createDefaultOwnerPermission(ownerAcc, len(permissions)))
+	}
+	return permissions, nil
+}
+
 // authorizerCanUpdatePermission reports whether authorizer is an ed25519 signer that alone may
 // update the permissions. It only runs when authorizer differs from the target account, which is
 // a contract calling kleverUpdateAccountPermission. A transaction's own signers are checked with
@@ -2284,10 +2296,10 @@ func (a *accountsKapp) UpdatePermission(authorizer []byte, target []byte, tc *tr
 		permissions = append(permissions, permission)
 	}
 
-	// Add default owner permission if none provided
-	// Owner permission is required and added to the end of the list
-	if !hasOwner {
-		permissions = append(permissions, a.createDefaultOwnerPermission(ownerAcc, len(permissions)))
+	permissions, err = a.withOwnerPermission(ownerAcc, permissions, hasOwner)
+	if err != nil {
+		ctx.Receipts().AddError(ctx.ContractID(), common.ErrFieldInvalidPermission, err.Error())
+		return transaction.Transaction_ParameterInvalid, err
 	}
 
 	// Check the non-ed25519 keys before anything changes

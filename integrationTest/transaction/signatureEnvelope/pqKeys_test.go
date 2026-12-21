@@ -294,6 +294,30 @@ func TestPQKeys_AKeyDroppedEarlierInTheBlockNoLongerSigns(t *testing.T) {
 	}
 }
 
+// KLC-2925: an update that lists no Owner would reset it to the account's own ed25519 key and drop
+// every post-quantum key, so on an account that stores one it fails and changes nothing
+func TestPQKeys_AnUpdateWithoutAnOwnerKeepsTheKey(t *testing.T) {
+	nodes, wallets := setupNodes(t)
+	key := newMLDSAKey(t, 1)
+	c := newChain()
+
+	register, _ := updatePermissionTx(t, nodes[0], wallets[0], ownerPermission(1, walletSigner(wallets[0]), key.withProof(1)))
+	nodes = proposeOneBlock(t, nodes, c, register)
+
+	userOnly, _ := updatePermissionTx(t, nodes[0], wallets[0],
+		&transaction.AccPermission{Type: transaction.AccPermission_User, Threshold: 1, Signers: []*transaction.AccKey{walletSigner(wallets[0])}})
+	nodes = proposeOneBlock(t, nodes, c, userOnly)
+
+	for _, n := range nodes {
+		require.Equal(t, uint64(2), nonce(n, wallets[0]), "the failed update is in the block")
+		require.NotEmpty(t, storedPQKey(t, n, wallets[0].Address, key.id))
+		permission, _, err := integrationTest.GetUserAccount(n, wallets[0].Address).GetPermission(0)
+		require.NoError(t, err)
+		require.Equal(t, "Owner", permission.Type.String())
+		require.Len(t, permission.Signers, 2, "the hybrid owner, unchanged")
+	}
+}
+
 // hashOf is the hash a transaction's signers sign
 func hashOf(t *testing.T, node *processorNode.ProcessorNode, tx *transaction.Transaction) []byte {
 	t.Helper()
