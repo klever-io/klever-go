@@ -126,8 +126,8 @@ func headEpoch(node *processorNode.ProcessorNode) uint32 {
 // slotsPerEpoch is the processor nodes' epoch length
 const slotsPerEpoch = 6
 
-// nextEpoch commits empty blocks until the chain is in the next epoch, and returns it
-func (l *lifecycle) nextEpoch() uint32 {
+// nextEpoch commits empty blocks until the chain is in the next epoch
+func (l *lifecycle) nextEpoch() {
 	l.t.Helper()
 	next := l.epoch() + 1
 	var err error
@@ -137,7 +137,6 @@ func (l *lifecycle) nextEpoch() uint32 {
 		require.NoError(l.t, err)
 	}
 	require.Equal(l.t, next, l.epoch())
-	return next
 }
 
 // envelopeOnly moves a transaction's signers into field 9
@@ -186,14 +185,12 @@ func TestEnvelope_AnAccountMovesFromEd25519ToMLDSASignersAcrossEpochs(t *testing
 	// hybrid: ed25519 + A, threshold 2
 	register, _ := updatePermissionTx(t, l.nodes[0], l.owner, ownerPermission(2, walletSigner(l.owner), a.withProof(1)))
 	l.commit(register)
-	registered := l.epoch()
 	tx, txHash = l.transfer()
 	l.commit(envelopeOnly(tx, walletEntry(t, l.nodes[0], l.owner, tx), a.sign(t, txHash)))
 	l.refuseBelowThresholdAndMalformed(a)
 
 	// in a later epoch (the refusals above take several blocks): ed25519 and A add B
-	added := l.nextEpoch()
-	require.Greater(t, added, registered)
+	l.nextEpoch()
 	update, _ := updatePermissionTx(t, l.nodes[0], l.owner, ownerPermission(2, walletSigner(l.owner), a.byID(1), b.withProof(1)))
 	l.commit(envelopeOnly(update, walletEntry(t, l.nodes[0], l.owner, update), a.sign(t, hashOf(t, l.nodes[0], update))))
 	tx, txHash = l.transfer()
@@ -205,7 +202,7 @@ func TestEnvelope_AnAccountMovesFromEd25519ToMLDSASignersAcrossEpochs(t *testing
 		process.ErrSurplusSignatures, stateSites)
 
 	// in a later epoch again: ed25519 and B drop A
-	require.Greater(t, l.nextEpoch(), added)
+	l.nextEpoch()
 	update, _ = updatePermissionTx(t, l.nodes[0], l.owner, ownerPermission(2, walletSigner(l.owner), b.byID(1)))
 	l.commit(envelopeOnly(update, walletEntry(t, l.nodes[0], l.owner, update), b.sign(t, hashOf(t, l.nodes[0], update))))
 	for _, n := range l.nodes {
@@ -220,7 +217,7 @@ func TestEnvelope_AnAccountMovesFromEd25519ToMLDSASignersAcrossEpochs(t *testing
 
 	// in a later epoch again: ed25519 and B leave B the only signer, so the account signs with
 	// ML-DSA-44 alone and its ed25519 key no longer signs
-	require.Greater(t, l.nextEpoch(), added)
+	l.nextEpoch()
 	update, _ = updatePermissionTx(t, l.nodes[0], l.owner, ownerPermission(1, b.byID(1)))
 	l.commit(envelopeOnly(update, walletEntry(t, l.nodes[0], l.owner, update), b.sign(t, hashOf(t, l.nodes[0], update))))
 	tx, txHash = l.transfer()

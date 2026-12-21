@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/mldsa"
 	"math"
+	"strconv"
 	"testing"
 
 	"github.com/klever-io/klever-go/core"
@@ -74,6 +75,7 @@ func FuzzCheckSignatureEnvelope(f *testing.F) {
 //   - an envelope is accepted only when every entry is a valid signature of a distinct signer of the
 //     permission, under the algorithm it was registered with, the weights reach the threshold, and
 //     no signer is surplus (the others alone still reach it), with wrapping int64 sums;
+//   - an accepted envelope reports each entry's signer and weight, in order, and their total;
 //   - the fee charged for the permission (process.PQSignerCount) covers every post-quantum signature
 //     an accepted envelope makes the node verify.
 func FuzzVerifyPermissionEnvelope(f *testing.F) {
@@ -101,7 +103,7 @@ func FuzzVerifyPermissionEnvelope(f *testing.F) {
 		permission := pool.permission(threshold, signerSpec)
 		envelope, entries := pool.envelope(envelopeSpec)
 
-		_, weight, err := process.VerifyPermissionEnvelope(keyGen, singleSigner, pool.stored, permission, envelope, fuzzTxHash)
+		signedBy, weight, err := process.VerifyPermissionEnvelope(keyGen, singleSigner, pool.stored, permission, envelope, fuzzTxHash)
 		accepted := err == nil && process.CheckPermissionThreshold(permission, weight) == nil
 
 		require.Equal(t, referenceAccepts(permission, entries), accepted,
@@ -109,6 +111,10 @@ func FuzzVerifyPermissionEnvelope(f *testing.F) {
 		if !accepted {
 			return
 		}
+
+		wantSignedBy, wantWeight := referenceSigners(permission, entries)
+		require.Equal(t, wantSignedBy, signedBy, "the receipt's signers, in the envelope's order")
+		require.Equal(t, wantWeight, weight)
 
 		pqEntries := 0
 		for _, entry := range envelope {
@@ -308,6 +314,19 @@ func referenceWeights(permission *state.Permission, entries []fuzzEntry) ([]int6
 		weights = append(weights, signer.Weight)
 	}
 	return weights, true
+}
+
+// referenceSigners is what the verifier reports for an accepted envelope: each entry's key id and
+// weight, in order, and the total weight
+func referenceSigners(permission *state.Permission, entries []fuzzEntry) ([][]byte, int64) {
+	var signedBy [][]byte
+	var total int64
+	for _, entry := range entries {
+		weight := listedSigner(permission, entry.key).Weight
+		signedBy = append(signedBy, entry.key.id, []byte(strconv.FormatInt(weight, 10)))
+		total += weight
+	}
+	return signedBy, total
 }
 
 // hasSurplus tells whether the threshold is still met without one of several signers

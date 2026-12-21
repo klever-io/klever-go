@@ -58,6 +58,16 @@ jobs:
           go test $short_flag -covermode=atomic -coverprofile="coverage-$SHARD.out" -json $packages > "test-output-$SHARD.json"
           echo $? > "test-exit-$SHARD.txt"
 
+      # KLC-3132: these tests skip under -short, so a pull request runs them here. Without coverage:
+      # the shard's profile already has the package. The test job reads the exit file.
+      - name: Run the signature envelope tests in full
+        if: matrix.shard == 'integration' && github.event_name == 'pull_request'
+        run: |
+          if ! go test -count=1 ./integrationTest/transaction/signatureEnvelope; then
+            echo "::error::the full signature envelope tests failed"
+            echo 1 > test-exit-integration.txt
+          fi
+
       - name: Upload shard results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -126,7 +136,9 @@ jobs:
       fail-fast: false
       matrix:
         # KLC-3132: the signature envelope parser and its permission check.
-        # Their seed corpus also runs in the test shards; this job explores beyond it.
+        # Their seed corpus also runs in the test shards; this job explores beyond it, so on a
+        # pull request it is advisory (see result-check). Commit a failing input, uploaded below,
+        # under the package's testdata/fuzz with its fix.
         include:
           - target: FuzzCheckSignatureEnvelope
             package: ./core/process
@@ -329,7 +341,7 @@ jobs:
           echo "test_status=${{ needs.test.outputs.test_exit_code == '0' && '✅' || '❌' }}" >> $GITHUB_OUTPUT
           echo "race_status=${{ needs.race.result == 'success' && '✅' || '❌' }}" >> "$GITHUB_OUTPUT"
           echo "fuzz_status=${{ needs.fuzz.result == 'success' && '✅' || '❌' }}" >> "$GITHUB_OUTPUT"
-          if [[ "${{ needs.sonarqube.result }}" != "success" || "${{ needs.test.result }}" != "success" || "${{ needs.test.outputs.test_exit_code }}" != "0" || "${{ needs.race.result }}" != "success" || "${{ needs.fuzz.result }}" != "success" || "${{ needs.setup-and-lint.result }}" != "success" ]]; then
+          if [[ "${{ needs.sonarqube.result }}" != "success" || "${{ needs.test.result }}" != "success" || "${{ needs.test.outputs.test_exit_code }}" != "0" || "${{ needs.race.result }}" != "success" || "${{ github.event_name != 'pull_request' && needs.fuzz.result != 'success' }}" == "true" || "${{ needs.setup-and-lint.result }}" != "success" ]]; then
             echo "overall_status=Failure" >> $GITHUB_OUTPUT
             echo "color=#FF0000" >> $GITHUB_OUTPUT
             echo "icon=❌" >> $GITHUB_OUTPUT
@@ -467,11 +479,17 @@ jobs:
           TEST_EXIT_CODE: ${{ needs.test.outputs.test_exit_code }}
           RACE_RESULT: ${{ needs.race.result }}
           FUZZ_RESULT: ${{ needs.fuzz.result }}
+          EVENT_NAME: ${{ github.event_name }}
           # KLC-2968: sonarqube is skipped for fork and Dependabot pull requests, see that job
           NO_SECRETS_PR: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.actor == 'dependabot[bot]') }}
         run: |
           if [[ "$NO_SECRETS_PR" == "true" && "$SONARQUBE_RESULT" == "skipped" ]]; then
             SONARQUBE_RESULT=success
+          fi
+          # KLC-3132: fuzzing explores random inputs, so it can fail a pull request that didn't cause it
+          if [[ "$EVENT_NAME" == "pull_request" && "$FUZZ_RESULT" != "success" ]]; then
+            echo "::warning::fuzz=$FUZZ_RESULT, advisory on pull requests"
+            FUZZ_RESULT=success
           fi
           if [[ "$LINT_RESULT" != "success" || "$SONARQUBE_RESULT" != "success" || "$TEST_RESULT" != "success" || "$TEST_EXIT_CODE" != "0" || "$RACE_RESULT" != "success" || "$FUZZ_RESULT" != "success" ]]; then
             echo "::error::Required jobs did not all pass: lint=$LINT_RESULT, sonarqube=$SONARQUBE_RESULT, test=$TEST_RESULT (exit=$TEST_EXIT_CODE), race=$RACE_RESULT, fuzz=$FUZZ_RESULT."

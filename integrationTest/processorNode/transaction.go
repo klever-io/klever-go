@@ -425,7 +425,9 @@ func (n *ProcessorNode) newAdmissionSites(
 
 // AdmissionVerdicts runs the two admission sites on a transaction separately and returns each
 // one's verdict: the interceptor's checks, which read no state, and the tx validator's, against
-// the committed state. ValidateTransaction stops at the first of them that refuses.
+// the committed state. ValidateTransaction stops at the first of them that refuses. A node runs the
+// validator only on what the interceptor passed, so after an interceptor refusal the validator's
+// verdict shows defense in depth: it sees the transaction without the gas fields set.
 func (n *ProcessorNode) AdmissionVerdicts(tx *transaction.Transaction) (interceptor error, validator error, err error) {
 	txValidator, intTx, err := n.newAdmissionSites(tx, n.WhiteListerVerifiedTxs, n.WhiteListHandler, n.TxSingleSigner)
 	if err != nil {
