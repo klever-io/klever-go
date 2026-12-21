@@ -126,12 +126,13 @@ func getKAppController(t *testing.T, accAdapter state.AccountsAdapter) kapp.KApp
 	return kAppController
 }
 
-func createNode(t *testing.T) (*node.Node, error) {
+// createNode builds a test node; options given here apply after the defaults and replace them
+func createNode(t *testing.T, options ...node.Option) (*node.Node, error) {
 	accAdapter := getAccAdapter(100)
-	return createNodeWithAccountsAdapter(t, accAdapter)
+	return createNodeWithAccountsAdapter(t, accAdapter, options...)
 }
 
-func createNodeWithAccountsAdapter(t *testing.T, accAdapter *mock.AccountsStub) (*node.Node, error) {
+func createNodeWithAccountsAdapter(t *testing.T, accAdapter *mock.AccountsStub, options ...node.Option) (*node.Node, error) {
 	uint64Converter := mock.NewNonceHashConverterMock()
 	storerMock := mock.NewStorerMock("", 0)
 
@@ -159,7 +160,7 @@ func createNodeWithAccountsAdapter(t *testing.T, accAdapter *mock.AccountsStub) 
 
 	kappController := getKAppController(t, accAdapter)
 
-	n, err := node.NewNode(
+	n, err := node.NewNode(append([]node.Option{
 		node.WithDataPool(dataPool),
 		node.WithInternalMarshalizer(getMarshalizer()),
 		node.WithTxSignMarshalizer(getMarshalizer()),
@@ -189,7 +190,7 @@ func createNodeWithAccountsAdapter(t *testing.T, accAdapter *mock.AccountsStub) 
 		node.WithProposalController(proposalController),
 		node.WithKAppController(kappController),
 		node.WithForkController(forkController),
-	)
+	}, options...)...)
 	require.Nil(t, err)
 
 	return n, nil

@@ -28,6 +28,7 @@ type txDatabaseProcessor struct {
 	*commonProcessor
 	hasher         hashing.Hasher
 	marshalizer    marshal.Marshalizer
+	forkGate       ForkGate
 	isInImportMode bool
 }
 
@@ -36,11 +37,15 @@ func newTxDatabaseProcessor(
 	marshalizer marshal.Marshalizer,
 	addressPubkeyConverter core.PubkeyConverter,
 	validatorPubkeyConverter core.PubkeyConverter,
+	forkGate ForkGate,
 	isInImportMode bool,
 ) *txDatabaseProcessor {
 	return &txDatabaseProcessor{
 		hasher:      hasher,
 		marshalizer: marshalizer,
+		forkGate:    forkGate,
+		// builds transaction documents; contracts are decoded by a per-block copy that carries the
+		// fork state at the block's epoch (prepareTransactionsForDatabase), never by this one
 		commonProcessor: &commonProcessor{
 			addressPubkeyConverter:   addressPubkeyConverter,
 			validatorPubkeyConverter: validatorPubkeyConverter,
@@ -69,6 +74,13 @@ func (tdp *txDatabaseProcessor) prepareTransactionsForDatabase(
 		IsNew: false,
 	})
 
+	// the block's transactions are decoded under the fork as it was at the block's own epoch, so a
+	// block re-indexed after the activation still shows what the chain stored for it
+	decoder := &commonProcessor{
+		addressPubkeyConverter:   tdp.addressPubkeyConverter,
+		validatorPubkeyConverter: tdp.validatorPubkeyConverter,
+		pqSigners:                tdp.forkGate.PQSignaturesV1InEpoch(header.GetEpoch()),
+	}
 	txs := getTransactions(txPool)
 	for hash, tx := range txs {
 		txHash := hex.EncodeToString([]byte(hash))
@@ -79,7 +91,7 @@ func (tdp *txDatabaseProcessor) prepareTransactionsForDatabase(
 			BalanceChange: true,
 		})
 
-		err := tdp.DecodeContract(dbTx, tx.Transaction, ad.Accounts, ad.ITO, ad.SC, header.GetTimestamp())
+		err := decoder.DecodeContract(dbTx, tx.Transaction, ad.Accounts, ad.ITO, ad.SC, header.GetTimestamp())
 		if err != nil {
 			return nil, nil, nil, err
 		}

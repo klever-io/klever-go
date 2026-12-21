@@ -213,7 +213,7 @@ func (b *backfiller) ensureMapping(index string) error {
 		return err
 	}
 	if len(missing) > 0 {
-		b.logf("mapping: %s not mapped on %s yet; a real run puts it before writing\n", strings.Join(missing, ", "), index)
+		b.logf("mapping: %s not mapped on %s yet; a real run maps them before writing\n", strings.Join(missing, ", "), index)
 		return nil
 	}
 	b.logf("mapping: up to date on %s\n", index)

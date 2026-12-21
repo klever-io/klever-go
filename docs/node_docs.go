@@ -17,6 +17,7 @@ const docTemplatenode = `{
     "paths": {
         "/address/{address}": {
             "get": {
+                "description": "The account as stored, with byte fields base64 encoded. Each permission signer has an address\nand a weight. When its algorithm is absent or 0 (ed25519), the address is the signer's public key,\nwhich encodes to its klv1 address. For any other algorithm (1 is ML-DSA-44), the address is the\nsigner's 32-byte key id. Don't encode it as a klv1 address: no account has that address.",
                 "produces": [
                     "application/json"
                 ],
@@ -1530,6 +1531,7 @@ const docTemplatenode = `{
         },
         "/transaction/decode": {
             "post": {
+                "description": "The body is the transaction as protobuf JSON, so its byte fields are base64 encoded: the legacy\nsignature (field 2) and the envelope's keyId, signature and publicKey (field 9). The decoded\ntransaction shows them hex encoded. An envelope signer is named as a permission signer is: an\ned25519 signer by its address, any other by algorithm and keyId. At most 10 signatures are\naccepted in either field, as the chain accepts.",
                 "consumes": [
                     "application/json"
                 ],
@@ -2854,6 +2856,18 @@ const docTemplatenode = `{
                 "address": {
                     "type": "string"
                 },
+                "algorithm": {
+                    "description": "Algorithm is the transaction proto's SignatureAlgorithm id: 1 is ML-DSA-44",
+                    "type": "integer"
+                },
+                "algorithmName": {
+                    "description": "AlgorithmName is the proto name without its \"Sig\" prefix, such as \"MLDSA44\"",
+                    "type": "string"
+                },
+                "keyId": {
+                    "description": "KeyID is the signer's 32-byte key id, hex encoded",
+                    "type": "string"
+                },
                 "weight": {
                     "type": "integer"
                 }
@@ -2996,6 +3010,13 @@ const docTemplatenode = `{
                 "resultCode": {
                     "type": "string"
                 },
+                "scAddresses": {
+                    "description": "SCAddresses lists every smart contract that took part in the transaction: the\ncontract it invoked and every contract that emitted an event while it ran, distinct,\nbech32 encoded and sorted. It is derived from the transaction's logs, so a contract\nthat ran without emitting an event is not listed. Nil when nothing qualifies, and\nthen absent from the document.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "searchOrder": {
                     "type": "integer"
                 },
@@ -3008,6 +3029,12 @@ const docTemplatenode = `{
                         "type": "string"
                     }
                 },
+                "signatures": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/data.TxSignature"
+                    }
+                },
                 "status": {
                     "type": "string"
                 },
@@ -3017,6 +3044,35 @@ const docTemplatenode = `{
                 },
                 "version": {
                     "type": "integer"
+                }
+            }
+        },
+        "data.TxSignature": {
+            "type": "object",
+            "properties": {
+                "address": {
+                    "description": "Address is the ed25519 signer's account address; empty for any other algorithm",
+                    "type": "string"
+                },
+                "algorithm": {
+                    "description": "Algorithm is the transaction proto's SignatureAlgorithm id: 1 is ML-DSA-44",
+                    "type": "integer"
+                },
+                "algorithmName": {
+                    "description": "AlgorithmName is the proto name without its \"Sig\" prefix, such as \"MLDSA44\"",
+                    "type": "string"
+                },
+                "keyId": {
+                    "description": "KeyID is the signer's 32-byte key id, hex encoded",
+                    "type": "string"
+                },
+                "publicKey": {
+                    "description": "PublicKey is hex encoded, as sent; absent when the entry carries none",
+                    "type": "string"
+                },
+                "signature": {
+                    "description": "Signature is hex encoded",
+                    "type": "string"
                 }
             }
         },

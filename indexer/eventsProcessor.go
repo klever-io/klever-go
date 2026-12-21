@@ -34,6 +34,7 @@ func NewEventsProcessor(arguments ArgEventsProcessor) (*eventsProcessor, error) 
 			arguments.Marshalizer,
 			arguments.AddressPubkeyConverter,
 			arguments.ValidatorPubkeyConverter,
+			arguments.ForkController,
 			false,
 		),
 		indexer: arguments.Indexer,
@@ -60,6 +61,9 @@ func checkArgEventsProcessor(arguments ArgEventsProcessor) error {
 	}
 	if check.IfNil(arguments.ValidatorPubkeyConverter) {
 		return ErrNilPubkeyConverter
+	}
+	if check.IfNil(arguments.ForkController) {
+		return ErrNilForkGate
 	}
 	return nil
 }

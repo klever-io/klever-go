@@ -314,6 +314,11 @@ func BroadcastTX(c *gin.Context) {
 }
 
 // @Summary decode a given transaction
+// @Description The body is the transaction as protobuf JSON, so its byte fields are base64 encoded: the legacy
+// @Description signature (field 2) and the envelope's keyId, signature and publicKey (field 9). The decoded
+// @Description transaction shows them hex encoded. An envelope signer is named as a permission signer is: an
+// @Description ed25519 signer by its address, any other by algorithm and keyId. At most 10 signatures are
+// @Description accepted in either field, as the chain accepts.
 // @Tags Transaction
 // @Accept  json
 // @Produce  json

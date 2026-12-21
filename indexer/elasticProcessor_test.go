@@ -53,6 +53,7 @@ func newTestElasticSearchDatabase(elasticsearchWriter DatabaseClientHandler, arg
 			arguments.Marshalizer,
 			arguments.AddressPubkeyConverter,
 			arguments.ValidatorPubkeyConverter,
+			arguments.ForkController,
 			arguments.IsInImportDBMode,
 		),
 		elasticClient: elasticsearchWriter,
@@ -87,6 +88,7 @@ func createMockElasticProcessorArgs() ArgElasticProcessor {
 			},
 		},
 		ValidatorPubkeyConverter: mock.NewPubkeyConverterMock(32),
+		ForkController:           &mock.ForkControllerStub{PQSignaturesV1Value: true},
 		Hasher:                   &mock.HasherMock{},
 		Marshalizer:              &mock.MarshalizerMock{},
 		DBClient:                 &imock.DatabaseWriterStub{},
@@ -110,6 +112,18 @@ func TestNewElasticProcessorWithKibana(t *testing.T) {
 	elasticProc, err := NewElasticProcessor(args)
 	require.NoError(t, err)
 	require.NotNil(t, elasticProc)
+}
+
+// The indexer shows an UpdateAccountPermission's signers by the fork at each block's epoch, so it
+// can't run without the gate that answers it (KLC-3131)
+func TestNewElasticProcessor_NilForkGate(t *testing.T) {
+	t.Parallel()
+
+	args := createMockElasticProcessorArgs()
+	args.ForkController = nil
+
+	_, err := NewElasticProcessor(args)
+	require.ErrorIs(t, err, ErrNilForkGate)
 }
 
 func TestElasticProcessor_RemoveHeader(t *testing.T) {
@@ -265,6 +279,7 @@ func TestUpdateTransaction(t *testing.T) {
 		AddressPubkeyConverter:   mock.NewPubkeyConverterMock(32),
 		AccountsDB:               &mock.AccountsStub{},
 		ValidatorPubkeyConverter: mock.NewPubkeyConverterMock(96),
+		ForkController:           &mock.ForkControllerStub{PQSignaturesV1Value: true},
 		EnabledIndexes: map[string]struct{}{
 			"transactions": {},
 		},
@@ -343,6 +358,7 @@ func TestDoBulkRequestLimit(t *testing.T) {
 		Hasher:                   &mock.HasherMock{},
 		AddressPubkeyConverter:   &mock.PubkeyConverterMock{},
 		ValidatorPubkeyConverter: &mock.PubkeyConverterMock{},
+		ForkController:           &mock.ForkControllerStub{PQSignaturesV1Value: true},
 		IndexTemplates:           indexTemplates,
 		IndexPolicies:            indexPolicies,
 		AccountsDB:               &mock.AccountsStub{},

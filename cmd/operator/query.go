@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"os"
 	"strings"
 
 	"github.com/klever-io/klever-go/cmd/operator/utils"
+	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/core/process/kda/kdautils"
 	"github.com/klever-io/klever-go/data/api"
 	"github.com/klever-io/klever-go/data/block"
@@ -194,7 +196,14 @@ func getTXByID(hash string) error {
 		return err
 	}
 
-	return formatAndDumpTX(tx, hash, blockResult)
+	// a pending transaction is not in a block yet: it is processed under the fork as it is now
+	var epoch *uint32
+	if tx.Status != api.TRANSACTION_STATUS_PENDING {
+		blockEpoch := blockResult.GetEpoch()
+		epoch = &blockEpoch
+	}
+
+	return formatAndDumpTX(tx, hash, blockResult, epoch)
 }
 
 func fetchBlockByNonce(nonce uint64) (*api.Block, error) {
@@ -239,11 +248,70 @@ func formatAndDumpRawTX(tx *transaction.Transaction) error {
 		Hash:         "",
 		Status:       "",
 		Transactions: nil,
-	})
+	}, nil)
 }
 
-func formatAndDumpTX(tx *api.Transaction, hash string, block *api.Block) error {
-	cp, err := indexer.NewCommonProcessor(walletPubKeyConverter, validatorPubKeyConverter)
+// pqSignersAt asks the node whether PQSignaturesV1 applies at an epoch; a nil epoch is the epoch
+// the node is at now, for a transaction that is not in a block yet. Before the fork the chain
+// stores every permission signer as ed25519, and the transaction is shown that way (KLC-3131).
+// A node that doesn't schedule the fork, such as one built before it, or that can't answer, is
+// taken as before it: every live chain is, until the fork is scheduled.
+func pqSignersAt(epoch *uint32) bool {
+	enableEpochs := struct {
+		Data struct {
+			Config struct {
+				EnableEpochs struct {
+					// a pointer, so a node that doesn't know the fork is told apart from activation at 0
+					PQSignaturesV1 *uint32
+				}
+			} `json:"config"`
+		} `json:"data"`
+	}{}
+	if err := utils.GetURL(fmt.Sprintf("%s/node/enable-epochs", nodeAPI), &enableEpochs); err != nil {
+		fmt.Fprintf(os.Stderr, "%s: could not read the node's enable epochs: %v\n", beforeTheFork, err)
+		return false
+	}
+	activation := enableEpochs.Data.Config.EnableEpochs.PQSignaturesV1
+	if activation == nil {
+		fmt.Fprintf(os.Stderr, "%s: the node doesn't schedule PQSignaturesV1\n", beforeTheFork)
+		return false
+	}
+
+	if epoch == nil {
+		current, ok := currentEpoch()
+		if !ok {
+			return false
+		}
+		epoch = &current
+	}
+
+	return *epoch >= *activation
+}
+
+// beforeTheFork starts the warning printed when the operator can't tell the fork state
+const beforeTheFork = "signers are shown as before PQSignaturesV1"
+
+// currentEpoch is the epoch the node reports it is at
+func currentEpoch() (uint32, bool) {
+	status := struct {
+		Data struct {
+			Metrics map[string]any `json:"metrics"`
+		} `json:"data"`
+	}{}
+	if err := utils.GetURL(fmt.Sprintf("%s/node/status", nodeAPI), &status); err != nil {
+		fmt.Fprintf(os.Stderr, "%s: could not read the node's epoch: %v\n", beforeTheFork, err)
+		return 0, false
+	}
+	current, ok := status.Data.Metrics[core.MetricEpochNumber].(float64)
+	if !ok {
+		fmt.Fprintf(os.Stderr, "%s: the node reports no epoch\n", beforeTheFork)
+		return 0, false
+	}
+	return uint32(current), true // #nosec G115 -- an epoch number
+}
+
+func formatAndDumpTX(tx *api.Transaction, hash string, block *api.Block, epoch *uint32) error {
+	cp, err := indexer.NewCommonProcessor(walletPubKeyConverter, validatorPubKeyConverter, pqSignersAt(epoch))
 	if err != nil {
 		return err
 	}

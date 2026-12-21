@@ -70,6 +70,14 @@ type CommonProcessor interface {
 	DecodeContract(dbTx *data.Transaction, tx *transaction.Transaction, alteredAccounts data.AlteredAccountsHandler, itoAccounts data.AlteredITOHandler, alteredSC data.AlteredSmartContractsHandler, blockTimestamp int64) error
 }
 
+// ForkGate answers whether PQSignaturesV1 is active at an epoch. The indexer asks it for each
+// block's own epoch, so a transaction is shown under the rules it was processed by, whether the
+// block is indexed live or re-indexed later (KLC-3131). core.ForkController satisfies it.
+type ForkGate interface {
+	PQSignaturesV1InEpoch(epoch uint32) bool
+	IsInterfaceNil() bool
+}
+
 // LogsAndEventsHandler defines the actions that a logs and events handler should do
 type LogsAndEventsHandler interface {
 	PrepareLogsForDB(logsAndEvents []*nodeData.LogData, txsMap map[string]*data.Transaction, timestamp int64) []*data.Logs
