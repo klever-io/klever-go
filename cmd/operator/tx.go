@@ -15,6 +15,9 @@ import (
 
 func init() {
 	cmdTXByID := &cobra.Command{
+		Annotations: map[string]string{
+			skipKeyLoadAnnotation: skipKeyLoadAlways,
+		},
 		Use:     "tx-by-id [HASH]",
 		Aliases: []string{"tx"},
 		Args:    cobra.ExactArgs(1),

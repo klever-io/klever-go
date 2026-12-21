@@ -21,6 +21,9 @@ var (
 func subMS() []*cobra.Command {
 
 	cmdDecodeTransaction := &cobra.Command{
+		Annotations: map[string]string{
+			skipKeyLoadAnnotation: skipKeyLoadAlways,
+		},
 		Use:   "decode [Transaction]",
 		Args:  cobra.ExactArgs(1),
 		Short: "decode a transaction",
@@ -38,6 +41,9 @@ func subMS() []*cobra.Command {
 	}
 
 	cmdMultisignEncodeTransaction := &cobra.Command{
+		Annotations: map[string]string{
+			skipKeyLoadAnnotation: skipKeyLoadAlways,
+		},
 		Use:   "encode [Transaction]",
 		Args:  cobra.ExactArgs(1),
 		Short: "encode a transaction form multisign API",
@@ -60,6 +66,9 @@ func subMS() []*cobra.Command {
 	}
 
 	cmdMultisignAddTransaction := &cobra.Command{
+		Annotations: map[string]string{
+			skipKeyLoadAnnotation: skipKeyLoadAlways,
+		},
 		Use:   "append [Transaction]",
 		Args:  cobra.ExactArgs(1),
 		Short: "append transaction data into multisign API",
@@ -89,6 +98,9 @@ func subMS() []*cobra.Command {
 	}
 
 	cmdMultisignBroadcast := &cobra.Command{
+		Annotations: map[string]string{
+			skipKeyLoadAnnotation: skipKeyLoadAlways,
+		},
 		Use:   "broadcast [Transaction]",
 		Args:  cobra.ExactArgs(1),
 		Short: "broadcast a transaction from multisign API",
@@ -122,6 +134,9 @@ func subMS() []*cobra.Command {
 	}
 
 	cmdMultisignFetch := &cobra.Command{
+		Annotations: map[string]string{
+			skipKeyLoadAnnotation: skipKeyLoadAlways,
+		},
 		Use:   "by-hash [Transaction]",
 		Args:  cobra.ExactArgs(1),
 		Short: "fetch a transaction form multisign API",
@@ -136,6 +151,9 @@ func subMS() []*cobra.Command {
 	}
 
 	cmdMultisignByAddress := &cobra.Command{
+		Annotations: map[string]string{
+			skipKeyLoadAnnotation: skipKeyLoadAlways,
+		},
 		Use:   "by-address [Address]",
 		Args:  cobra.ExactArgs(1),
 		Short: "fetch a transaction form multisign API",

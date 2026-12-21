@@ -9,6 +9,9 @@ import (
 
 func subHelper() []*cobra.Command {
 	cmdConverter := &cobra.Command{
+		Annotations: map[string]string{
+			skipKeyLoadAnnotation: skipKeyLoadAlways,
+		},
 		Use:   "convert-address",
 		Short: "convert address",
 		Args:  cobra.ExactArgs(1),

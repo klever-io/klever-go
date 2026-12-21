@@ -66,9 +66,30 @@ const (
 	NONCE_CHECK_PENDING       = "pending"
 )
 
-// skipKeyLoadAnnotation marks the commands that write a key file and so must run whatever
-// state the existing one is in: the key is not loaded before them.
-const skipKeyLoadAnnotation = "skipKeyLoad"
+// skipKeyLoadAnnotation marks the commands that never read the loaded key, the address it
+// gives or the multi-sign keys, and so must run whatever state the key file is in: commands
+// that write a key file, and commands that only query, convert or relay data that is
+// already signed. Every other command stops when its key file cannot be loaded.
+const (
+	skipKeyLoadAnnotation = "skipKeyLoad"
+	// skipKeyLoadAlways: the command never uses the key
+	skipKeyLoadAlways = "always"
+	// skipKeyLoadWithAddress: the command uses the key's address only when none is given
+	// as an argument
+	skipKeyLoadWithAddress = "withAddress"
+)
+
+// skipsKeyLoad tells whether this run of cmd goes ahead without loading the key file
+func skipsKeyLoad(cmd *cobra.Command, args []string) bool {
+	switch cmd.Annotations[skipKeyLoadAnnotation] {
+	case skipKeyLoadAlways:
+		return true
+	case skipKeyLoadWithAddress:
+		return len(args) > 0
+	default:
+		return false
+	}
+}
 
 var allowDisabledLogsCommand = []string{
 	"convert-address",
@@ -113,7 +134,7 @@ var rootCmd = &cobra.Command{
 			log.SetLevel(logger.LogNone)
 		}
 
-		if _, skip := cmd.Annotations[skipKeyLoadAnnotation]; skip {
+		if skipsKeyLoad(cmd, args) {
 			return nil
 		}
 
@@ -235,6 +256,9 @@ func main() {
 	}
 
 	rootCmd.AddCommand(&cobra.Command{
+		Annotations: map[string]string{
+			skipKeyLoadAnnotation: skipKeyLoadAlways,
+		},
 		Use:   "version",
 		Short: "Show version",
 		RunE: func(cmd *cobra.Command, args []string) error {

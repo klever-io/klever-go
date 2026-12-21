@@ -27,7 +27,7 @@ func subAccount() []*cobra.Command {
 		Aliases: []string{"new"},
 		Short:   "create new wallet pem file",
 		Annotations: map[string]string{
-			skipKeyLoadAnnotation: "true",
+			skipKeyLoadAnnotation: skipKeyLoadAlways,
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			pwd, err := utils.GetPassphraseWithConfirm(pwd, pwdFilePath)
@@ -48,7 +48,7 @@ func subAccount() []*cobra.Command {
 		Args:    cobra.ExactArgs(1),
 		Short:   "import-sk creates pem file from hex encoded secret key",
 		Annotations: map[string]string{
-			skipKeyLoadAnnotation: "true",
+			skipKeyLoadAnnotation: skipKeyLoadAlways,
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			pwd, err := utils.GetPassphraseWithConfirm(pwd, pwdFilePath)
@@ -97,6 +97,9 @@ func subAccount() []*cobra.Command {
 	}
 
 	cmdBalance := &cobra.Command{
+		Annotations: map[string]string{
+			skipKeyLoadAnnotation: skipKeyLoadWithAddress,
+		},
 		Use:     "balance <address>",
 		Aliases: []string{"b"},
 		Short:   "returns wallet balance",
@@ -119,6 +122,9 @@ func subAccount() []*cobra.Command {
 	}
 
 	cmdInfo := &cobra.Command{
+		Annotations: map[string]string{
+			skipKeyLoadAnnotation: skipKeyLoadWithAddress,
+		},
 		Use:     "info <address>",
 		Aliases: []string{"i"},
 		Short:   "returns account details",
