@@ -116,6 +116,65 @@ func (ec *elasticClient) CheckAndCreateAlias(alias string, indexName string) err
 	return ec.createAlias(alias, indexName)
 }
 
+// CheckAndCreateAliasedIndex creates index with the given settings and mappings and with
+// alias pointing at it, unless something already answers to the alias name: the alias, or a
+// concrete index of that name, which older builds let the first write create. Like the other
+// create steps it logs a refusal and carries on; only an unreachable cluster is an error.
+func (ec *elasticClient) CheckAndCreateAliasedIndex(alias string, index string, body templates.Object) error {
+	res, err := ec.es.Indices.Exists([]string{alias})
+	if err != nil {
+		return err
+	}
+	closeResponseBody(res, "elasticClient.CheckAndCreateAliasedIndex")
+
+	// Anything but a clear "not found" leaves the cluster alone.
+	if res.StatusCode != http.StatusNotFound {
+		if res.IsError() {
+			log.Warn("elasticClient.CheckAndCreateAliasedIndex", "alias", alias, "status", res.Status())
+		}
+		return nil
+	}
+
+	// A template older builds stored under this name would be merged into the new index.
+	ec.deleteLegacyTemplate(alias)
+
+	request := templates.Object{"aliases": templates.Object{alias: templates.Object{}}}
+	for key, value := range body {
+		request[key] = value
+	}
+
+	res, err = ec.es.Indices.Create(index, ec.es.Indices.Create.WithBody(request.ToBuffer()))
+	if err != nil {
+		return err
+	}
+
+	defer closeResponseBody(res, "elasticClient.CheckAndCreateAliasedIndex")
+
+	if !res.IsError() {
+		return nil
+	}
+
+	log.Warn("elasticClient.CheckAndCreateAliasedIndex", "alias", alias, "index", index, "response", res.String())
+
+	return nil
+}
+
+// deleteLegacyTemplate removes a legacy template if there is one. A failure is only logged:
+// the index create that follows reports whether it mattered.
+func (ec *elasticClient) deleteLegacyTemplate(name string) {
+	res, err := ec.es.Indices.DeleteTemplate(name)
+	if err != nil {
+		log.Warn("elasticClient.deleteLegacyTemplate", "template", name, "error", err.Error())
+		return
+	}
+
+	defer closeResponseBody(res, "elasticClient.deleteLegacyTemplate")
+
+	if res.IsError() && res.StatusCode != http.StatusNotFound {
+		log.Warn("elasticClient.deleteLegacyTemplate", "template", name, "response", res.String())
+	}
+}
+
 // CheckFieldMapping compares the properties with the live mapping of index and returns the
 // names of the properties the index does not map yet. A property the index maps with a
 // different type is an error: Elasticsearch cannot change a field's type in place, so the

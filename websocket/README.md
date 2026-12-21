@@ -99,56 +99,16 @@ A `logs` event's `data` is a single log entry:
 
 If the node operator has configured a mirror endpoint (`postConnectionURL`), delivery there is best-effort: a sustained slow or unresponsive mirror sheds events (dropped, not queued indefinitely) rather than applying backpressure to block processing. LOGS events reach the mirror only when the operator also passes `--ws-conn-logs` (off by default; it needs `--ws-conn-url`), so the mirror's shared post queue is not loaded with one post per log entry unless asked for. With it on, the mirror receives one copy of each log entry (under the entry's own `address`), regardless of how many addresses the entry is relevant to for websocket subscribers.
 
-**Upgrade note (Elasticsearch):** the indexer's `createIndexes` never creates `logs-000001` (the logs index is missing from its list), so the `logs` alias cannot be created and the indexer's writes to `_index: "logs"` auto-create a concrete `logs` index instead. The `logs-*` index template never matches that index, on fresh and existing clusters alike, so the logs index is dynamically mapped everywhere. (The template not applying is tracked in KLC-3244.)
+**Upgrade note (Elasticsearch):** no manual mapping step is needed.
 
-Map the new fields before the upgraded node first writes. Otherwise Elasticsearch maps `status` and `resultCode` dynamically as `text` (with a `.keyword` subfield), and only a reindex changes that. (`events.isSystemLog` is a JSON boolean, so it maps as `boolean` either way.) Run `GET logs/_mapping`, then:
+- **New cluster:** a node with `logs` in `enabledIndexes` creates `logs-000001` at start-up, with its mapping and the `logs` alias. It first deletes the legacy template named `logs` (`_template/logs`) if an older build stored one.
+- **Existing `logs` index:** the node leaves it as it is. Elasticsearch maps the new `status` and `resultCode` fields on the first write, in the same shape a new cluster gets.
 
-**If it returns 404** (`index_not_found_exception`, a new cluster), create the index with the same mappings as the `logs-*` template:
+String fields are `text` with a `.keyword` subfield on both, so use `.keyword` (for example `events.address.keyword`) for exact matches. `events` is an object, not `nested`. `timestamp` is a plain number of seconds.
 
-```json
-PUT logs
-{
-  "mappings": {
-    "properties": {
-      "address": { "type": "keyword" },
-      "caller": { "type": "keyword" },
-      "contractId": { "type": "integer" },
-      "status": { "type": "keyword" },
-      "resultCode": { "type": "keyword" },
-      "events": {
-        "type": "nested",
-        "properties": {
-          "address": { "type": "keyword" },
-          "data": { "type": "text", "index": false },
-          "identifier": { "type": "keyword" },
-          "topics": { "type": "text" },
-          "order": { "type": "integer" },
-          "isSystemLog": { "type": "boolean" }
-        }
-      },
-      "timestamp": { "type": "date", "format": "epoch_second" }
-    }
-  }
-}
-```
+If you created `logs` by hand with `keyword` fields and `nested` events, as an earlier version of this note described, the node keeps that index but queries on `.keyword` return nothing, and a transaction with more than 10,000 events cannot be indexed. Reindex it into an index with the mapping in `indexer/templates/logs.go`.
 
-**If the index exists**, add only the fields `GET` does not show yet:
-
-```json
-PUT logs/_mapping
-{
-  "properties": {
-    "status": { "type": "keyword" },
-    "resultCode": { "type": "keyword" },
-    "events": { "properties": { "isSystemLog": { "type": "boolean" } } }
-  }
-}
-```
-
-- If `GET` shows `"events": {"type": "nested", ...}`, add `"type": "nested"` to `events` in the PUT; otherwise leave it out. Elasticsearch rejects changing between object and nested.
-- If `GET` already shows `status` or `resultCode` as `text`, leave them out of the PUT, which would be rejected. Query `status.keyword`/`resultCode.keyword` instead, or reindex.
-
-On an existing index, `caller` was already dynamically mapped and stays `text`+`keyword` until a reindex. `contractId` now carries the real contract index instead of `0`.
+`contractId` now carries the real contract index instead of `0`.
 
 ---
 

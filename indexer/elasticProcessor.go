@@ -167,6 +167,11 @@ func (ei *elasticProcessor) initWithKibana(indexTemplates, indexPolicies map[str
 		return err
 	}
 
+	err = ei.createLogsIndex()
+	if err != nil {
+		return err
+	}
+
 	err = ei.createAliases()
 	if err != nil {
 		return err
@@ -187,6 +192,11 @@ func (ei *elasticProcessor) initNoKibana(indexTemplates map[string]*bytes.Buffer
 	}
 
 	err = ei.createIndexes()
+	if err != nil {
+		return err
+	}
+
+	err = ei.createLogsIndex()
 	if err != nil {
 		return err
 	}
@@ -234,7 +244,6 @@ func (ei *elasticProcessor) createIndexTemplates(indexTemplates map[string]*byte
 		blockIndex,
 		accountsIndex,
 		accountsKDAIndex,
-		logsIndex,
 		scDeploysIndex,
 		assetsIndex,
 		proposalsIndex,
@@ -270,6 +279,23 @@ func (ei *elasticProcessor) createIndexes() error {
 	return nil
 }
 
+// createLogsIndex creates the logs index with its mapping in the request. It does not use a
+// template: Elasticsearch 9 refuses the legacy pattern logs-*, which overlaps built-in ones.
+func (ei *elasticProcessor) createLogsIndex() error {
+	if !ei.isIndexEnabled(logsIndex) {
+		return nil
+	}
+
+	indexName := fmt.Sprintf("%s-000001", logsIndex)
+	err := ei.elasticClient.CheckAndCreateAliasedIndex(logsIndex, indexName, templates.LogsIndex)
+	if err != nil {
+		log.Error("check and create aliased index", "indexName", indexName, "err", err)
+		return err
+	}
+
+	return nil
+}
+
 // ensureFieldMappings brings the transactions mapping up to date on a cluster that may
 // predate the properties in templates.TransactionsAddedProperties: the stored template is
 // rewritten so indices created from now on carry them, and the live index gains whichever
@@ -302,7 +328,6 @@ func (ei *elasticProcessor) createAliases() error {
 		blockIndex,
 		accountsIndex,
 		accountsKDAIndex,
-		logsIndex,
 		scDeploysIndex,
 		assetsIndex,
 		proposalsIndex,

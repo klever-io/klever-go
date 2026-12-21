@@ -53,6 +53,7 @@ type DatabaseClientHandler interface {
 	Get(index string, id string) (templates.Object, error)
 	CheckAndCreateIndex(index string) error
 	CheckAndCreateAlias(alias string, index string) error
+	CheckAndCreateAliasedIndex(alias string, index string, body templates.Object) error
 	CheckAndCreateTemplate(templateName string, template *bytes.Buffer) error
 	CheckAndCreatePolicy(policyName string, policy *bytes.Buffer) error
 	CheckFieldMapping(index string, properties templates.Object) ([]string, error)
