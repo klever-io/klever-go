@@ -80,6 +80,21 @@ func TestNodeFacade_WSLimitGetters(t *testing.T) {
 	require.Equal(t, uint32(5678), nf.WSPostQueueSize())
 }
 
+func TestNodeFacade_WSConnectionLogs(t *testing.T) {
+	t.Parallel()
+
+	args := createMockArgNodeFacade()
+	nf, err := facade.NewNodeFacade(args)
+	require.NoError(t, err)
+	require.False(t, nf.WSConnectionLogs(), "mirror logs are off unless the operator opts in")
+
+	args = createMockArgNodeFacade()
+	args.FacadeConfig.WSConnectionLogs = true
+	nf, err = facade.NewNodeFacade(args)
+	require.NoError(t, err)
+	require.True(t, nf.WSConnectionLogs())
+}
+
 func TestNewNodeFacade(t *testing.T) {
 	t.Parallel()
 

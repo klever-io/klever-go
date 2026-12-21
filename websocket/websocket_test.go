@@ -17,7 +17,11 @@ import (
 	ws "github.com/gorilla/websocket"
 	"github.com/klever-io/klever-go/common/mock"
 	"github.com/klever-io/klever-go/core"
+	nodeData "github.com/klever-io/klever-go/data"
 	"github.com/klever-io/klever-go/data/api"
+	"github.com/klever-io/klever-go/data/block"
+	indexerData "github.com/klever-io/klever-go/data/indexer"
+	"github.com/klever-io/klever-go/data/transaction"
 	indexer "github.com/klever-io/klever-go/indexer"
 	"github.com/klever-io/klever-go/indexer/data"
 	"github.com/stretchr/testify/assert"
@@ -1280,8 +1284,16 @@ func TestHasLogsSubscriberOrMirror(t *testing.T) {
 	hub.handleClientDelete(c)
 	assert.Equal(t, int64(0), hub.logsSubscriberCount.Load(), "disconnecting a client must decrement the counter for every address it accepted LOGS on")
 
-	mirrorHub := NewHub("http://mirror.example", "", nil)
-	assert.True(t, mirrorHub.HasLogsSubscriberOrMirror(), "a configured mirror must count even with no client subscribers")
+	mirrorHub := NewHub("http://mirror.example", "", nil, Limits{MirrorLogs: true})
+	assert.True(t, mirrorHub.HasLogsSubscriberOrMirror(), "a configured mirror with MirrorLogs must count even with no client subscribers")
+	assert.True(t, mirrorHub.MirrorsLogs(), "a configured mirror with MirrorLogs takes every entry")
+	assert.False(t, hub.MirrorsLogs(), "no mirror configured: entries go to subscribers only")
+
+	mirrorNoLogsHub := NewHub("http://mirror.example", "", nil)
+	assert.False(t, mirrorNoLogsHub.HasLogsSubscriberOrMirror(), "a mirror without MirrorLogs never receives LOGS, so it must not count")
+
+	logsNoMirrorHub := NewHub("", "", nil, Limits{MirrorLogs: true})
+	assert.False(t, logsNoMirrorHub.HasLogsSubscriberOrMirror(), "MirrorLogs without a mirror URL has nowhere to post and must not count")
 
 	apiKeyOnlyHub := NewHub("", "api-key-without-url", nil)
 	assert.False(t, apiKeyOnlyHub.HasLogsSubscriberOrMirror(), "an API key without a URL never actually enables the mirror (see NewHub)")
@@ -1497,8 +1509,8 @@ func TestDeleteAll_ClosesLogsGate(t *testing.T) {
 	hub := newTestHub(nil)
 	c := newTestClient(hub)
 	require.NoError(t, hub.HandleClientInsertion([]indexer.EventType{indexer.LOGS}, []string{"klv1a", "klv1b"}, c))
-	indexer.SetLogsSubscriberChecker(hub.HasLogsSubscriberOrMirror)
-	require.True(t, indexer.GetLogsSubscriberChecker()())
+	indexer.SetLogsSubscriberChecker(hub)
+	require.True(t, indexer.GetLogsSubscriberChecker().HasLogsSubscriberOrMirror())
 
 	killClient(c)
 	hub.deleteAll()
@@ -1506,16 +1518,20 @@ func TestDeleteAll_ClosesLogsGate(t *testing.T) {
 	assert.Equal(t, int64(0), hub.logsSubscriberCount.Load())
 	checker := indexer.GetLogsSubscriberChecker()
 	require.NotNil(t, checker, "a stopped hub must leave a closed gate, not an unwired (convert-everything) one")
-	assert.False(t, checker())
+	assert.False(t, checker.HasLogsSubscriberOrMirror())
+	assert.False(t, checker.MirrorsLogs())
+	assert.False(t, checker.HasLogsSubscriber("klv1a"), "the closed gate answers no for a formerly subscribed address")
+	assert.False(t, hub.HasLogsSubscriber("klv1a"), "deleteAll must clear the per-address index")
 }
 
 // TestDispatchLogEntry_MirrorOncePerEntryAndSharedPayload guards the fan-out cost: one
 // entry relevant to several addresses must be marshalled once and mirrored once, while each
 // subscribed address still receives its own envelope carrying the same payload.
 func TestDispatchLogEntry_MirrorOncePerEntryAndSharedPayload(t *testing.T) {
-	hub := NewHub("http://mirror.example", "", nil)
-	c := newTestClient(hub)
-	require.NoError(t, hub.HandleClientInsertion([]indexer.EventType{indexer.LOGS}, []string{"klv1deployer", "klv1newcontract"}, c))
+	hub := NewHub("http://mirror.example", "", nil, Limits{MirrorLogs: true})
+	c1, c2 := newTestClient(hub), newTestClient(hub)
+	require.NoError(t, hub.HandleClientInsertion([]indexer.EventType{indexer.LOGS}, []string{"klv1deployer"}, c1))
+	require.NoError(t, hub.HandleClientInsertion([]indexer.EventType{indexer.LOGS}, []string{"klv1newcontract"}, c2))
 
 	entry := &data.Logs{
 		ID:      "txhash1",
@@ -1532,7 +1548,7 @@ func TestDispatchLogEntry_MirrorOncePerEntryAndSharedPayload(t *testing.T) {
 	assert.Equal(t, "klv1deployer", mirrored.Address, "the mirror copy is posted under entry.Address")
 
 	got := map[string]*Send{}
-	for i := 0; i < 2; i++ {
+	for _, c := range []*client{c1, c2} {
 		s := awaitSend(t, c)
 		got[s.Address] = s
 	}
@@ -1541,5 +1557,331 @@ func TestDispatchLogEntry_MirrorOncePerEntryAndSharedPayload(t *testing.T) {
 	assert.JSONEq(t, string(mirrored.Data), string(got["klv1deployer"].Data))
 	assert.JSONEq(t, string(mirrored.Data), string(got["klv1newcontract"].Data))
 	assert.Equal(t, "txhash1", got["klv1newcontract"].Hash)
-	assert.Empty(t, c.out, "no delivery for the unsubscribed klv1inner address")
+	assert.Empty(t, c1.out, "no delivery for the unsubscribed klv1inner address")
+	assert.Empty(t, c2.out)
+}
+
+func dispatchLogsTo(hub *SocketHub, entry *data.Logs) {
+	hub.dispatchLogEntry(indexer.LOGS, entry, func(o userOptions) bool { return o.acceptLogs })
+}
+
+// TestDispatchLogEntry_OneCopyPerClient pins the per-client de-dup: a client matching
+// several of an entry's addresses gets one message, under the first matched address
+// (entry.Address, then event order), deterministically.
+func TestDispatchLogEntry_OneCopyPerClient(t *testing.T) {
+	entry := &data.Logs{
+		ID:      "txhash1",
+		Address: "klv1entry",
+		Events: []*data.Event{
+			{Address: "klv1ev1", Identifier: "a"},
+			{Address: "klv1ev2", Identifier: "b"},
+			{Address: "klv1ev1", Identifier: "c"},
+		},
+	}
+	subscribe := func(hub *SocketHub, addrs ...string) *client {
+		c := newTestClient(hub)
+		require.NoError(t, hub.HandleClientInsertion([]indexer.EventType{indexer.LOGS}, addrs, c))
+		return c
+	}
+
+	for i := 0; i < 20; i++ {
+		hub := NewHub("", "", nil)
+		both := subscribe(hub, "klv1ev2", "klv1entry")
+		twoEvents := subscribe(hub, "klv1ev2", "klv1ev1")
+		other := subscribe(hub, "klv1ev2")
+		dispatchLogsTo(hub, entry)
+
+		assert.Equal(t, "klv1entry", awaitSend(t, both).Address)
+		assert.Empty(t, both.out)
+		assert.Equal(t, "klv1ev1", awaitSend(t, twoEvents).Address)
+		assert.Empty(t, twoEvents.out)
+		assert.Equal(t, "klv1ev2", awaitSend(t, other).Address)
+		assert.Empty(t, other.out)
+	}
+}
+
+func TestDispatchLogEntry_DifferentClientsDifferentAddresses(t *testing.T) {
+	hub := NewHub("", "", nil)
+	c1, c2 := newTestClient(hub), newTestClient(hub)
+	require.NoError(t, hub.HandleClientInsertion([]indexer.EventType{indexer.LOGS}, []string{"klv1entry"}, c1))
+	require.NoError(t, hub.HandleClientInsertion([]indexer.EventType{indexer.LOGS}, []string{"klv1ev1"}, c2))
+	dispatchLogsTo(hub, &data.Logs{ID: "h", Address: "klv1entry", Events: []*data.Event{{Address: "klv1ev1"}}})
+
+	assert.Equal(t, "klv1entry", awaitSend(t, c1).Address)
+	assert.Equal(t, "klv1ev1", awaitSend(t, c2).Address)
+	assert.Empty(t, c1.out)
+	assert.Empty(t, c2.out)
+}
+
+func TestLogEntryAddresses_OrderedDeduped(t *testing.T) {
+	entry := &data.Logs{Address: "e", Events: []*data.Event{nil, {Address: ""}, {Address: "b"}, {Address: "e"}, {Address: "a"}, {Address: "b"}}}
+	assert.Equal(t, []string{"e", "b", "a"}, logEntryAddresses(entry))
+}
+
+// TestDispatchLogEntry_MirrorLogsOptIn pins the opt-in: a configured mirror receives LOGS
+// only when Limits.MirrorLogs is set. Subscribers are served either way, and the same
+// mirror still gets non-LOGS posts (positive control for the queue being live).
+func TestDispatchLogEntry_MirrorLogsOptIn(t *testing.T) {
+	acceptLogs := func(o userOptions) bool { return o.acceptLogs }
+	entry := &data.Logs{ID: "txhash1", Address: "klv1contract", Events: []*data.Event{{Identifier: "transfer"}}}
+
+	t.Run("off: no subscribers, nothing mirrored", func(t *testing.T) {
+		hub := NewHub("http://mirror.example", "", nil)
+		hub.dispatchLogEntry(indexer.LOGS, entry, acceptLogs)
+		assert.Empty(t, hub.postQueue, "MirrorLogs=false must not post LOGS to the mirror")
+		assert.False(t, hub.HasLogsSubscriberOrMirror())
+
+		// Positive control: the mirror queue is live and still takes other event types.
+		hub.asyncPost(&Send{Type: indexer.BLOCKS, Data: []byte(`{}`)})
+		assert.Len(t, hub.postQueue, 1)
+	})
+
+	t.Run("off: subscriber still receives, nothing mirrored", func(t *testing.T) {
+		hub := NewHub("http://mirror.example", "", nil)
+		c := newTestClient(hub)
+		require.NoError(t, hub.HandleClientInsertion([]indexer.EventType{indexer.LOGS}, []string{"klv1contract"}, c))
+		hub.dispatchLogEntry(indexer.LOGS, entry, acceptLogs)
+		assert.Empty(t, hub.postQueue)
+		assert.Equal(t, "klv1contract", awaitSend(t, c).Address)
+	})
+
+	t.Run("on: no subscribers, mirrored once", func(t *testing.T) {
+		hub := NewHub("http://mirror.example", "", nil, Limits{MirrorLogs: true})
+		assert.True(t, hub.HasLogsSubscriberOrMirror())
+		hub.dispatchLogEntry(indexer.LOGS, entry, acceptLogs)
+		require.Len(t, hub.postQueue, 1)
+		assert.Equal(t, indexer.LOGS, (<-hub.postQueue).Type)
+	})
+
+	t.Run("on without a mirror URL: nothing to post", func(t *testing.T) {
+		hub := NewHub("", "", nil, Limits{MirrorLogs: true})
+		assert.False(t, hub.HasLogsSubscriberOrMirror())
+		hub.dispatchLogEntry(indexer.LOGS, entry, acceptLogs)
+		assert.Nil(t, hub.postQueue)
+	})
+}
+
+const (
+	idxAddrA = "klv1idxa"
+	idxAddrB = "klv1idxb"
+	idxAddrC = "klv1idxc"
+)
+
+// assertLogsIndex checks the per-address LOGS index against the expected subscribed set,
+// both through the lock-free HasLogsSubscriber and directly: the index keys are exactly the
+// expected addresses, each per-address count is positive, and the counts sum to
+// logsSubscriberCount, so the index and the global count cannot drift.
+func assertLogsIndex(t *testing.T, hub *SocketHub, step string, want map[string]int64) {
+	t.Helper()
+	var total int64
+	for addr, n := range want {
+		total += n
+		assert.True(t, hub.HasLogsSubscriber(addr), "%s: %s must have a LOGS subscriber", step, addr)
+	}
+	for _, addr := range []string{idxAddrA, idxAddrB, idxAddrC} {
+		if _, ok := want[addr]; !ok {
+			assert.False(t, hub.HasLogsSubscriber(addr), "%s: %s must have no LOGS subscriber", step, addr)
+		}
+	}
+	got := map[string]int64{}
+	hub.logsAddrs.Range(func(key, value any) bool {
+		got[key.(string)] = value.(*atomic.Int64).Load()
+		return true
+	})
+	assert.Equal(t, want, got, "%s: per-address index", step)
+	assert.Equal(t, total, hub.logsSubscriberCount.Load(), "%s: index and count must agree", step)
+}
+
+// TestLogsSubscriberIndex_ConsistentWithCount drives the per-address LOGS index only
+// through the real insertion/removal/disconnect/shutdown paths, with several addresses and
+// two clients sharing one, so an address stays subscribed until its last LOGS client
+// leaves and the index never drifts from logsSubscriberCount.
+func TestLogsSubscriberIndex_ConsistentWithCount(t *testing.T) {
+	original := indexer.GetLogsSubscriberChecker()
+	t.Cleanup(func() { indexer.SetLogsSubscriberChecker(original) })
+
+	hub := newTestHub(nil)
+	c1 := newTestClient(hub)
+	c2 := newTestClient(hub)
+	logs := []indexer.EventType{indexer.LOGS}
+	accounts := []indexer.EventType{indexer.ACCOUNTS}
+
+	assertLogsIndex(t, hub, "empty hub", map[string]int64{})
+
+	require.NoError(t, hub.HandleClientInsertion(logs, []string{idxAddrA, idxAddrB}, c1))
+	assertLogsIndex(t, hub, "c1 LOGS on A,B", map[string]int64{idxAddrA: 1, idxAddrB: 1})
+
+	require.NoError(t, hub.HandleClientInsertion(accounts, []string{idxAddrC}, c1))
+	assertLogsIndex(t, hub, "c1 ACCOUNTS on C", map[string]int64{idxAddrA: 1, idxAddrB: 1})
+
+	require.NoError(t, hub.HandleClientInsertion(logs, []string{idxAddrC}, c1))
+	assertLogsIndex(t, hub, "c1 merges LOGS on C", map[string]int64{idxAddrA: 1, idxAddrB: 1, idxAddrC: 1})
+
+	require.NoError(t, hub.HandleClientInsertion(logs, []string{idxAddrA, idxAddrA}, c1))
+	assertLogsIndex(t, hub, "c1 re-subscribes A", map[string]int64{idxAddrA: 1, idxAddrB: 1, idxAddrC: 1})
+
+	require.NoError(t, hub.HandleClientInsertion(logs, []string{idxAddrA}, c2))
+	assertLogsIndex(t, hub, "c2 LOGS on A", map[string]int64{idxAddrA: 2, idxAddrB: 1, idxAddrC: 1})
+
+	hub.HandleClientRemoval(logs, []string{idxAddrA}, c1)
+	assertLogsIndex(t, hub, "c1 drops LOGS on A", map[string]int64{idxAddrA: 1, idxAddrB: 1, idxAddrC: 1})
+
+	hub.HandleClientRemoval(logs, []string{idxAddrA}, c1)
+	assertLogsIndex(t, hub, "c1 drops LOGS on A again", map[string]int64{idxAddrA: 1, idxAddrB: 1, idxAddrC: 1})
+
+	hub.HandleClientRemoval(accounts, []string{idxAddrC}, c1)
+	assertLogsIndex(t, hub, "c1 drops ACCOUNTS on C", map[string]int64{idxAddrA: 1, idxAddrB: 1, idxAddrC: 1})
+
+	killClient(c1)
+	hub.handleClientDelete(c1)
+	assertLogsIndex(t, hub, "c1 disconnects", map[string]int64{idxAddrA: 1})
+
+	hub.HandleClientRemoval(logs, []string{idxAddrA}, c2)
+	assertLogsIndex(t, hub, "c2 drops LOGS on A", map[string]int64{})
+
+	require.NoError(t, hub.HandleClientInsertion(logs, []string{idxAddrA, idxAddrB}, c2))
+	assertLogsIndex(t, hub, "c2 LOGS on A,B", map[string]int64{idxAddrA: 1, idxAddrB: 1})
+
+	killClient(c2)
+	hub.deleteAll()
+	assertLogsIndex(t, hub, "deleteAll", map[string]int64{})
+}
+
+// TestLogsSubscriberChecker_NeverBlocksOnHubMutex extends the HasLogsSubscriberOrMirror
+// guard to every checker method the commit goroutine calls: all of them must answer while
+// h.mu is held elsewhere. The positive control shows the held lock really blocks a reader
+// that does take it, so the quick returns are not an artefact of an unheld lock.
+func TestLogsSubscriberChecker_NeverBlocksOnHubMutex(t *testing.T) {
+	hub := NewHub("http://mirror.example", "", nil, Limits{MirrorLogs: true})
+	c := newTestClient(hub)
+	require.NoError(t, hub.HandleClientInsertion([]indexer.EventType{indexer.LOGS}, []string{idxAddrA}, c))
+
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+
+	var checker indexer.LogsSubscriberChecker = hub
+	var global, mirror, subscribed, other bool
+	assertReturnsQuickly(t, time.Second, "a LogsSubscriberChecker method blocked while h.mu was held elsewhere", func() {
+		global = checker.HasLogsSubscriberOrMirror()
+		mirror = checker.MirrorsLogs()
+		subscribed = checker.HasLogsSubscriber(idxAddrA)
+		other = checker.HasLogsSubscriber(idxAddrB)
+	})
+	assert.True(t, global)
+	assert.True(t, mirror)
+	assert.True(t, subscribed)
+	assert.False(t, other)
+
+	locked := make(chan struct{})
+	go func() {
+		hub.mu.RLock()
+		defer hub.mu.RUnlock()
+		close(locked)
+	}()
+	select {
+	case <-locked:
+		t.Fatal("positive control: a reader taking h.mu must block while it is held")
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// TestLogsSubscriberIndex_ConcurrentReadsDuringChurn runs the lock-free checker methods the
+// block-commit goroutine calls against concurrent insertions, removals and disconnects, so
+// -race catches an unsynchronised read, then checks the index ends consistent.
+func TestLogsSubscriberIndex_ConcurrentReadsDuringChurn(t *testing.T) {
+	original := indexer.GetLogsSubscriberChecker()
+	t.Cleanup(func() { indexer.SetLogsSubscriberChecker(original) })
+
+	hub := NewHub("http://mirror.example", "", nil, Limits{MirrorLogs: true})
+	logs := []indexer.EventType{indexer.LOGS}
+	addrs := []string{idxAddrA, idxAddrB, idxAddrC}
+
+	stop := make(chan struct{})
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			hub.HasLogsSubscriberOrMirror()
+			hub.MirrorsLogs()
+			for _, a := range addrs {
+				hub.HasLogsSubscriber(a)
+			}
+		}
+	}()
+
+	stable := newTestClient(hub)
+	require.NoError(t, hub.HandleClientInsertion(logs, addrs, stable))
+	for i := 0; i < 200; i++ {
+		c := newTestClient(hub)
+		require.NoError(t, hub.HandleClientInsertion(logs, addrs[:1+i%3], c))
+		if i%2 == 0 {
+			hub.HandleClientRemoval(logs, addrs[:1], c)
+		}
+		killClient(c)
+		hub.handleClientDelete(c)
+	}
+
+	// Mid-flight state: only the stable client is left.
+	assertLogsIndex(t, hub, "after churn", map[string]int64{idxAddrA: 1, idxAddrB: 1, idxAddrC: 1})
+
+	close(stop)
+	<-readerDone
+
+	hub.HandleClientRemoval(logs, addrs, stable)
+	assertLogsIndex(t, hub, "everything removed", map[string]int64{})
+	assert.Zero(t, hub.logsSubscriberCount.Load())
+}
+
+// TestLogsGate_AddressesMatchHubDelivery runs a block through the real events processor with
+// a real hub as its checker. The indexer's gate and the hub's fan-out each derive an entry's
+// addresses on their own; if they drift apart, a subscriber silently stops receiving logs.
+func TestLogsGate_AddressesMatchHubDelivery(t *testing.T) {
+	converter := mock.NewPubkeyConverterMock(32)
+	logAddr, eventAddr := []byte("deployer"), []byte("newcontract")
+
+	for name, subscribed := range map[string][]byte{"log address": logAddr, "event-only address": eventAddr} {
+		t.Run(name, func(t *testing.T) {
+			originalChecker, originalUseQueue := indexer.GetLogsSubscriberChecker(), indexer.UseEventQueue
+			t.Cleanup(func() {
+				indexer.SetLogsSubscriberChecker(originalChecker)
+				indexer.UseEventQueue = originalUseQueue
+			})
+			indexer.UseEventQueue = true
+
+			env := startServerEnv(t, nil)
+			indexer.SetLogsSubscriberChecker(env.hub)
+			c := newTestClient(env.hub)
+			t.Cleanup(func() { killClient(c) }) // before the env's: the client has no conn to close
+			address := converter.Encode(subscribed)
+			require.NoError(t, env.hub.HandleClientInsertion([]indexer.EventType{indexer.LOGS}, []string{address}, c))
+
+			ep, err := indexer.NewEventsProcessor(indexer.ArgEventsProcessor{
+				Marshalizer:              &mock.MarshalizerMock{},
+				Hasher:                   &mock.HasherMock{},
+				AddressPubkeyConverter:   converter,
+				ValidatorPubkeyConverter: converter,
+			})
+			require.NoError(t, err)
+
+			ep.SaveBlock(&indexerData.ArgsSaveBlockData{
+				Header: &block.Block{Header: &block.BlockHeader{Nonce: 1, Timestamp: 100}},
+				TransactionsPool: &indexerData.Pool{Logs: []*nodeData.LogData{{
+					TxHash: "txHash1",
+					LogHandler: &transaction.Log{
+						Address: logAddr,
+						Events:  []*transaction.Event{{Address: eventAddr, Identifier: []byte("init")}},
+					},
+				}}},
+			})
+
+			s := awaitSend(t, c)
+			assert.Equal(t, indexer.LOGS, s.Type)
+			assert.Equal(t, address, s.Address)
+		})
+	}
 }

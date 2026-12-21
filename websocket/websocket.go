@@ -52,6 +52,9 @@ const (
 	// peerFailLogOp labels the shutdown summaries for the peer-driven failure budgets.
 	peerFailLogOp = "ws.peerFailures"
 
+	// logCtxEventReceive labels the log lines emitted while handling a received event.
+	logCtxEventReceive = "ws.EventReceive"
+
 	// postMirrorLogOp labels every line about the HTTP mirror: queue drops, shutdown, and
 	// post failures.
 	postMirrorLogOp = "ws.EventReceive.postWSConnection"
@@ -212,13 +215,20 @@ type SocketHub struct {
 	// shutdown for as long as the peer holds the socket.
 	closed bool
 	// logsSubscriberCount is the number of (address, client) entries currently accepting
-	// LOGS, maintained incrementally alongside addressSubscription. Mutated only while mu
+	// LOGS, maintained incrementally alongside addressSubscription (and, per address, in
+	// logsAddrs) by addLogsSubscriber/removeLogsSubscriber. Mutated only while mu
 	// (Lock) is already held for the surrounding map edit, but read lock-free via Load() —
 	// HasLogsSubscriberOrMirror runs synchronously on the block-commit goroutine for every
 	// block with logs, so it must never be able to block on mu: a burst of client
 	// disconnects holds mu (Lock) across a socket close and a map scan, and RWMutex's
 	// fairness would park a new RLock behind that queue.
 	logsSubscriberCount atomic.Int64
+	// logsAddrs is the per-address side of logsSubscriberCount: address (bech32, as
+	// subscribed) -> *atomic.Int64 counting the clients that accept LOGS for it. A key
+	// exists only while its count is above zero. Same discipline as the count: written only
+	// under mu, through addLogsSubscriber/removeLogsSubscriber so the two never drift, and
+	// read lock-free by HasLogsSubscriber on the block-commit goroutine.
+	logsAddrs sync.Map
 	// postQueue feeds the bounded postWSConnection worker pool; nil when the mirror is
 	// disabled (no URL configured — see NewHub), so asyncPost is a no-op and never
 	// allocates a goroutine or channel slot for a feature nobody turned on.
@@ -283,6 +293,7 @@ func NewHub(postConnectionURL, postConnectionAPIKey string, facade WSFacade, lim
 	} else if postConnectionAPIKey != "" {
 		log.Warn("ws.NewHub", "msg", "postConnectionAPIKey set without postConnectionURL; mirror stays disabled")
 	}
+	warnMirrorLogsWithoutURL(l.MirrorLogs, postConnectionURL)
 
 	return &SocketHub{
 		clients:                 make(map[*client]struct{}),
@@ -420,13 +431,67 @@ func (h *SocketHub) dispatchToAddress(evType indexer.EventType, address, hash st
 	}
 }
 
-// HasLogsSubscriberOrMirror reports whether dispatching a LOGS event would actually be
-// delivered anywhere — a mirror endpoint is configured, or at least one client currently
-// watches an address with LOGS accepted. Wired into indexer.SetLogsSubscriberChecker (see
-// network/api/api.go) so the block-commit goroutine can skip the log-conversion cost
-// entirely for a block that nobody would receive it for.
+// mirrorsLogs reports whether LOGS entries are posted to the mirror: a mirror endpoint is
+// configured (postQueue != nil) and the operator opted in (Limits.MirrorLogs). Both are
+// fixed at construction and never mutated, so it needs no lock.
+func (h *SocketHub) mirrorsLogs() bool {
+	return h.postQueue != nil && h.limits.mirrorLogs
+}
+
+// The hub is the indexer's LogsSubscriberChecker: wired through
+// indexer.SetLogsSubscriberChecker (see network/api/api.go and StartServer) so the
+// block-commit goroutine can skip the log-conversion cost for a block nobody would receive.
+// Every method is lock-free (atomics and the logsAddrs sync.Map, never mu).
+var _ indexer.LogsSubscriberChecker = (*SocketHub)(nil)
+
+// HasLogsSubscriberOrMirror is the checker's global pre-check: whether a LOGS event could
+// be delivered anywhere at all — the mirror receives LOGS (a mirror endpoint is configured
+// and Limits.MirrorLogs is on; a mirror alone is not enough), or at least one client
+// currently watches some address with LOGS accepted. When it is true and the mirror does
+// not take LOGS, the indexer then asks HasLogsSubscriber for the block's own addresses.
 func (h *SocketHub) HasLogsSubscriberOrMirror() bool {
-	return h.postQueue != nil || h.logsSubscriberCount.Load() > 0
+	return h.mirrorsLogs() || h.logsSubscriberCount.Load() > 0
+}
+
+// MirrorsLogs reports whether every LOGS entry is posted to the mirror, so the commit
+// goroutine converts a block's logs without checking its addresses. Lock-free; see
+// mirrorsLogs.
+func (h *SocketHub) MirrorsLogs() bool {
+	return h.mirrorsLogs()
+}
+
+// HasLogsSubscriber reports whether at least one client accepts LOGS for address (a bech32
+// string, as subscribed and as dispatchLogEntry fans out). Lock-free: reads logsAddrs.
+func (h *SocketHub) HasLogsSubscriber(address string) bool {
+	n, ok := h.logsAddrs.Load(address)
+	return ok && n.(*atomic.Int64).Load() > 0
+}
+
+// addLogsSubscriber records one more (address, client) pair accepting LOGS, in both
+// logsSubscriberCount and logsAddrs. The caller must hold h.mu.
+func (h *SocketHub) addLogsSubscriber(address string) {
+	h.logsSubscriberCount.Add(1)
+	if n, ok := h.logsAddrs.Load(address); ok {
+		n.(*atomic.Int64).Add(1)
+		return
+	}
+	n := new(atomic.Int64)
+	n.Store(1)
+	h.logsAddrs.Store(address, n)
+}
+
+// removeLogsSubscriber undoes one addLogsSubscriber for address, dropping its index entry
+// when the last LOGS client leaves. An address with no entry was never counted, so it
+// changes nothing rather than driving the count negative. The caller must hold h.mu.
+func (h *SocketHub) removeLogsSubscriber(address string) {
+	v, ok := h.logsAddrs.Load(address)
+	if !ok {
+		return
+	}
+	h.logsSubscriberCount.Add(-1)
+	if v.(*atomic.Int64).Add(-1) <= 0 {
+		h.logsAddrs.Delete(address)
+	}
 }
 
 func (h *SocketHub) broadcastToSubscription(parsed *Send, subscription map[*client]struct{}) {
@@ -447,7 +512,7 @@ func (h *SocketHub) broadcastToSubscription(parsed *Send, subscription map[*clie
 func (h *SocketHub) marshalAndPost(evType indexer.EventType, address, hash string, message interface{}) *Send {
 	parsed, err := marshalMessage(evType, address, hash, message)
 	if err != nil {
-		log.Error("ws.EventReceive", "cannot marshal message", err.Error())
+		log.Error(logCtxEventReceive, "cannot marshal message", err.Error())
 		return nil
 	}
 	h.asyncPost(parsed)
@@ -473,7 +538,7 @@ func (h *SocketHub) StartServer(ctx context.Context) {
 	// this hub only while it is actually running — deleteAll clears it again on shutdown,
 	// so a later block never consults a stopped hub's stale subscriber state, and a
 	// restarted hub (see the reuse note above) re-wires itself rather than staying unwired.
-	indexer.SetLogsSubscriberChecker(h.HasLogsSubscriberOrMirror)
+	indexer.SetLogsSubscriberChecker(h)
 
 	h.startPostWorkers(ctx)
 	gaugeTicker := time.NewTicker(h.gaugePeriod)
@@ -560,7 +625,7 @@ func (h *SocketHub) handleAccountsEvent(event indexer.Event) {
 func (h *SocketHub) handleLogsEvent(event indexer.Event) {
 	logs, ok := event.Message.([]*data.Logs)
 	if !ok {
-		log.Error("ws.EventReceive", "err", "cannot convert message to []*data.Logs")
+		log.Error(logCtxEventReceive, "err", "cannot convert message to []*data.Logs")
 		return
 	}
 	acceptLogs := func(opts userOptions) bool { return opts.acceptLogs }
@@ -573,38 +638,34 @@ func (h *SocketHub) handleLogsEvent(event indexer.Event) {
 }
 
 // dispatchLogEntry fans one log entry out to every subscriber of any address it is
-// relevant to (see logEntryAddresses). The entry is marshalled once and the same bytes are
-// shared by every per-address envelope, so K fan-out addresses cost K cheap envelope
-// allocations rather than K full json.Marshal passes on the hub goroutine. The mirror, if
-// configured, gets exactly one POST per entry (under entry.Address) — it is a firehose
-// copy of the entry, not a per-subscriber delivery, so extra copies differing only in the
-// envelope address would just crowd the bounded postQueue.
+// relevant to (see logEntryAddresses). Each client receives the entry at most once, under the
+// first matched address in that order (entry.Address wins when the client watches it). The
+// entry is marshalled once and the same bytes are shared by every per-address envelope, so K
+// fan-out addresses cost K cheap envelope allocations rather than K full json.Marshal passes
+// on the hub goroutine. The mirror, only when configured and opted in to LOGS
+// (Limits.MirrorLogs), gets exactly one POST per entry (under entry.Address): it is a
+// firehose copy of the entry, not a per-subscriber delivery, so extra copies differing only
+// in the envelope address would just crowd the bounded postQueue.
 //
 // entry.ID is the hex-encoded hash of the transaction that produced this log (already
 // computed for the Elasticsearch-facing shape), reused as the envelope hash so a subscriber
 // can correlate a log back to its transaction.
 func (h *SocketHub) dispatchLogEntry(evType indexer.EventType, entry *data.Logs, acceptLogs func(userOptions) bool) {
-	type target struct {
-		address string
-		clients []*client
-	}
-	var targets []target
-	for address := range logEntryAddresses(entry) {
-		if clients := h.subscribersFor(address, acceptLogs); len(clients) > 0 {
-			targets = append(targets, target{address: address, clients: clients})
-		}
-	}
-	if len(targets) == 0 && h.postQueue == nil {
+	targets := h.logTargets(entry, acceptLogs)
+	mirror := h.mirrorsLogs()
+	if len(targets) == 0 && !mirror {
 		return
 	}
 
 	raw, err := json.Marshal(entry)
 	if err != nil {
-		log.Error("ws.EventReceive", "cannot marshal message", err.Error())
+		log.Error(logCtxEventReceive, "cannot marshal message", err.Error())
 		return
 	}
 
-	h.asyncPost(&Send{Type: evType, Address: entry.Address, Hash: entry.ID, Data: raw})
+	if mirror {
+		h.asyncPost(&Send{Type: evType, Address: entry.Address, Hash: entry.ID, Data: raw})
+	}
 	for _, t := range targets {
 		parsed := &Send{Type: evType, Address: t.address, Hash: entry.ID, Data: raw}
 		for _, c := range t.clients {
@@ -615,7 +676,35 @@ func (h *SocketHub) dispatchLogEntry(evType indexer.EventType, entry *data.Logs,
 	}
 }
 
-// logEntryAddresses returns the distinct set of addresses a log entry is relevant to:
+// logTarget is one envelope address and the clients that receive the entry under it.
+type logTarget struct {
+	address string
+	clients []*client
+}
+
+// logTargets groups the subscribers of entry's addresses, in logEntryAddresses order, giving
+// each client only under the first address it matched.
+func (h *SocketHub) logTargets(entry *data.Logs, acceptLogs func(userOptions) bool) []logTarget {
+	var targets []logTarget
+	delivered := map[*client]struct{}{}
+	for _, address := range logEntryAddresses(entry) {
+		var fresh []*client
+		for _, c := range h.subscribersFor(address, acceptLogs) {
+			if _, done := delivered[c]; done {
+				continue
+			}
+			delivered[c] = struct{}{}
+			fresh = append(fresh, c)
+		}
+		if len(fresh) > 0 {
+			targets = append(targets, logTarget{address: address, clients: fresh})
+		}
+	}
+	return targets
+}
+
+// logEntryAddresses returns the ordered, de-duplicated addresses a log entry is relevant to
+// (entry.Address first, then each non-empty event address in event order):
 // entry.Address (for a deploy tx this is the deployer — see getLogAddressByTx in
 // core/process/transactionLog — for any other tx, the invoked contract) plus each
 // individual event's own Address. A deploy tx's init events carry the new contract's own
@@ -624,9 +713,9 @@ func (h *SocketHub) dispatchLogEntry(evType indexer.EventType, entry *data.Logs,
 // any nested cross-contract call's inner contract (see websocket/README.md's former "Known
 // Limitations" entry on this, now resolved by delivering under both addresses).
 //
-// This can dispatch one entry to more than one address (up to 1+len(entry.Events) distinct
-// addresses); the entry is marshalled once and mirrored once regardless (see
-// dispatchLogEntry), so each extra address only costs an envelope and a send per subscriber.
+// An entry can be relevant to up to 1+len(entry.Events) distinct addresses, but
+// dispatchLogEntry sends each client at most one copy, under the first address in this
+// order that the client watches; the entry is marshalled once and mirrored once regardless.
 // Deliberately uncapped: an event.Address is not chosen freely by the tx sender — it is the
 // contract that wrote the log (runtime.GetContextAddress()), or, for node-generated system
 // logs, a wallet fixed by the protocol (a KDA transfer's caller, the sender of an internal
@@ -634,13 +723,18 @@ func (h *SocketHub) dispatchLogEntry(evType indexer.EventType, entry *data.Logs,
 // therefore cost the tx real gas to produce, same as the event count itself already does —
 // not a free amplification lever under current gas economics. Revisit if that ever changes
 // (e.g. a gas-schedule change cheapening cross-contract calls or logging).
-func logEntryAddresses(entry *data.Logs) map[string]struct{} {
-	addresses := map[string]struct{}{entry.Address: {}}
+func logEntryAddresses(entry *data.Logs) []string {
+	addresses := []string{entry.Address}
+	seen := map[string]struct{}{entry.Address: {}}
 	for _, evt := range entry.Events {
 		if evt == nil || evt.Address == "" {
 			continue
 		}
-		addresses[evt.Address] = struct{}{}
+		if _, dup := seen[evt.Address]; dup {
+			continue
+		}
+		seen[evt.Address] = struct{}{}
+		addresses = append(addresses, evt.Address)
 	}
 	return addresses
 }
@@ -974,7 +1068,7 @@ func (h *SocketHub) RemoveClient(c *client) {
 // rather than trusting callers: it is also reached from handleDynamicSubscribe.
 func (h *SocketHub) ValidateSubscription(eventType []indexer.EventType, addresses []string) error {
 	// Addresses are only meaningful for the address-scoped types (ACCOUNTS,
-	// USER_TRANSACTIONS). A blocks/transactions-only subscribe must not count or
+	// USER_TRANSACTIONS, LOGS). A blocks/transactions-only subscribe must not count or
 	// store them, or it would burn the per-connection address budget on entries
 	// that never match anything (GHSA-4fwh-wrm6-97xm, Impact C).
 	if !containsAddressScoped(eventType) {
@@ -1145,25 +1239,10 @@ func (h *SocketHub) addAddressSubscriptions(addresses []string, c *client, opts 
 				h.clientAddrs[c] = held
 			}
 			held[address] = struct{}{}
-			h.ipAddresses[c.ipKey]++
-			if c.prefix48Key != "" {
-				h.prefix48Addresses[c.prefix48Key]++
-			}
-			h.totalAddresses++
+			h.reserveAddress(c)
 		}
 
-		existing := value[c]
-		if opts.acceptAccount {
-			existing.acceptAccount = true
-		}
-		if opts.acceptTransaction {
-			existing.acceptTransaction = true
-		}
-		if opts.acceptLogs && !existing.acceptLogs {
-			h.logsSubscriberCount.Add(1)
-			existing.acceptLogs = true
-		}
-		value[c] = existing
+		h.mergeAddressOptions(value, address, c, opts)
 		if n := len(value); n >= addrSubRebuildFloor && n > h.addrSubPeak[address] {
 			h.addrSubPeak[address] = n
 		}
@@ -1172,6 +1251,24 @@ func (h *SocketHub) addAddressSubscriptions(addresses []string, c *client, opts 
 		h.clientAddrPeak[c] = n
 	}
 	h.storeTotalAddresses()
+}
+
+// mergeAddressOptions sets opts' set flags on c's subscription at address, leaving the
+// others as they were, and counts the pair if it newly accepts LOGS. The caller must hold
+// h.mu.
+func (h *SocketHub) mergeAddressOptions(subs map[*client]userOptions, address string, c *client, opts userOptions) {
+	existing := subs[c]
+	if opts.acceptAccount {
+		existing.acceptAccount = true
+	}
+	if opts.acceptTransaction {
+		existing.acceptTransaction = true
+	}
+	if opts.acceptLogs && !existing.acceptLogs {
+		h.addLogsSubscriber(address)
+		existing.acceptLogs = true
+	}
+	subs[c] = existing
 }
 
 // storeTotalAddresses updates the gauge mirror. The caller must hold h.mu.
@@ -1192,10 +1289,11 @@ func (h *SocketHub) deleteAll() {
 
 	h.closed = true
 	h.logsSubscriberCount.Store(0)
+	h.logsAddrs.Clear()
 	// Closed, not nil: nil means "no hub wired" and dispatchLogEvents treats that as
 	// "convert everything", while UseEventQueue stays true after shutdown — so unwiring
 	// would make every later block pay the full conversion for a LOGS event nothing drains.
-	indexer.SetLogsSubscriberChecker(indexer.NoLogsSubscribers)
+	indexer.SetLogsSubscriberChecker(indexer.NoLogsSubscribers())
 
 	for c := range h.clients {
 		c.Close()
@@ -1229,7 +1327,7 @@ func (h *SocketHub) handleClientDelete(c *client) {
 	for addr := range held {
 		clients := h.addressSubscription[addr]
 		if opts, has := clients[c]; has && opts.acceptLogs {
-			h.logsSubscriberCount.Add(-1)
+			h.removeLogsSubscriber(addr)
 		}
 		delete(clients, c)
 		h.shrinkAddrSub(addr, clients)
@@ -1419,7 +1517,7 @@ func (h *SocketHub) removeClientFromAddress(addr string, c *client, remove userO
 		existing.acceptTransaction = false
 	}
 	if remove.acceptLogs && existing.acceptLogs {
-		h.logsSubscriberCount.Add(-1)
+		h.removeLogsSubscriber(addr)
 		existing.acceptLogs = false
 	}
 	if !existing.acceptAccount && !existing.acceptTransaction && !existing.acceptLogs {
@@ -1477,6 +1575,16 @@ func (h *SocketHub) shrinkClientAddrs(c *client, held map[string]struct{}) {
 	}
 }
 
+// reserveAddress raises c's per-IP, /48 and node-wide counts for one newly added pair; the
+// inverse of releaseAddresses. The caller must hold h.mu.
+func (h *SocketHub) reserveAddress(c *client) {
+	h.ipAddresses[c.ipKey]++
+	if c.prefix48Key != "" {
+		h.prefix48Addresses[c.prefix48Key]++
+	}
+	h.totalAddresses++
+}
+
 // releaseAddresses lowers c's per-IP, /48 and node-wide counts by n released pairs, dropping
 // an entry at zero. The caller must hold h.mu and has already unindexed the pairs.
 func (h *SocketHub) releaseAddresses(c *client, n int) {
@@ -1493,5 +1601,13 @@ func releaseKey(counts map[string]int, key string, n int) {
 		counts[key] = left
 	} else {
 		delete(counts, key)
+	}
+}
+
+// warnMirrorLogsWithoutURL flags a mirror-logs request that can never take effect: without
+// a mirror URL there is no mirror to post to.
+func warnMirrorLogsWithoutURL(mirrorLogs bool, postConnectionURL string) {
+	if mirrorLogs && postConnectionURL == "" {
+		log.Warn("ws.NewHub", "msg", "MirrorLogs set without postConnectionURL; logs are not mirrored")
 	}
 }

@@ -329,6 +329,11 @@ VERSION:
 		Name:  "ws-conn-api-key",
 		Usage: "String option for the WS post connection api key. If set together with ws-conn-url, the websocket will send posts to AWS WS",
 	}
+
+	WSConnectionLogs = cli.BoolFlag{
+		Name:  "ws-conn-logs",
+		Usage: "Also post smart-contract logs events to the ws-conn-url mirror (off by default; needs ws-conn-url)",
+	}
 )
 
 // appVersion should be populated at build time using ldflags
@@ -407,6 +412,7 @@ func main() {
 		startWithInSync,
 		WSConnectionApiKey,
 		WSConnectionUrl,
+		WSConnectionLogs,
 	}
 
 	app.Authors = []cli.Author{

@@ -226,11 +226,17 @@ func (ep *eventsProcessor) dispatchTransactionEvents(txs []*data.Transaction) {
 // contract address, same as it does per-account for ACCOUNTS. The conversion is not
 // handed to the elastic worker: a queued work item would keep it in memory for as long
 // as Elasticsearch stalls, so the worker converts the logs itself when it takes the job.
+//
+// The conversion runs on the block-commit goroutine, so it is gated on someone receiving
+// it (see logsHaveReceiver): a block none of whose addresses has a LOGS subscriber is
+// neither converted nor sent. The gate is a block-level yes/no and the hub still filters
+// per entry: a false positive only costs a conversion, a false negative would starve a
+// subscriber.
 func (ep *eventsProcessor) dispatchLogEvents(pool *indexerData.Pool, txsMap map[string]*data.Transaction, blockTimestamp int64) {
 	if pool == nil || len(pool.Logs) == 0 {
 		return
 	}
-	if checker := GetLogsSubscriberChecker(); checker != nil && !checker() {
+	if !ep.logsHaveReceiver(pool.Logs) {
 		return
 	}
 
@@ -243,6 +249,77 @@ func (ep *eventsProcessor) dispatchLogEvents(pool *indexerData.Pool, txsMap map[
 		EvType:  LOGS,
 		Message: logsDB,
 	})
+}
+
+// logsHaveReceiver reports whether converting logs would reach anyone, per the installed
+// LogsSubscriberChecker: no checker (no hub wired) converts everything; a closed or empty
+// hub skips without encoding anything; a mirror that takes every entry converts; otherwise
+// the block converts only if one of its fan-out addresses has a LOGS subscriber.
+func (ep *eventsProcessor) logsHaveReceiver(logs []*nodeData.LogData) bool {
+	checker := GetLogsSubscriberChecker()
+	if checker == nil {
+		return true
+	}
+	if !checker.HasLogsSubscriberOrMirror() {
+		return false
+	}
+	if checker.MirrorsLogs() {
+		return true
+	}
+	return ep.anyLogAddressSubscribed(checker, logs)
+}
+
+// anyLogAddressSubscribed walks the addresses the hub fans each converted entry out to (see
+// logEntryAddresses in the websocket package): the log's address plus every non-empty event
+// address, so deploy/init and nested-contract events reach a subscriber of the event's
+// contract. It stops at the first subscribed address. checked holds the raw addresses
+// already looked up, so each distinct one is encoded at most once per block.
+func (ep *eventsProcessor) anyLogAddressSubscribed(checker LogsSubscriberChecker, logs []*nodeData.LogData) bool {
+	checked := make(map[string]struct{})
+	for _, txLog := range logs {
+		if txLog == nil || check.IfNil(txLog.LogHandler) {
+			continue
+		}
+		if ep.logHandlerSubscribed(checker, txLog.LogHandler, checked) {
+			return true
+		}
+	}
+	return false
+}
+
+// logHandlerSubscribed checks one log's fan-out addresses. The log address is checked even
+// when empty, as the hub keeps it; an event without an address is skipped, as the hub
+// drops it.
+func (ep *eventsProcessor) logHandlerSubscribed(checker LogsSubscriberChecker, logHandler nodeData.LogHandler, checked map[string]struct{}) bool {
+	if ep.addressSubscribed(checker, logHandler.GetAddress(), checked) {
+		return true
+	}
+	for _, event := range logHandler.GetLogEvents() {
+		if check.IfNil(event) || len(event.GetAddress()) == 0 {
+			continue
+		}
+		if ep.addressSubscribed(checker, event.GetAddress(), checked) {
+			return true
+		}
+	}
+	return false
+}
+
+// addressSubscribed encodes raw the way PrepareLogsForDB does and asks the checker about
+// it, unless raw was already checked for this block (and so had no subscriber). An empty
+// address encodes to "" without calling the converter, which would only log a size warning.
+func (ep *eventsProcessor) addressSubscribed(checker LogsSubscriberChecker, raw []byte, checked map[string]struct{}) bool {
+	key := string(raw)
+	if _, done := checked[key]; done {
+		return false
+	}
+	checked[key] = struct{}{}
+
+	encoded := ""
+	if len(raw) > 0 {
+		encoded = ep.addressPubkeyConverter.Encode(raw)
+	}
+	return checker.HasLogsSubscriber(encoded)
 }
 
 // dispatchAccountEventsFromAlteredAccounts uses GetExistingAccount so that

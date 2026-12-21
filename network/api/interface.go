@@ -18,6 +18,7 @@ type MainAPIHandler interface {
 	PprofEnabled() bool
 	WSConnectionURL() string
 	WSConnectionAPIKey() string
+	WSConnectionLogs() bool
 	WSMaxConnections() uint32
 	WSMaxConnectionsPerIP() uint32
 	WSMaxAddressesPerSubscribe() uint32

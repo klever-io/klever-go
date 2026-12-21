@@ -80,6 +80,11 @@ type Limits struct {
 	// PostQueueSize bounds pending mirror sends queued behind PostWorkers; 0 uses
 	// defaultPostQueueSize.
 	PostQueueSize int
+	// MirrorLogs also posts LOGS events to the mirror endpoint (one post per log entry).
+	// Off by default: the mirror never subscribed to LOGS, and a post per entry on an
+	// SC-heavy block shares the bounded post queue with ACCOUNTS/USER_TRANSACTIONS, which
+	// could then be dropped. Ignored when no mirror URL is configured.
+	MirrorLogs bool
 	// PingPeriod/PongWait override the /subscribe keepalive timings (0 = defaults). A hub's
 	// resolved values never change after construction, so client goroutines can read them
 	// off c.hub.limits with no synchronization — tests that need short timings build a
@@ -102,6 +107,7 @@ type resolvedLimits struct {
 	maxMessageSize              int64
 	postWorkers                 int
 	postQueueSize               int
+	mirrorLogs                  bool
 	pingPeriod                  time.Duration
 	pongWait                    time.Duration
 	subscribeRatePerSec         int
@@ -191,6 +197,7 @@ func (l Limits) resolve() resolvedLimits {
 		maxMessageSize:              readLimit,
 		postWorkers:                 postWorkers,
 		postQueueSize:               postQueueSize,
+		mirrorLogs:                  l.MirrorLogs,
 		pingPeriod:                  pingPeriod,
 		pongWait:                    pongWait,
 		subscribeRatePerSec:         subscribeRate,

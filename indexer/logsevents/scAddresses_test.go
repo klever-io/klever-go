@@ -148,3 +148,45 @@ func TestExtractDataFromLogs_LeavesTransactionsWithoutContractsAlone(t *testing.
 	require.False(t, withoutLog.HasLogs)
 	require.Nil(t, withoutLog.SCAddresses)
 }
+
+// TestExtractDataFromLogs_EncodesARepeatedContractOncePerCall pins the per-call encode
+// cache: a contract repeated across a block's logs is encoded once, and the cache does not
+// carry over to the next call on the same (reused) processor.
+func TestExtractDataFromLogs_EncodesARepeatedContractOncePerCall(t *testing.T) {
+	t.Parallel()
+
+	encodes := map[string]int{}
+	proc, err := logsevents.NewLogsAndEventsProcessor(logsevents.ArgsLogsAndEventsProcessor{
+		PubKeyConverter: &mock.PubkeyConverterStub{
+			EncodeCalled: func(pkBytes []byte) string {
+				encodes[string(pkBytes)]++
+				return hex.EncodeToString(pkBytes)
+			},
+			LenCalled: func() int { return 32 },
+		},
+		Marshalizer: &mock.MarshalizerMock{},
+		Hasher:      &mock.HasherMock{},
+	})
+	require.NoError(t, err)
+
+	contractA, contractB := scAddress(1), scAddress(2)
+	run := func() {
+		tx1 := &data.Transaction{Hash: hex.EncodeToString([]byte("h1"))}
+		tx2 := &data.Transaction{Hash: hex.EncodeToString([]byte("h2"))}
+		pool := &indexer.Pool{Logs: []*nodeData.LogData{
+			logFor("h1", contractA, contractB, contractA),
+			logFor("h2", contractA, contractA, contractB),
+			logFor("h1", contractB, contractA),
+		}}
+		proc.ExtractDataFromLogs(pool, []*data.Transaction{tx1, tx2}, 100)
+		require.Equal(t, []string{hex.EncodeToString(contractA), hex.EncodeToString(contractB)}, tx1.SCAddresses)
+	}
+
+	run()
+	require.Equal(t, 1, encodes[string(contractA)])
+	require.Equal(t, 1, encodes[string(contractB)])
+
+	run()
+	require.Equal(t, 2, encodes[string(contractA)], "the cache must not outlive one extract call")
+	require.Equal(t, 2, encodes[string(contractB)])
+}

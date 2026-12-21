@@ -56,4 +56,5 @@ type FacadeConfig struct {
 	PprofEnabled       bool   `yaml:"pprofEnabled"`
 	WSConnectionURL    string `yaml:"WSConnectionURL"`
 	WSConnectionAPIKey string `yaml:"WSConnectionAPIKey"`
+	WSConnectionLogs   bool   `yaml:"WSConnectionLogs"`
 }

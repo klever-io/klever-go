@@ -186,6 +186,7 @@ func RegisterRoutes(ctx context.Context, ws *gin.Engine, routesConfig config.API
 		var appStatusHandler core.AppStatusHandler
 		if ok {
 			postConnUrl, postConnApiKey = apiHandler.WSConnectionURL(), apiHandler.WSConnectionAPIKey()
+			hubLimits.MirrorLogs = apiHandler.WSConnectionLogs()
 			subscribeOpts.MaxConnections = apiHandler.WSMaxConnections()
 			subscribeOpts.MaxConnectionsPerIP = apiHandler.WSMaxConnectionsPerIP()
 			hubLimits.MaxAddressesPerSubscribe = wsocket.ClampUint32ToInt(apiHandler.WSMaxAddressesPerSubscribe())
@@ -216,8 +217,9 @@ func RegisterRoutes(ctx context.Context, ws *gin.Engine, routesConfig config.API
 		hub.SetAppStatusHandler(appStatusHandler)
 		// Wired synchronously here so no block committed before hub.StartServer's goroutine
 		// gets scheduled ever sees a nil checker; StartServer re-wires it (idempotently) once
-		// running, and deleteAll unwires it again on shutdown — see the comments there.
-		indexer.SetLogsSubscriberChecker(hub.HasLogsSubscriberOrMirror)
+		// running, and deleteAll replaces it on shutdown with the closed gate
+		// (indexer.NoLogsSubscribers()) — see the comments there.
+		indexer.SetLogsSubscriberChecker(hub)
 		wsocket.SubscribeTopics(ws, hub, subscribeOpts)
 		go hub.StartServer(ctx)
 	}

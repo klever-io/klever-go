@@ -23,6 +23,10 @@ type logsData struct {
 	txsMap    map[string]*data.Transaction
 	scDeploys map[string]*data.ScDeployInfo
 	alteredSC data.AlteredSmartContractsHandler
+	// encodedSC caches raw contract address -> bech32 for one extract call, so a contract
+	// repeated across a block's logs is encoded once. It lives in logsData, which
+	// newLogsData rebuilds per call, so it never grows across blocks.
+	encodedSC map[string]string
 }
 
 // ArgsLogsAndEventsProcessor  holds all dependencies required to create new instances of logsAndEventsProcessor
@@ -136,7 +140,7 @@ func (lep *logsAndEventsProcessor) smartContractAddresses(
 		if core.IsEmptyAddress(address) || !core.IsSmartContractAddress(address) {
 			return
 		}
-		add(lep.pubKeyConverter.Encode(address))
+		add(lep.encodeContract(address))
 	}
 
 	addIfContract(logAddress)
@@ -170,6 +174,7 @@ func newLogsData(
 	ld.timestamp = timestamp
 	ld.scDeploys = make(map[string]*data.ScDeployInfo)
 	ld.alteredSC = data.NewAlteredSmartContracts()
+	ld.encodedSC = make(map[string]string)
 
 	return ld
 }
@@ -253,7 +258,9 @@ func (lep *logsAndEventsProcessor) prepareLogsForDB(
 		// generate SC logs on its error path, see processIfErrorWithAddedLogs).
 		logsDB.Caller = tx.Sender
 		// Lowercased to match the "success"/"fail" the transactions index uses; the
-		// informativeLogs override writes the enum's own casing.
+		// informativeLogs override writes the enum's own casing. That override cannot fire
+		// in production today (writeLog/signalError are protected function names in the VM,
+		// see kvm/vmhost/contexts/validator.go), so the lowercasing is defensive.
 		logsDB.Status = strings.ToLower(tx.Status)
 		logsDB.ResultCode = tx.ResultCode
 	}
@@ -353,4 +360,15 @@ func createEventsProcessors(args ArgsLogsAndEventsProcessor) (full, lightweight 
 	}
 
 	return full, lightweight
+}
+
+// encodeContract returns the bech32 form of a contract address, encoding each distinct
+// address once per call and serving repeats from the per-call cache.
+func (lep *logsAndEventsProcessor) encodeContract(address []byte) string {
+	encoded, ok := lep.logsData.encodedSC[string(address)]
+	if !ok {
+		encoded = lep.pubKeyConverter.Encode(address)
+		lep.logsData.encodedSC[string(address)] = encoded
+	}
+	return encoded
 }
