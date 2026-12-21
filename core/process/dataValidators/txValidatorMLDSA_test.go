@@ -46,7 +46,9 @@ func TestTxValidator_MLDSA44ReadsTheSendersKey(t *testing.T) {
 						{Address: id, Weight: 1, Algorithm: uint32(keyid.MLDSA44)},
 					}}}
 					if keyStored {
-						require.NoError(t, acc.SaveKeyValue(kapps.PermissionKeyStorageKey(id), public))
+						// SaveKeyValue appends to the value it is given: a full slice keeps
+						// the parallel subtests off the shared key's spare capacity
+						require.NoError(t, acc.SaveKeyValue(kapps.PermissionKeyStorageKey(id), public[:len(public):len(public)]))
 					}
 					return acc, nil
 				},
