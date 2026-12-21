@@ -268,7 +268,7 @@ func (ei *elasticProcessor) createIndexTemplates(indexTemplates map[string]*byte
 func (ei *elasticProcessor) createIndexes() error {
 	indexes := []string{txIndex, blockIndex, accountsIndex, accountsKDAIndex, assetsIndex, proposalsIndex, accountsHistoryIndex, accountsKDAHistoryIndex, peersAccountsIndex, kdaPoolsIndex, iTOsIndex}
 	for _, index := range indexes {
-		indexName := fmt.Sprintf("%s-000001", index)
+		indexName := firstIndexName(index)
 		err := ei.elasticClient.CheckAndCreateIndex(indexName)
 		if err != nil {
 			log.Error("check and create index", "indexName", indexName, "err", err)
@@ -276,6 +276,11 @@ func (ei *elasticProcessor) createIndexes() error {
 		}
 	}
 	return nil
+}
+
+// firstIndexName is the concrete index created behind an alias.
+func firstIndexName(alias string) string {
+	return alias + "-000001"
 }
 
 // createDeclaredIndexes creates the enabled indexes whose mapping goes in the create request.
@@ -294,7 +299,7 @@ func (ei *elasticProcessor) createDeclaredIndexes() error {
 			continue
 		}
 
-		indexName := fmt.Sprintf("%s-000001", index.name)
+		indexName := firstIndexName(index.name)
 		err := ei.elasticClient.CheckAndCreateAliasedIndex(index.name, indexName, index.body)
 		if err != nil {
 			log.Error("check and create aliased index", "indexName", indexName, "err", err)
@@ -346,7 +351,7 @@ func (ei *elasticProcessor) createAliases() error {
 		iTOsIndex,
 	}
 	for _, index := range indexes {
-		indexName := fmt.Sprintf("%s-000001", index)
+		indexName := firstIndexName(index)
 		err := ei.elasticClient.CheckAndCreateAlias(index, indexName)
 		if err != nil {
 			log.Error("check and create alias", "err", err)
