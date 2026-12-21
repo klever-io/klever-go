@@ -45,6 +45,22 @@ func newPQKey(t *testing.T, seedByte byte) pqKey {
 	return pqKey{publicKey: public, id: id, proof: proof}
 }
 
+// proofRefusedText is the receipt for any proof of possession that doesn't verify
+const proofRefusedText = "invalid signer proof of possession: it does not verify for algorithm 1"
+
+// signPossessionWithTxContext signs the key's possession message under the transaction context,
+// which registration must refuse
+func signPossessionWithTxContext(t *testing.T, seedByte byte, id []byte) []byte {
+	t.Helper()
+	private, err := mldsa.NewPrivateKey(mldsa.MLDSA44(), bytes.Repeat([]byte{seedByte}, 32))
+	require.NoError(t, err)
+	message, err := keyid.PossessionMessage(id)
+	require.NoError(t, err)
+	proof, err := private.SignDeterministic(message, &mldsa.Options{Context: mldsa44.Context})
+	require.NoError(t, err)
+	return proof
+}
+
 // withProof lists the key with its bytes and proof, as an update that adds it does
 func (k pqKey) withProof(weight int64) *transaction.AccKey {
 	return &transaction.AccKey{
@@ -243,6 +259,8 @@ func TestUpdatePermission_RefusesBadNewKeys(t *testing.T) {
 	edWithKey.PublicKey = bytes.Repeat([]byte{0x0b}, 32)
 	edWithProof := ed25519Signer(0x0b)
 	edWithProof.Proof = key.proof
+	txContextProof := key.withProof(1)
+	txContextProof.Proof = signPossessionWithTxContext(t, 1, key.id)
 
 	// text pins receipts that name an algorithm or a size: they are consensus output, so they
 	// never take their wording from the keyid package
@@ -251,16 +269,17 @@ func TestUpdatePermission_RefusesBadNewKeys(t *testing.T) {
 		want   error
 		text   string
 	}{
-		"no proof":                  {noProof, ErrInvalidSignerProof, ""},
-		"another key's proof":       {otherProof, ErrInvalidSignerProof, ""},
-		"public key one byte short": {shortKey, ErrInvalidSignerPublicKey, "invalid signer public key: 1311 bytes, want 1312"},
-		"address not the key id":    {wrongID, ErrInvalidSignerPublicKey, ""},
-		"new key without its bytes": {noKey, ErrInvalidSignerPublicKey, ""},
-		"ML-DSA-65 not enabled":     {notEnabled, ErrSignerAlgorithmNotEnabled, "signer algorithm not enabled: algorithm 2"},
-		"unknown algorithm":         {unknown, ErrSignerAlgorithmNotEnabled, "signer algorithm not enabled: algorithm 99"},
-		"negative algorithm":        {negative, ErrSignerAlgorithmNotEnabled, "signer algorithm not enabled: algorithm 4294967295"},
-		"ed25519 with a public key": {edWithKey, ErrUnexpectedSignerKeyBytes, ""},
-		"ed25519 with a proof":      {edWithProof, ErrUnexpectedSignerKeyBytes, ""},
+		"no proof":                   {noProof, ErrInvalidSignerProof, proofRefusedText},
+		"another key's proof":        {otherProof, ErrInvalidSignerProof, proofRefusedText},
+		"proof under the tx context": {txContextProof, ErrInvalidSignerProof, proofRefusedText},
+		"public key one byte short":  {shortKey, ErrInvalidSignerPublicKey, "invalid signer public key: 1311 bytes, want 1312"},
+		"address not the key id":     {wrongID, ErrInvalidSignerPublicKey, ""},
+		"new key without its bytes":  {noKey, ErrInvalidSignerPublicKey, ""},
+		"ML-DSA-65 not enabled":      {notEnabled, ErrSignerAlgorithmNotEnabled, "signer algorithm not enabled: algorithm 2"},
+		"unknown algorithm":          {unknown, ErrSignerAlgorithmNotEnabled, "signer algorithm not enabled: algorithm 99"},
+		"negative algorithm":         {negative, ErrSignerAlgorithmNotEnabled, "signer algorithm not enabled: algorithm 4294967295"},
+		"ed25519 with a public key":  {edWithKey, ErrUnexpectedSignerKeyBytes, ""},
+		"ed25519 with a proof":       {edWithProof, ErrUnexpectedSignerKeyBytes, ""},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {

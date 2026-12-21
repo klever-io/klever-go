@@ -222,7 +222,8 @@ func verifyPossession(key listedKey) error {
 		return err
 	}
 	if err = pqsig.VerifyProof(key.algorithm, key.publicKey, message, key.proof); err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalidSignerProof, err)
+		// fixed text, not the verifier's: receipts carry it and are consensus output
+		return fmt.Errorf("%w: it does not verify for %s", ErrInvalidSignerProof, algorithmText(key.algorithm))
 	}
 	return nil
 }
