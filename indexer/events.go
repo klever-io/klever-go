@@ -37,8 +37,11 @@ type LogsSubscriberChecker interface {
 var logsSubscriberChecker atomic.Value // holds a *LogsSubscriberChecker
 
 // SetLogsSubscriberChecker installs the checker dispatchLogEvents consults before paying
-// the full bech32/hex-encoding conversion cost on the block-commit goroutine, so a block
-// with many SC events costs nothing extra when nobody would receive them. A nil checker
+// the full bech32/hex-encoding conversion cost on the block-commit goroutine, so that
+// conversion is skipped when nobody would receive the logs. The gate skips only that
+// conversion: the per-tx log pass (ExtractTransactionDataFromLogs in
+// eventsProcessor.SaveBlock) still runs on every websocket block, because the transactions
+// payload reports the fields it sets. A nil checker
 // means "no hub wired" and converts every block; a hub that is shutting down must install
 // NoLogsSubscribers instead, so later blocks skip the conversion rather than pay for a
 // LOGS event nothing drains.

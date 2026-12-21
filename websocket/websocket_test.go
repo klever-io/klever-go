@@ -1525,8 +1525,9 @@ func TestDeleteAll_ClosesLogsGate(t *testing.T) {
 // subscribed address still receives its own envelope carrying the same payload.
 func TestDispatchLogEntry_MirrorOncePerEntryAndSharedPayload(t *testing.T) {
 	hub := NewHub("http://mirror.example", "", nil, Limits{MirrorLogs: true})
-	c := newTestClient(hub)
-	require.NoError(t, hub.HandleClientInsertion([]indexer.EventType{indexer.LOGS}, []string{"klv1deployer", "klv1newcontract"}, c))
+	c1, c2 := newTestClient(hub), newTestClient(hub)
+	require.NoError(t, hub.HandleClientInsertion([]indexer.EventType{indexer.LOGS}, []string{"klv1deployer"}, c1))
+	require.NoError(t, hub.HandleClientInsertion([]indexer.EventType{indexer.LOGS}, []string{"klv1newcontract"}, c2))
 
 	entry := &data.Logs{
 		ID:      "txhash1",
@@ -1543,7 +1544,7 @@ func TestDispatchLogEntry_MirrorOncePerEntryAndSharedPayload(t *testing.T) {
 	assert.Equal(t, "klv1deployer", mirrored.Address, "the mirror copy is posted under entry.Address")
 
 	got := map[string]*Send{}
-	for i := 0; i < 2; i++ {
+	for _, c := range []*client{c1, c2} {
 		s := awaitSend(t, c)
 		got[s.Address] = s
 	}
@@ -1552,7 +1553,65 @@ func TestDispatchLogEntry_MirrorOncePerEntryAndSharedPayload(t *testing.T) {
 	assert.JSONEq(t, string(mirrored.Data), string(got["klv1deployer"].Data))
 	assert.JSONEq(t, string(mirrored.Data), string(got["klv1newcontract"].Data))
 	assert.Equal(t, "txhash1", got["klv1newcontract"].Hash)
-	assert.Empty(t, c.out, "no delivery for the unsubscribed klv1inner address")
+	assert.Empty(t, c1.out, "no delivery for the unsubscribed klv1inner address")
+	assert.Empty(t, c2.out)
+}
+
+func dispatchLogsTo(hub *SocketHub, entry *data.Logs) {
+	hub.dispatchLogEntry(indexer.LOGS, entry, func(o userOptions) bool { return o.acceptLogs })
+}
+
+// TestDispatchLogEntry_OneCopyPerClient pins the per-client de-dup: a client matching
+// several of an entry's addresses gets one message, under the first matched address
+// (entry.Address, then event order), deterministically.
+func TestDispatchLogEntry_OneCopyPerClient(t *testing.T) {
+	entry := &data.Logs{
+		ID:      "txhash1",
+		Address: "klv1entry",
+		Events: []*data.Event{
+			{Address: "klv1ev1", Identifier: "a"},
+			{Address: "klv1ev2", Identifier: "b"},
+			{Address: "klv1ev1", Identifier: "c"},
+		},
+	}
+	subscribe := func(hub *SocketHub, addrs ...string) *client {
+		c := newTestClient(hub)
+		require.NoError(t, hub.HandleClientInsertion([]indexer.EventType{indexer.LOGS}, addrs, c))
+		return c
+	}
+
+	for i := 0; i < 20; i++ {
+		hub := NewHub("", "", nil)
+		both := subscribe(hub, "klv1ev2", "klv1entry")
+		twoEvents := subscribe(hub, "klv1ev2", "klv1ev1")
+		other := subscribe(hub, "klv1ev2")
+		dispatchLogsTo(hub, entry)
+
+		assert.Equal(t, "klv1entry", awaitSend(t, both).Address)
+		assert.Empty(t, both.out)
+		assert.Equal(t, "klv1ev1", awaitSend(t, twoEvents).Address)
+		assert.Empty(t, twoEvents.out)
+		assert.Equal(t, "klv1ev2", awaitSend(t, other).Address)
+		assert.Empty(t, other.out)
+	}
+}
+
+func TestDispatchLogEntry_DifferentClientsDifferentAddresses(t *testing.T) {
+	hub := NewHub("", "", nil)
+	c1, c2 := newTestClient(hub), newTestClient(hub)
+	require.NoError(t, hub.HandleClientInsertion([]indexer.EventType{indexer.LOGS}, []string{"klv1entry"}, c1))
+	require.NoError(t, hub.HandleClientInsertion([]indexer.EventType{indexer.LOGS}, []string{"klv1ev1"}, c2))
+	dispatchLogsTo(hub, &data.Logs{ID: "h", Address: "klv1entry", Events: []*data.Event{{Address: "klv1ev1"}}})
+
+	assert.Equal(t, "klv1entry", awaitSend(t, c1).Address)
+	assert.Equal(t, "klv1ev1", awaitSend(t, c2).Address)
+	assert.Empty(t, c1.out)
+	assert.Empty(t, c2.out)
+}
+
+func TestLogEntryAddresses_OrderedDeduped(t *testing.T) {
+	entry := &data.Logs{Address: "e", Events: []*data.Event{nil, {Address: ""}, {Address: "b"}, {Address: "e"}, {Address: "a"}, {Address: "b"}}}
+	assert.Equal(t, []string{"e", "b", "a"}, logEntryAddresses(entry))
 }
 
 // TestDispatchLogEntry_MirrorLogsOptIn pins the opt-in: a configured mirror receives LOGS

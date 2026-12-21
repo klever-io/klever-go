@@ -52,6 +52,9 @@ const (
 	// peerFailLogOp labels the shutdown summaries for the peer-driven failure budgets.
 	peerFailLogOp = "ws.peerFailures"
 
+	// logCtxEventReceive labels the log lines emitted while handling a received event.
+	logCtxEventReceive = "ws.EventReceive"
+
 	// postMirrorLogOp labels every line about the HTTP mirror: queue drops, shutdown, and
 	// post failures.
 	postMirrorLogOp = "ws.EventReceive.postWSConnection"
@@ -508,7 +511,7 @@ func (h *SocketHub) broadcastToSubscription(parsed *Send, subscription map[*clie
 func (h *SocketHub) marshalAndPost(evType indexer.EventType, address, hash string, message interface{}) *Send {
 	parsed, err := marshalMessage(evType, address, hash, message)
 	if err != nil {
-		log.Error("ws.EventReceive", "cannot marshal message", err.Error())
+		log.Error(logCtxEventReceive, "cannot marshal message", err.Error())
 		return nil
 	}
 	h.asyncPost(parsed)
@@ -621,7 +624,7 @@ func (h *SocketHub) handleAccountsEvent(event indexer.Event) {
 func (h *SocketHub) handleLogsEvent(event indexer.Event) {
 	logs, ok := event.Message.([]*data.Logs)
 	if !ok {
-		log.Error("ws.EventReceive", "err", "cannot convert message to []*data.Logs")
+		log.Error(logCtxEventReceive, "err", "cannot convert message to []*data.Logs")
 		return
 	}
 	acceptLogs := func(opts userOptions) bool { return opts.acceptLogs }
@@ -634,27 +637,20 @@ func (h *SocketHub) handleLogsEvent(event indexer.Event) {
 }
 
 // dispatchLogEntry fans one log entry out to every subscriber of any address it is
-// relevant to (see logEntryAddresses). The entry is marshalled once and the same bytes are
-// shared by every per-address envelope, so K fan-out addresses cost K cheap envelope
-// allocations rather than K full json.Marshal passes on the hub goroutine. The mirror, only
-// if configured and opted in to LOGS (Limits.MirrorLogs), gets exactly one POST per entry (under entry.Address) — it is a firehose
-// copy of the entry, not a per-subscriber delivery, so extra copies differing only in the
-// envelope address would just crowd the bounded postQueue.
+// relevant to (see logEntryAddresses). Each client receives the entry at most once, under the
+// first matched address in that order (entry.Address wins when the client watches it). The
+// entry is marshalled once and the same bytes are shared by every per-address envelope, so K
+// fan-out addresses cost K cheap envelope allocations rather than K full json.Marshal passes
+// on the hub goroutine. The mirror, only when configured and opted in to LOGS
+// (Limits.MirrorLogs), gets exactly one POST per entry (under entry.Address): it is a
+// firehose copy of the entry, not a per-subscriber delivery, so extra copies differing only
+// in the envelope address would just crowd the bounded postQueue.
 //
 // entry.ID is the hex-encoded hash of the transaction that produced this log (already
 // computed for the Elasticsearch-facing shape), reused as the envelope hash so a subscriber
 // can correlate a log back to its transaction.
 func (h *SocketHub) dispatchLogEntry(evType indexer.EventType, entry *data.Logs, acceptLogs func(userOptions) bool) {
-	type target struct {
-		address string
-		clients []*client
-	}
-	var targets []target
-	for address := range logEntryAddresses(entry) {
-		if clients := h.subscribersFor(address, acceptLogs); len(clients) > 0 {
-			targets = append(targets, target{address: address, clients: clients})
-		}
-	}
+	targets := h.logTargets(entry, acceptLogs)
 	mirror := h.mirrorsLogs()
 	if len(targets) == 0 && !mirror {
 		return
@@ -662,7 +658,7 @@ func (h *SocketHub) dispatchLogEntry(evType indexer.EventType, entry *data.Logs,
 
 	raw, err := json.Marshal(entry)
 	if err != nil {
-		log.Error("ws.EventReceive", "cannot marshal message", err.Error())
+		log.Error(logCtxEventReceive, "cannot marshal message", err.Error())
 		return
 	}
 
@@ -679,7 +675,35 @@ func (h *SocketHub) dispatchLogEntry(evType indexer.EventType, entry *data.Logs,
 	}
 }
 
-// logEntryAddresses returns the distinct set of addresses a log entry is relevant to:
+// logTarget is one envelope address and the clients that receive the entry under it.
+type logTarget struct {
+	address string
+	clients []*client
+}
+
+// logTargets groups the subscribers of entry's addresses, in logEntryAddresses order, giving
+// each client only under the first address it matched.
+func (h *SocketHub) logTargets(entry *data.Logs, acceptLogs func(userOptions) bool) []logTarget {
+	var targets []logTarget
+	delivered := map[*client]struct{}{}
+	for _, address := range logEntryAddresses(entry) {
+		var fresh []*client
+		for _, c := range h.subscribersFor(address, acceptLogs) {
+			if _, done := delivered[c]; done {
+				continue
+			}
+			delivered[c] = struct{}{}
+			fresh = append(fresh, c)
+		}
+		if len(fresh) > 0 {
+			targets = append(targets, logTarget{address: address, clients: fresh})
+		}
+	}
+	return targets
+}
+
+// logEntryAddresses returns the ordered, de-duplicated addresses a log entry is relevant to
+// (entry.Address first, then each non-empty event address in event order):
 // entry.Address (for a deploy tx this is the deployer — see getLogAddressByTx in
 // core/process/transactionLog — for any other tx, the invoked contract) plus each
 // individual event's own Address. A deploy tx's init events carry the new contract's own
@@ -688,9 +712,9 @@ func (h *SocketHub) dispatchLogEntry(evType indexer.EventType, entry *data.Logs,
 // any nested cross-contract call's inner contract (see websocket/README.md's former "Known
 // Limitations" entry on this, now resolved by delivering under both addresses).
 //
-// This can dispatch one entry to more than one address (up to 1+len(entry.Events) distinct
-// addresses); the entry is marshalled once and mirrored once regardless (see
-// dispatchLogEntry), so each extra address only costs an envelope and a send per subscriber.
+// An entry can be relevant to up to 1+len(entry.Events) distinct addresses, but
+// dispatchLogEntry sends each client at most one copy, under the first address in this
+// order that the client watches; the entry is marshalled once and mirrored once regardless.
 // Deliberately uncapped: an event.Address is not chosen freely by the tx sender — it is the
 // contract that wrote the log (runtime.GetContextAddress()), or, for node-generated system
 // logs, a wallet fixed by the protocol (a KDA transfer's caller, the sender of an internal
@@ -698,13 +722,18 @@ func (h *SocketHub) dispatchLogEntry(evType indexer.EventType, entry *data.Logs,
 // therefore cost the tx real gas to produce, same as the event count itself already does —
 // not a free amplification lever under current gas economics. Revisit if that ever changes
 // (e.g. a gas-schedule change cheapening cross-contract calls or logging).
-func logEntryAddresses(entry *data.Logs) map[string]struct{} {
-	addresses := map[string]struct{}{entry.Address: {}}
+func logEntryAddresses(entry *data.Logs) []string {
+	addresses := []string{entry.Address}
+	seen := map[string]struct{}{entry.Address: {}}
 	for _, evt := range entry.Events {
 		if evt == nil || evt.Address == "" {
 			continue
 		}
-		addresses[evt.Address] = struct{}{}
+		if _, dup := seen[evt.Address]; dup {
+			continue
+		}
+		seen[evt.Address] = struct{}{}
+		addresses = append(addresses, evt.Address)
 	}
 	return addresses
 }
