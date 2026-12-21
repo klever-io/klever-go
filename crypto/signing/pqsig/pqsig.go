@@ -49,7 +49,8 @@ func VerifyProof(alg keyid.Algorithm, publicKey, message, proof []byte) error {
 func verifyWith(table map[keyid.Algorithm]verifier, alg keyid.Algorithm, publicKey, message, signature []byte) error {
 	verify, ok := table[alg]
 	if !ok {
-		return fmt.Errorf("%w: %s", ErrUnsupportedAlgorithm, alg)
+		// a number, not alg's name: receipts carry this text and are consensus output
+		return fmt.Errorf("%w: algorithm %d", ErrUnsupportedAlgorithm, uint32(alg))
 	}
 	return verify(publicKey, message, signature)
 }

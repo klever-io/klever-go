@@ -3311,7 +3311,8 @@ type AccKey struct {
 	Algorithm SignatureAlgorithm `protobuf:"varint,3,opt,name=algorithm,proto3,enum=proto.SignatureAlgorithm" json:"algorithm,omitempty"`
 	PublicKey []byte             `protobuf:"bytes,4,opt,name=publicKey,proto3" json:"publicKey,omitempty"`
 	// proof is the new key's proof of possession: its signature over
-	// keyid.PossessionMessage(address), with the transaction context. It is required
+	// keyid.PossessionMessage(address), with its own context (mldsa44.ProofContext for
+	// ML-DSA-44), never the transaction one. It is required
 	// when the update adds a non-ed25519 key the account doesn't already store, and is
 	// never stored (PQSignaturesV1).
 	Proof         []byte `protobuf:"bytes,5,opt,name=proof,proto3" json:"proof,omitempty"`

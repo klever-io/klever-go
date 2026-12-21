@@ -382,7 +382,8 @@ message AccKey {
     SignatureAlgorithm algorithm = 3 [json_name = "algorithm"];
     bytes              publicKey = 4 [json_name = "publicKey"];
     // proof is the new key's proof of possession: its signature over
-    // keyid.PossessionMessage(address), with the transaction context. It is required
+    // keyid.PossessionMessage(address), with its own context (mldsa44.ProofContext for
+    // ML-DSA-44), never the transaction one. It is required
     // when the update adds a non-ed25519 key the account doesn't already store, and is
     // never stored (PQSignaturesV1).
     bytes              proof     = 5 [json_name = "proof"];
