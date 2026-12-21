@@ -1,6 +1,7 @@
 // Package pqsig verifies signatures from the non-ed25519 permission key algorithms a node
-// supports. Account registration (the proof of possession) and the transaction signature
-// envelope share it, so both accept exactly the same algorithms and signatures.
+// supports. Account registration (the proof of possession, VerifyProof) and the transaction
+// signature envelope (Verify) share it, so both accept exactly the same algorithms. Each signs
+// under its own context, so a proof never verifies as a transaction signature or the reverse.
 //
 // Which algorithms are enabled at an epoch is a fork rule and stays with the callers:
 // Supported only says this binary can verify the algorithm.
