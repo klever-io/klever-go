@@ -558,11 +558,11 @@ func Test_CheckStateAvailable(t *testing.T) {
 	}
 }
 
-func newStateRootTestProcessor(rootHash func() ([]byte, error)) *baseProcessor {
+func newStateRootTestProcessor(accountsRootHash, kAppsRootHash func() ([]byte, error)) *baseProcessor {
 	return &baseProcessor{
 		accountsDB: map[state.AccountsDbIdentifier]state.AccountsAdapter{
-			state.UserAccountsState: &mock.AccountsStub{RootHashCalled: rootHash},
-			state.KAppAccountsState: &mock.AccountsStub{RootHashCalled: rootHash},
+			state.UserAccountsState: &mock.AccountsStub{RootHashCalled: accountsRootHash},
+			state.KAppAccountsState: &mock.AccountsStub{RootHashCalled: kAppsRootHash},
 		},
 	}
 }
@@ -570,38 +570,49 @@ func newStateRootTestProcessor(rootHash func() ([]byte, error)) *baseProcessor {
 func Test_verifyStateRoot(t *testing.T) {
 	t.Parallel()
 
-	computedRoot := make([]byte, 32)
-	computedRoot[0] = 7
+	// each trie has its own root, so a verifier reading the other trie fails the test
+	accountsRoot := make([]byte, 32)
+	accountsRoot[0] = 7
+	kAppsRoot := make([]byte, 32)
+	kAppsRoot[0] = 9
 	otherRoot := make([]byte, 32)
 	otherRoot[0] = 1
 
-	failingRootHash := func() ([]byte, error) { return nil, errors.New("root hash failed") }
-	healthyRootHash := func() ([]byte, error) { return computedRoot, nil }
+	failing := func() ([]byte, error) { return nil, errors.New("root hash failed") }
+	accountsHealthy := func() ([]byte, error) { return accountsRoot, nil }
+	kAppsHealthy := func() ([]byte, error) { return kAppsRoot, nil }
 
 	tests := []struct {
-		name       string
-		rootHash   func() ([]byte, error)
-		headerRoot []byte
-		want       bool
+		name         string
+		accounts     func() ([]byte, error)
+		kApps        func() ([]byte, error)
+		headerRoot   []byte
+		wantAccounts bool
+		wantKApps    bool
 	}{
 		// a trie whose root cannot be computed matches no header root (KLC-3113)
-		{name: "root hash fails, nil header root", rootHash: failingRootHash, headerRoot: nil, want: false},
-		{name: "root hash fails, empty header root", rootHash: failingRootHash, headerRoot: []byte{}, want: false},
-		{name: "root hash fails, 32-byte header root", rootHash: failingRootHash, headerRoot: otherRoot, want: false},
-		{name: "healthy trie, matching header root", rootHash: healthyRootHash, headerRoot: computedRoot, want: true},
-		{name: "healthy trie, different header root", rootHash: healthyRootHash, headerRoot: otherRoot, want: false},
-		{name: "healthy trie, nil header root", rootHash: healthyRootHash, headerRoot: nil, want: false},
-		{name: "healthy trie, empty header root", rootHash: healthyRootHash, headerRoot: []byte{}, want: false},
+		{name: "both fail, nil header root", accounts: failing, kApps: failing, headerRoot: nil},
+		{name: "both fail, empty header root", accounts: failing, kApps: failing, headerRoot: []byte{}},
+		{name: "both fail, 32-byte header root", accounts: failing, kApps: failing, headerRoot: otherRoot},
+		{name: "accounts fails, kapps healthy, nil header root", accounts: failing, kApps: kAppsHealthy, headerRoot: nil},
+		{name: "accounts fails, kapps healthy, kapps root", accounts: failing, kApps: kAppsHealthy, headerRoot: kAppsRoot, wantKApps: true},
+		{name: "accounts healthy, kapps fails, empty header root", accounts: accountsHealthy, kApps: failing, headerRoot: []byte{}},
+		{name: "accounts healthy, kapps fails, accounts root", accounts: accountsHealthy, kApps: failing, headerRoot: accountsRoot, wantAccounts: true},
+		{name: "both healthy, accounts root", accounts: accountsHealthy, kApps: kAppsHealthy, headerRoot: accountsRoot, wantAccounts: true},
+		{name: "both healthy, kapps root", accounts: accountsHealthy, kApps: kAppsHealthy, headerRoot: kAppsRoot, wantKApps: true},
+		{name: "both healthy, different header root", accounts: accountsHealthy, kApps: kAppsHealthy, headerRoot: otherRoot},
+		{name: "both healthy, nil header root", accounts: accountsHealthy, kApps: kAppsHealthy, headerRoot: nil},
+		{name: "both healthy, empty header root", accounts: accountsHealthy, kApps: kAppsHealthy, headerRoot: []byte{}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			bp := newStateRootTestProcessor(tt.rootHash)
+			bp := newStateRootTestProcessor(tt.accounts, tt.kApps)
 
-			assert.Equal(t, tt.want, bp.verifyStateRootAccount(tt.headerRoot), "verifyStateRootAccount")
-			assert.Equal(t, tt.want, bp.verifyStateRootKApp(tt.headerRoot), "verifyStateRootKApp")
+			assert.Equal(t, tt.wantAccounts, bp.verifyStateRootAccount(tt.headerRoot), "verifyStateRootAccount")
+			assert.Equal(t, tt.wantKApps, bp.verifyStateRootKApp(tt.headerRoot), "verifyStateRootKApp")
 		})
 	}
 }
