@@ -40,7 +40,7 @@ func newPQKey(t *testing.T, seedByte byte) pqKey {
 	require.NoError(t, err)
 	message, err := keyid.PossessionMessage(id)
 	require.NoError(t, err)
-	proof, err := private.SignDeterministic(message, &mldsa.Options{Context: mldsa44.Context})
+	proof, err := private.SignDeterministic(message, &mldsa.Options{Context: mldsa44.ProofContext})
 	require.NoError(t, err)
 	return pqKey{publicKey: public, id: id, proof: proof}
 }
@@ -328,7 +328,7 @@ func TestUpdatePermission_AStoredKeyMayBeResent(t *testing.T) {
 	require.NoError(t, err)
 	foreign := key.withProof(1)
 	foreign.PublicKey = other.publicKey
-	foreign.Proof, err = private.SignDeterministic(message, &mldsa.Options{Context: mldsa44.Context})
+	foreign.Proof, err = private.SignDeterministic(message, &mldsa.Options{Context: mldsa44.ProofContext})
 	require.NoError(t, err)
 	_, err = accKapp.UpdatePermission(pqOwnerAddress, pqOwnerAddress, update(ownerPermission(2, ed25519Signer(0x0a), foreign)))
 	assert.EqualError(t, err, "invalid signer public key: the address is not the key id of the public key")

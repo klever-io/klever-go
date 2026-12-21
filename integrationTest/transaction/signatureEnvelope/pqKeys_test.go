@@ -39,7 +39,7 @@ func newMLDSAKey(t *testing.T, seedByte byte) mldsaKey {
 	require.NoError(t, err)
 	message, err := keyid.PossessionMessage(id)
 	require.NoError(t, err)
-	proof, err := private.SignDeterministic(message, &mldsa.Options{Context: mldsa44.Context})
+	proof, err := private.SignDeterministic(message, &mldsa.Options{Context: mldsa44.ProofContext})
 	require.NoError(t, err)
 	return mldsaKey{private: private, public: public, id: id, proof: proof}
 }

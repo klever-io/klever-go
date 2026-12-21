@@ -217,7 +217,7 @@ func verifyPossession(key listedKey) error {
 	if err != nil {
 		return err
 	}
-	if err = pqsig.Verify(key.algorithm, key.publicKey, message, key.proof); err != nil {
+	if err = pqsig.VerifyProof(key.algorithm, key.publicKey, message, key.proof); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidSignerProof, err)
 	}
 	return nil

@@ -23,6 +23,11 @@ var verifiers = map[keyid.Algorithm]verifier{
 	keyid.MLDSA44: mldsa44.Verify,
 }
 
+// proofVerifiers check proofs of possession, under each algorithm's proof context
+var proofVerifiers = map[keyid.Algorithm]verifier{
+	keyid.MLDSA44: mldsa44.VerifyProof,
+}
+
 // Supported reports whether this node verifies alg. Ed25519 is not listed: it keeps its
 // own verifier, through the node's key generator and single signer.
 func Supported(alg keyid.Algorithm) bool {
@@ -30,9 +35,19 @@ func Supported(alg keyid.Algorithm) bool {
 	return ok
 }
 
-// Verify checks signature by publicKey over message under alg
+// Verify checks a transaction signature by publicKey over message under alg
 func Verify(alg keyid.Algorithm, publicKey, message, signature []byte) error {
-	verify, ok := verifiers[alg]
+	return verifyWith(verifiers, alg, publicKey, message, signature)
+}
+
+// VerifyProof checks a proof of possession by publicKey over message under alg. A proof is
+// signed with its own context, never the transaction one.
+func VerifyProof(alg keyid.Algorithm, publicKey, message, proof []byte) error {
+	return verifyWith(proofVerifiers, alg, publicKey, message, proof)
+}
+
+func verifyWith(table map[keyid.Algorithm]verifier, alg keyid.Algorithm, publicKey, message, signature []byte) error {
+	verify, ok := table[alg]
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrUnsupportedAlgorithm, alg)
 	}

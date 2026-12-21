@@ -63,6 +63,7 @@ type file struct {
 	InvalidNote  string   `json:"invalidNote"`
 	Invalid      []vector `json:"invalid"`
 	PossessNote  string   `json:"possessionNote"`
+	ProofContext string   `json:"possessionContext"`
 	Possession   []vector `json:"possession"`
 	PossessBad   []vector `json:"possessionInvalid"`
 	IndependNote string   `json:"independentCheckNote"`
@@ -237,7 +238,7 @@ func invalidRows(keys []key) ([]vector, error) {
 }
 
 // possessionRows signs each key's possession message, and makes proofs that must fail: by another
-// key, over another key's message, and without the context
+// key, over another key's message, without a context, and with the transaction context
 func possessionRows(keys []key) ([]vector, []vector, error) {
 	valid := make([]vector, 0, len(keys))
 	messages := make([][]byte, 0, len(keys))
@@ -251,15 +252,19 @@ func possessionRows(keys []key) ([]vector, []vector, error) {
 	}
 
 	k, other := keys[1], keys[2]
-	byOther, err := sign(other, messages[1], mldsa44.Context)
+	byOther, err := sign(other, messages[1], mldsa44.ProofContext)
 	if err != nil {
 		return nil, nil, err
 	}
-	otherMessage, err := sign(k, messages[2], mldsa44.Context)
+	otherMessage, err := sign(k, messages[2], mldsa44.ProofContext)
 	if err != nil {
 		return nil, nil, err
 	}
 	noContext, err := sign(k, messages[1], "")
+	if err != nil {
+		return nil, nil, err
+	}
+	txContext, err := sign(k, messages[1], mldsa44.Context)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -269,6 +274,7 @@ func possessionRows(keys []key) ([]vector, []vector, error) {
 		possessionInvalid("proof made by another seed's key", k, keyID, messages[1], byOther),
 		possessionInvalid("proof over another key's possession message", k, keyID, messages[1], otherMessage),
 		possessionInvalid("proof signed with the empty context", k, keyID, messages[1], noContext),
+		possessionInvalid("proof signed with the transaction context", k, keyID, messages[1], txContext),
 	}
 	return valid, invalid, nil
 }
@@ -282,7 +288,7 @@ func possessionRow(k key) (vector, []byte, error) {
 	if err != nil {
 		return vector{}, nil, err
 	}
-	proof, err := sign(k, message, mldsa44.Context)
+	proof, err := sign(k, message, mldsa44.ProofContext)
 	if err != nil {
 		return vector{}, nil, err
 	}
@@ -380,10 +386,12 @@ func generate(keyIDPath string, existing []byte) ([]byte, error) {
 		Invalid: invalid,
 		PossessNote: "Proofs of possession, carried in AccKey.proof when an UpdateAccountPermission adds the key. " +
 			"message is keyid.PossessionMessage(keyId) = BLAKE2b-256(\"" + keyid.PossessionDomain + "\" ‖ keyId); " +
-			"the key signs it like a transaction hash, with the context above. possession rows must verify, " +
-			"possessionInvalid rows must fail as invalid_signature.",
-		Possession: possession,
-		PossessBad: possessionBad,
+			"the key signs it as pure ML-DSA-44 with possessionContext as the FIPS 204 context, never the transaction " +
+			"context above, so a proof can never pass as a transaction signature or the reverse. possession rows " +
+			"must verify, possessionInvalid rows must fail as invalid_signature.",
+		ProofContext: mldsa44.ProofContext,
+		Possession:   possession,
+		PossessBad:   possessionBad,
 		IndependNote: "Checked by hand with github.com/cloudflare/circl whenever the file changes (cmd/sigbench, " +
 			"TestMLDSA44Vectors_*): it accepts every valid, randomized and possession row, rejects every invalid and " +
 			"possessionInvalid row, finds each " +

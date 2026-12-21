@@ -21,7 +21,7 @@ const vectorsPath = "../keyid/testdata/mldsa44_signature_vectors.json"
 // the generator test keeps the randomized row as it finds it. After regenerating the file on
 // purpose, run the CIRCL checks (cd cmd/sigbench && go test -run MLDSA44Vectors .) and update
 // this value in the same change.
-const vectorFileSHA256 = "e477c9b50dc5151a47867d7f52479d239d5ff4ef5aeefb4652442f7129ad656b"
+const vectorFileSHA256 = "fd984d24f7a4d85fe7d37793162151bde8f114759c95f63024474162e79c4270"
 
 func TestVerify_VectorFileIsPinned(t *testing.T) {
 	t.Parallel()
@@ -44,13 +44,14 @@ type vector struct {
 }
 
 type vectorFile struct {
-	Algorithm  uint32   `json:"algorithm"`
-	Context    string   `json:"context"`
-	Valid      []vector `json:"valid"`
-	Randomized []vector `json:"randomized"`
-	Invalid    []vector `json:"invalid"`
-	Possession []vector `json:"possession"`
-	BadProofs  []vector `json:"possessionInvalid"`
+	Algorithm    uint32   `json:"algorithm"`
+	Context      string   `json:"context"`
+	Valid        []vector `json:"valid"`
+	Randomized   []vector `json:"randomized"`
+	Invalid      []vector `json:"invalid"`
+	Possession   []vector `json:"possession"`
+	ProofContext string   `json:"possessionContext"`
+	BadProofs    []vector `json:"possessionInvalid"`
 }
 
 func loadVectors(t *testing.T) vectorFile {
@@ -164,6 +165,7 @@ func TestVerify_PossessionVectors(t *testing.T) {
 	f := loadVectors(t)
 	require.NotEmpty(t, f.Possession)
 	require.NotEmpty(t, f.BadProofs)
+	require.Equal(t, mldsa44.ProofContext, f.ProofContext)
 
 	for _, v := range f.Possession {
 		t.Run(v.Name, func(t *testing.T) {
@@ -175,7 +177,9 @@ func TestVerify_PossessionVectors(t *testing.T) {
 			message, err := keyid.PossessionMessage(id)
 			require.NoError(t, err)
 			assert.Equal(t, v.Message, hex.EncodeToString(message))
-			assert.NoError(t, mldsa44.Verify(public, message, decode(t, v.Signature)))
+			assert.NoError(t, mldsa44.VerifyProof(public, message, decode(t, v.Signature)))
+			assert.ErrorIs(t, mldsa44.Verify(public, message, decode(t, v.Signature)), mldsa44.ErrInvalidSignature,
+				"a proof is never a transaction signature")
 		})
 	}
 	for _, v := range f.BadProofs {
@@ -184,7 +188,29 @@ func TestVerify_PossessionVectors(t *testing.T) {
 			message, err := keyid.PossessionMessage(decode(t, v.KeyID))
 			require.NoError(t, err)
 			assert.Equal(t, v.Message, hex.EncodeToString(message))
-			assert.ErrorIs(t, mldsa44.Verify(decode(t, v.PublicKey), message, decode(t, v.Signature)), mldsa44.ErrInvalidSignature)
+			assert.ErrorIs(t, mldsa44.VerifyProof(decode(t, v.PublicKey), message, decode(t, v.Signature)), mldsa44.ErrInvalidSignature)
 		})
 	}
+}
+
+// TestVerify_TheProofAndTransactionContextsDoNotMix checks that a signature made under one
+// context never verifies under the other, whatever the signed bytes
+func TestVerify_TheProofAndTransactionContextsDoNotMix(t *testing.T) {
+	t.Parallel()
+
+	key, err := mldsa.NewPrivateKey(mldsa.MLDSA44(), make([]byte, 32))
+	require.NoError(t, err)
+	public := key.PublicKey().Bytes()
+	message := make([]byte, 32)
+
+	txSignature, err := key.SignDeterministic(message, &mldsa.Options{Context: mldsa44.Context})
+	require.NoError(t, err)
+	proof, err := key.SignDeterministic(message, &mldsa.Options{Context: mldsa44.ProofContext})
+	require.NoError(t, err)
+
+	assert.NoError(t, mldsa44.Verify(public, message, txSignature))
+	assert.NoError(t, mldsa44.VerifyProof(public, message, proof))
+	assert.ErrorIs(t, mldsa44.Verify(public, message, proof), mldsa44.ErrInvalidSignature)
+	assert.ErrorIs(t, mldsa44.VerifyProof(public, message, txSignature), mldsa44.ErrInvalidSignature)
+	assert.NotEqual(t, mldsa44.Context, mldsa44.ProofContext)
 }

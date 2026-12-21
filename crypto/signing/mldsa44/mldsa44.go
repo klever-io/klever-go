@@ -23,6 +23,11 @@ import (
 // signature made with any other context, including the empty one, does not verify.
 const Context = "klever-tx-v1"
 
+// ProofContext is the FIPS 204 context string a proof of possession is made with. It differs
+// from Context, so no proof is ever a valid transaction signature and no transaction signature
+// is ever a valid proof, whatever bytes a signer was asked to sign.
+const ProofContext = "klever-keyproof-v1"
+
 // PublicKeySize is the length in bytes of an encoded ML-DSA-44 public key
 const PublicKeySize = 1312
 
@@ -38,6 +43,16 @@ var ErrInvalidSignature = errors.New("invalid ML-DSA-44 signature")
 // Verify reports whether signature is a valid ML-DSA-44 signature of message by publicKey, made
 // with Context. Sizes are checked before anything is decoded.
 func Verify(publicKey []byte, message []byte, signature []byte) error {
+	return verify(publicKey, message, signature, Context)
+}
+
+// VerifyProof reports whether proof is a valid ML-DSA-44 proof of possession of message by
+// publicKey, made with ProofContext. Sizes are checked before anything is decoded.
+func VerifyProof(publicKey []byte, message []byte, proof []byte) error {
+	return verify(publicKey, message, proof, ProofContext)
+}
+
+func verify(publicKey []byte, message []byte, signature []byte, context string) error {
 	if len(publicKey) != PublicKeySize {
 		return fmt.Errorf("%w: %d bytes, want %d", ErrInvalidPublicKey, len(publicKey), PublicKeySize)
 	}
@@ -50,7 +65,7 @@ func Verify(publicKey []byte, message []byte, signature []byte) error {
 		return ErrInvalidPublicKey
 	}
 
-	err = mldsa.Verify(key, message, signature, &mldsa.Options{Context: Context})
+	err = mldsa.Verify(key, message, signature, &mldsa.Options{Context: context})
 	if err != nil {
 		return ErrInvalidSignature
 	}

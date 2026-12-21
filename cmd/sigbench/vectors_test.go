@@ -32,12 +32,13 @@ type signatureRow struct {
 }
 
 type signatureVectors struct {
-	Context    string         `json:"context"`
-	Valid      []signatureRow `json:"valid"`
-	Randomized []signatureRow `json:"randomized"`
-	Invalid    []signatureRow `json:"invalid"`
-	Possession []signatureRow `json:"possession"`
-	BadProofs  []signatureRow `json:"possessionInvalid"`
+	Context      string         `json:"context"`
+	Valid        []signatureRow `json:"valid"`
+	Randomized   []signatureRow `json:"randomized"`
+	Invalid      []signatureRow `json:"invalid"`
+	Possession   []signatureRow `json:"possession"`
+	BadProofs    []signatureRow `json:"possessionInvalid"`
+	ProofContext string         `json:"possessionContext"`
 }
 
 func readJSON(t *testing.T, path string, v any) {
@@ -85,15 +86,31 @@ func TestMLDSA44Vectors_VerifyWithCIRCL(t *testing.T) {
 	if len(v.Possession) == 0 || len(v.BadProofs) == 0 {
 		t.Fatal("expected possession and possessionInvalid rows")
 	}
+	if v.ProofContext != mldsa44.ProofContext {
+		t.Fatalf("the file's proof context is %q, the node's is %q", v.ProofContext, mldsa44.ProofContext)
+	}
 
-	for _, row := range append(append(append([]signatureRow{}, v.Valid...), v.Randomized...), v.Possession...) {
+	for _, row := range append(append([]signatureRow{}, v.Valid...), v.Randomized...) {
 		if !circlVerify(t, row, v.Context) {
 			t.Errorf("%s: CIRCL rejects a signature the file lists as valid", row.Name)
 		}
 	}
-	for _, row := range append(append([]signatureRow{}, v.Invalid...), v.BadProofs...) {
+	for _, row := range v.Invalid {
 		if circlVerify(t, row, v.Context) {
 			t.Errorf("%s: CIRCL accepts a signature the file lists as invalid (%s)", row.Name, row.Error)
+		}
+	}
+	for _, row := range v.Possession {
+		if !circlVerify(t, row, v.ProofContext) {
+			t.Errorf("%s: CIRCL rejects a proof the file lists as valid", row.Name)
+		}
+		if circlVerify(t, row, v.Context) {
+			t.Errorf("%s: CIRCL accepts a proof as a transaction signature", row.Name)
+		}
+	}
+	for _, row := range v.BadProofs {
+		if circlVerify(t, row, v.ProofContext) {
+			t.Errorf("%s: CIRCL accepts a proof the file lists as invalid (%s)", row.Name, row.Error)
 		}
 	}
 }
