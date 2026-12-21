@@ -36,3 +36,8 @@ func (ps *PruningStorer) GetActivePersistersEpochs() []uint32 {
 func RemoveDirectoryIfEmpty(path string) {
 	removeDirectoryIfEmpty(path)
 }
+
+// PutInCache stores the value in the cache only, as a Get that found it in an active epoch does
+func (ps *PruningStorer) PutInCache(key []byte, value []byte) {
+	ps.cacher.Put(key, value, len(value))
+}
