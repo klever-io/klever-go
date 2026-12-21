@@ -2,43 +2,49 @@ package signatureEnvelope
 
 import (
 	"testing"
+	"time"
 
 	"github.com/klever-io/klever-go/common"
-	"github.com/klever-io/klever-go/common/mock"
+	"github.com/klever-io/klever-go/config"
 	"github.com/klever-io/klever-go/core/process"
+	"github.com/klever-io/klever-go/integrationTest"
 	"github.com/klever-io/klever-go/integrationTest/processorNode"
 	commonTxTest "github.com/klever-io/klever-go/integrationTest/transaction"
 	"github.com/stretchr/testify/require"
 )
 
-// pqActivation turns a node's PQSignaturesV1 stub on from an epoch, as its epoch notifier reports it
-type pqActivation struct {
-	forks *mock.ForkControllerStub
-	epoch uint32
-}
-
-func (a *pqActivation) EpochConfirmed(epoch uint32) { a.forks.PQSignaturesV1Value = epoch >= a.epoch }
-func (a *pqActivation) IsInterfaceNil() bool        { return a == nil }
-
-// activatePQSignaturesAt is needed because the test nodes' fork stub has every fork on and ignores
-// the enableEpochs config
-func activatePQSignaturesAt(t *testing.T, nodes []*processorNode.ProcessorNode, epoch uint32) {
+// setupNodesBeforePQSignatures starts nodes with the production fork controller, PQSignaturesV1
+// active from epoch 1 and every other fork from genesis
+func setupNodesBeforePQSignatures(t *testing.T, numWallets int) ([]*processorNode.ProcessorNode, []*processorNode.NodeAccount) {
 	t.Helper()
-	for _, n := range nodes {
-		forks, ok := n.ForkController.(*mock.ForkControllerStub)
-		require.True(t, ok, "%T", n.ForkController)
-		n.EpochNotifier.RegisterNotifyHandler(&pqActivation{forks: forks, epoch: epoch})
-		require.False(t, forks.PQSignaturesV1())
+	if testing.Short() {
+		t.Skip("skipping test in short mode.")
 	}
+	mainConfig := commonTxTest.LoadDefaultConfigs(t, commonTxTest.ConfigPath)
+	mainConfig.EnableEpochs = config.EnableEpochs{PQSignaturesV1: 1}
+	nodes, err := processorNode.CreateNodesWithForkController(2, 2, mainConfig, processorNode.ForksFromConfig(mainConfig.EnableEpochs))
+	require.NoError(t, err)
+	closeAtEnd(t, nodes)
+
+	wallets := make([]*processorNode.NodeAccount, numWallets)
+	for i := range wallets {
+		wallets[i] = processorNode.CreateNodeAccount()
+	}
+	integrationTest.MintAllWallets(nodes, wallets, 1_000_000_000_000)
+	time.Sleep(300 * time.Millisecond)
+	for _, n := range nodes {
+		require.False(t, n.ForkController.PQSignaturesV1())
+		require.True(t, n.ForkController.FixAuditChangesV7())
+	}
+	return nodes, wallets
 }
 
 // KLC-3132: an envelope is refused by the three sites until PQSignaturesV1 activates, and one that
 // waits in the pools runs on every node right after. An account that keeps using field 2 is not
 // affected.
 func TestEnvelope_ActivatesAtTheForkEpoch(t *testing.T) {
-	nodes, wallets := setupNodes(t)
-	legacy := commonTxTest.CreateAndMintAccount(1_000_000_000, nodes)
-	activatePQSignaturesAt(t, nodes, 1)
+	nodes, wallets := setupNodesBeforePQSignatures(t, 3)
+	legacy := wallets[2]
 	l := &lifecycle{t: t, nodes: nodes, chain: newChain(), owner: wallets[0], payee: wallets[1]}
 	before := balance(l.nodes[0], l.payee)
 

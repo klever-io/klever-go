@@ -174,13 +174,18 @@ func setupNodes(t *testing.T) ([]*processorNode.ProcessorNode, []*processorNode.
 	nodes, wallets, err := commonTxTest.CreateStandardSetupForTxTests(2)
 	require.NoError(t, err)
 	time.Sleep(300 * time.Millisecond)
+	closeAtEnd(t, nodes)
+	require.True(t, nodes[0].ForkController.PQSignaturesV1(), "the integration config must enable PQSignaturesV1")
+	return nodes, wallets
+}
+
+func closeAtEnd(t *testing.T, nodes []*processorNode.ProcessorNode) {
+	t.Helper()
 	t.Cleanup(func() {
 		for _, n := range nodes {
 			n.Messenger.Close()
 		}
 	})
-	require.True(t, nodes[0].ForkController.PQSignaturesV1(), "the integration config must enable PQSignaturesV1")
-	return nodes, wallets
 }
 
 // KLC-2925: a registered ML-DSA-44 key reaches the account's data trie on every node, and an
