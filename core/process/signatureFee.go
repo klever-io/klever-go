@@ -15,6 +15,11 @@ import (
 // state, never from the signature fields: those sit outside the tx hash, and two nodes may hold
 // copies of one tx signed by different signers, or in field 2 and field 9.
 //
+// So a tx pays for the post-quantum signatures its permission can need, even when it is signed by
+// ed25519 alone: an Owner of ed25519 weight 1 plus an ML-DSA backup key of weight 1, threshold 1,
+// pays for one ML-DSA signature on every tx. A wallet that wants a backup key without that cost
+// puts it in its own permission (PermissionID), since the fee is counted per permission.
+//
 // ed25519 signers count 0, so a permission without post-quantum signers gives 0 and pays
 // nothing extra. Only signers an envelope can name are considered: a signer whose algorithm the
 // envelope doesn't verify can't sign, and of two signers with one key id and algorithm the

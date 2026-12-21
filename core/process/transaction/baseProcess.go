@@ -149,6 +149,18 @@ func (txProc *baseTxProcessor) checkTxValues(tx *transaction.Transaction, acntSn
 		return err
 	}
 
+	// the fees first: they read only RawData and the permission, so a tx that underpays is
+	// refused before its signatures cost a verification, here and for requested txs too, which
+	// skip the pool's fee check. Either failure leaves the tx out of the block.
+	computedCost, err := txProc.economicsFee.CheckValidityTxValues(tx)
+	if err != nil {
+		return err
+	}
+
+	if err := txProc.checkSignatureFee(tx, permission, computedCost); err != nil {
+		return err
+	}
+
 	signedBy, err := txProc.validatePermission(tx, acntSnd, permission, txHash)
 	if err != nil {
 		return err
@@ -166,16 +178,6 @@ func (txProc *baseTxProcessor) checkTxValues(tx *transaction.Transaction, acntSn
 	// reset transaction result and result code prior to execution
 	tx.Result = transaction.Transaction_SUCCESS
 	tx.ResultCode = transaction.Transaction_Ok
-
-	// check if the transaction fee is valid based on contract types and network params
-	computedCost, err := txProc.economicsFee.CheckValidityTxValues(tx)
-	if err != nil {
-		return err
-	}
-
-	if err := txProc.checkSignatureFee(tx, permission, computedCost); err != nil {
-		return err
-	}
 
 	// check if the account has enough balance to pay the fees
 	if err := txProc.CheckPaymentFeeBalance(tx, acntSnd); err != nil {

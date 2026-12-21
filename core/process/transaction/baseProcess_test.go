@@ -71,7 +71,7 @@ func mockProcessor(economicHandlerStub *mock.EconomicsHandlerStub) *transaction.
 			cost := &dt.CostResponse{BandwidthFee: 100, KAppFee: 0, GasMultiplier: 1}
 			if tx.GetBandwidthFee() < cost.BandwidthFee ||
 				tx.GetKAppFee() < cost.KAppFee {
-				return nil, fmt.Errorf("%w: (%d/%d) (%d/%d)", process.ErrInvalidTransactionFees,
+				return nil, fmt.Errorf(feeRefusalFormat, process.ErrInvalidTransactionFees,
 					tx.GetBandwidthFee(), cost.BandwidthFee,
 					tx.GetKAppFee(), cost.KAppFee,
 				)
@@ -107,6 +107,9 @@ func NewUserAccountHandlerWithBalance(address []byte, nonce uint64, balance int6
 
 	return data
 }
+
+// feeRefusalFormat is CheckValidityTxValues' error for fees below the computed cost
+const feeRefusalFormat = "%w: (%d/%d) (%d/%d)"
 
 func TestCheckTxValues(t *testing.T) {
 	t.Parallel()
@@ -195,7 +198,30 @@ func TestCheckTxValues(t *testing.T) {
 			preSetup: func(txProc *transaction.TxProcessorExportTest, tx *dt.Transaction) {
 				signTX(tx, []byte{1}, txProc.SingleSigner())
 			},
-			ExpectedError: fmt.Errorf("%w: (%d/%d) (%d/%d)", process.ErrInvalidTransactionFees, 10, 100, 0, 0),
+			ExpectedError: fmt.Errorf(feeRefusalFormat, process.ErrInvalidTransactionFees, 10, 100, 0, 0),
+		},
+		{
+			name:       "an underpaid tx is refused before its signatures are verified",
+			tx:         &dt.Transaction_Raw{Sender: defaultSender, Nonce: 2, BandwidthFee: 10},
+			acntSender: NewUserAccountHandler(defaultSender, 2),
+			txHash:     []byte{1},
+			preSetup: func(txProc *transaction.TxProcessorExportTest, tx *dt.Transaction) {
+				tx.Signature = [][]byte{make([]byte, 64)}
+			},
+			ExpectedError: fmt.Errorf(feeRefusalFormat, process.ErrInvalidTransactionFees, 10, 100, 0, 0),
+		},
+		{
+			name:       "an underpaid signature fee is refused before the signatures are verified",
+			tx:         &dt.Transaction_Raw{Sender: defaultSender, Nonce: 2, BandwidthFee: 100},
+			acntSender: NewUserAccountHandler(defaultSender, 2),
+			txHash:     []byte{1},
+			preSetup: func(txProc *transaction.TxProcessorExportTest, tx *dt.Transaction) {
+				tx.Signature = [][]byte{make([]byte, 64)}
+			},
+			economicsHandler: &mock.EconomicsHandlerStub{
+				ComputeSignatureFeeCalled: func(*state.Permission) (int64, error) { return 150, nil },
+			},
+			ExpectedError: fmt.Errorf("%w: bandwidth fee 100 is below 150, of which 150 pays for post-quantum signatures", process.ErrInvalidTransactionFees),
 		},
 		{
 			name:       "no balance to pay fees",
