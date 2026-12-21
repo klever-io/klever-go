@@ -66,6 +66,10 @@ const (
 	NONCE_CHECK_PENDING       = "pending"
 )
 
+// skipKeyLoadAnnotation marks the commands that write a key file and so must run whatever
+// state the existing one is in: the key is not loaded before them.
+const skipKeyLoadAnnotation = "skipKeyLoad"
+
 var allowDisabledLogsCommand = []string{
 	"convert-address",
 	"parse-output",
@@ -109,7 +113,7 @@ var rootCmd = &cobra.Command{
 			log.SetLevel(logger.LogNone)
 		}
 
-		if cmd.Short == "create new wallet pem file" {
+		if _, skip := cmd.Annotations[skipKeyLoadAnnotation]; skip {
 			return nil
 		}
 
@@ -154,6 +158,10 @@ var rootCmd = &cobra.Command{
 
 		if len(multiSign) > 0 {
 			for _, signKey := range multiSign {
+				if len(signKey) == 0 {
+					return fmt.Errorf("multi-sign key file path is empty")
+				}
+
 				skPK, _, addr, err := utils.LoadKey(signKey, 0, walletPubKeyConverter, pwd, pwdFilePath)
 				if err != nil {
 					return err

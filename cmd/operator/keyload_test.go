@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -152,13 +153,13 @@ func TestKeyLoad_EmptyKeyFileWarnsAndContinues(t *testing.T) {
 	assert.Empty(t, signerAddress)
 }
 
-// An empty -m entry is not a key file, so it is refused like an absent one.
+// An empty -m entry is not a key file, so it is refused.
 func TestKeyLoad_MultiSignEmptyFileFails(t *testing.T) {
 	isolateKeyState(t)
 	keyFile, _ := newOperatorWallet(t, "")
 
 	_, err := runOperator(t, "account", "-k", keyFile, "-m", "", "--nonce", "1")
-	require.ErrorContains(t, err, "multi-sign key file")
+	require.ErrorContains(t, err, "multi-sign key file path is empty")
 	assert.Empty(t, multiSignKeys)
 }
 
@@ -221,4 +222,96 @@ func TestExportSK_KeyLoaded(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, addr, signerAddress)
 	assert.NotNil(t, privateKey)
+}
+
+// resetImportPathFlag puts import-sk's --path flag back as found: cobra keeps a flag's value
+// and its Changed mark between Execute calls.
+func resetImportPathFlag(t *testing.T) {
+	t.Helper()
+
+	cmd, _, err := rootCmd.Find([]string{"account", "import-sk"})
+	require.NoError(t, err)
+	flag := cmd.Flags().Lookup("path")
+	require.NotNil(t, flag)
+	value, changed := flag.Value.String(), flag.Changed
+	t.Cleanup(func() {
+		_ = flag.Value.Set(value)
+		flag.Changed = changed
+	})
+}
+
+// newEncryptedDefaultKey writes an encrypted ./walletKey.pem in a fresh working directory
+// and returns the directory.
+func newEncryptedDefaultKey(t *testing.T) string {
+	t.Helper()
+
+	dir := t.TempDir()
+	t.Chdir(dir)
+	_, _, err := tools.CreateWallet(walletPemFile, testKeyPassword, signing.NewKeyGenerator(ed25519.NewEd25519()), walletPubKeyConverter)
+	require.NoError(t, err)
+
+	return dir
+}
+
+// newSecretKeyHex returns the hex encoded secret key of a throwaway wallet and its address.
+func newSecretKeyHex(t *testing.T) (string, string) {
+	t.Helper()
+
+	sk, addr, err := tools.CreateWallet(filepath.Join(t.TempDir(), "source.pem"), "", signing.NewKeyGenerator(ed25519.NewEd25519()), walletPubKeyConverter)
+	require.NoError(t, err)
+
+	return string(sk), addr
+}
+
+// import-sk writes a key file and does not use the loaded key, so an existing key file it
+// cannot decrypt must not stop it.
+func TestImportSK_NextToUndecryptableDefaultKey(t *testing.T) {
+	isolateKeyState(t)
+	resetImportPathFlag(t)
+	dir := newEncryptedDefaultKey(t)
+	skHex, addr := newSecretKeyHex(t)
+	target := filepath.Join(dir, "other.pem")
+
+	_, err := runOperator(t, "account", "import-sk", skHex, "--path", target)
+	require.NoError(t, err)
+
+	_, loadedAddr, err := tools.LoadSkPkFromPemFile(target, 0, "")
+	require.NoError(t, err)
+	assert.Equal(t, addr, loadedAddr)
+}
+
+// Replacing a key file that cannot be opened: the import goes through with the new
+// password, and the old file is kept as a backup.
+func TestImportSK_OverUndecryptableDefaultKey(t *testing.T) {
+	isolateKeyState(t)
+	resetImportPathFlag(t)
+	dir := newEncryptedDefaultKey(t)
+	skHex, addr := newSecretKeyHex(t)
+
+	_, err := runOperator(t, "account", "import-sk", skHex, "--password=new-password")
+	require.NoError(t, err)
+
+	_, loadedAddr, err := tools.LoadSkPkFromPemFile(walletPemFile, 0, "new-password")
+	require.NoError(t, err)
+	assert.Equal(t, addr, loadedAddr)
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Len(t, entries, 2, "the replaced key file is kept as a backup")
+}
+
+// create is exempt from key loading in the same way.
+func TestCreate_OverUndecryptableDefaultKey(t *testing.T) {
+	isolateKeyState(t)
+	dir := newEncryptedDefaultKey(t)
+
+	_, err := runOperator(t, "account", "create")
+	require.NoError(t, err)
+
+	_, _, err = tools.LoadSkPkFromPemFile(walletPemFile, 0, "")
+	require.NoError(t, err)
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Len(t, entries, 2, "the replaced key file is kept as a backup")
 }

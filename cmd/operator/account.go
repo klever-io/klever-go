@@ -26,6 +26,9 @@ func subAccount() []*cobra.Command {
 		Use:     "create",
 		Aliases: []string{"new"},
 		Short:   "create new wallet pem file",
+		Annotations: map[string]string{
+			skipKeyLoadAnnotation: "true",
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			pwd, err := utils.GetPassphraseWithConfirm(pwd, pwdFilePath)
 			if err != nil {
@@ -44,6 +47,9 @@ func subAccount() []*cobra.Command {
 		Aliases: []string{"sk"},
 		Args:    cobra.ExactArgs(1),
 		Short:   "import-sk creates pem file from hex encoded secret key",
+		Annotations: map[string]string{
+			skipKeyLoadAnnotation: "true",
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			pwd, err := utils.GetPassphraseWithConfirm(pwd, pwdFilePath)
 			if err != nil {
