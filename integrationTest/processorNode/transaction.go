@@ -345,18 +345,18 @@ func (n *ProcessorNode) commonTransactionValidation(
 		txSingleSigner = &disabledSig.DisabledSingleSig{}
 	}
 
-	txValidator, err := dataValidators.NewTxValidator(
-		n.AccountsAdapter,
-		n.Store.GetStorer(retriever.TransactionUnit),
-		n.DataPool,
-		whiteListRequest,
-		n.AddressPubkeyConverter,
-		txSingleSigner,
-		n.NodeAccount.KeygenTxSign,
-		n.KappController,
-		n.EconomicsData,
-		core.MaxTxNonceDeltaAllowed,
-	)
+	txValidator, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:             n.AccountsAdapter,
+		TxStorer:             n.Store.GetStorer(retriever.TransactionUnit),
+		DataPool:             n.DataPool,
+		WhiteListHandler:     whiteListRequest,
+		PubkeyConverter:      n.AddressPubkeyConverter,
+		SingleSigner:         txSingleSigner,
+		KeyGen:               n.NodeAccount.KeygenTxSign,
+		KAppController:       n.KappController,
+		FeeHandler:           n.EconomicsData,
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 
 	if err != nil {
 		return nil, nil, err

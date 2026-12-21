@@ -849,18 +849,18 @@ func (n *Node) commonTransactionValidation(
 		txSingleSigner = &disabledSig.DisabledSingleSig{}
 	}
 
-	txValidator, err := dataValidators.NewTxValidator(
-		n.accounts,
-		n.store.GetStorer(retriever.TransactionUnit),
-		n.dataPool,
-		whiteListRequest,
-		n.addressPubkeyConverter,
-		txSingleSigner,
-		n.keyGenForAccounts,
-		n.kappController,
-		n.feeHandler,
-		core.MaxTxNonceDeltaAllowed,
-	)
+	txValidator, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:             n.accounts,
+		TxStorer:             n.store.GetStorer(retriever.TransactionUnit),
+		DataPool:             n.dataPool,
+		WhiteListHandler:     whiteListRequest,
+		PubkeyConverter:      n.addressPubkeyConverter,
+		SingleSigner:         txSingleSigner,
+		KeyGen:               n.keyGenForAccounts,
+		KAppController:       n.kappController,
+		FeeHandler:           n.feeHandler,
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 
 	if err != nil {
 		log.Warn("node.ValidateTransaction: can not instantiate a TxValidator",

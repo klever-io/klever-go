@@ -27,18 +27,18 @@ import (
 func TestNewTxValidator_NilFeeHandler(t *testing.T) {
 	t.Parallel()
 
-	v, err := dataValidators.NewTxValidator(
-		&mock.AccountsStub{},
-		storageTest,
-		getTxPoolsHolder(),
-		&mock.WhiteListHandlerStub{},
-		mock.NewPubkeyConverterMock(32),
-		&singlesig.Ed25519Signer{},
-		signing.NewKeyGenerator(ed25519.NewEd25519()),
-		getKAppControllerWithForks(t, &mock.ForkControllerStub{PQSignaturesV1Value: true}),
-		nil,
-		core.MaxTxNonceDeltaAllowed,
-	)
+	v, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:             &mock.AccountsStub{},
+		TxStorer:             storageTest,
+		DataPool:             getTxPoolsHolder(),
+		WhiteListHandler:     &mock.WhiteListHandlerStub{},
+		PubkeyConverter:      mock.NewPubkeyConverterMock(32),
+		SingleSigner:         &singlesig.Ed25519Signer{},
+		KeyGen:               signing.NewKeyGenerator(ed25519.NewEd25519()),
+		KAppController:       getKAppControllerWithForks(t, &mock.ForkControllerStub{PQSignaturesV1Value: true}),
+		FeeHandler:           nil,
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 	assert.Nil(t, v)
 	assert.ErrorIs(t, err, process.ErrNilEconomicsFeeHandler)
 }
@@ -81,7 +81,9 @@ func TestTxValidator_ChecksTheSignatureFee(t *testing.T) {
 				acc.Permissions = []*state.Permission{{Type: state.Permission_Owner, Threshold: 1, Signers: []*state.Key{
 					{Address: id, Weight: 1, Algorithm: uint32(keyid.MLDSA44)},
 				}}}
-				require.NoError(t, acc.SaveKeyValue(kapps.PermissionKeyStorageKey(id), public))
+				// SaveKeyValue appends to the value it is given: a full slice keeps the
+				// parallel subtests off the shared key's spare capacity
+				require.NoError(t, acc.SaveKeyValue(kapps.PermissionKeyStorageKey(id), public[:len(public):len(public)]))
 				return acc, nil
 			},
 		}
@@ -105,18 +107,18 @@ func TestTxValidator_ChecksTheSignatureFee(t *testing.T) {
 			},
 		}
 		whiteList := &mock.WhiteListHandlerStub{IsWhiteListedCalled: func(process.InterceptedData) bool { return s.whiteListed }}
-		txValidator, err := dataValidators.NewTxValidator(
-			accounts,
-			storageTest,
-			getTxPoolsHolder(),
-			whiteList,
-			mock.NewPubkeyConverterMock(32),
-			&singlesig.Ed25519Signer{},
-			signing.NewKeyGenerator(ed25519.NewEd25519()),
-			getKAppControllerWithForks(t, &mock.ForkControllerStub{PQSignaturesV1Value: true}),
-			feeHandler,
-			core.MaxTxNonceDeltaAllowed,
-		)
+		txValidator, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+			Accounts:             accounts,
+			TxStorer:             storageTest,
+			DataPool:             getTxPoolsHolder(),
+			WhiteListHandler:     whiteList,
+			PubkeyConverter:      mock.NewPubkeyConverterMock(32),
+			SingleSigner:         &singlesig.Ed25519Signer{},
+			KeyGen:               signing.NewKeyGenerator(ed25519.NewEd25519()),
+			KAppController:       getKAppControllerWithForks(t, &mock.ForkControllerStub{PQSignaturesV1Value: true}),
+			FeeHandler:           feeHandler,
+			MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+		})
 		require.NoError(t, err)
 
 		handler := getTxValidatorHandler(sender, 0, 0).(*mock.TxValidatorHandlerStub)

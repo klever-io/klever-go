@@ -127,18 +127,18 @@ func (bicf *baseInterceptorsContainerFactory) createOneTxInterceptor(topic strin
 
 	txStorer := bicf.store.GetStorer(retriever.TransactionUnit)
 
-	txValidator, err := dataValidators.NewTxValidator(
-		bicf.accounts,
-		txStorer,
-		bicf.dataPool,
-		bicf.whiteListHandler,
-		bicf.addressPubkeyConverter,
-		bicf.argInterceptorFactory.Signer,
-		bicf.argInterceptorFactory.AccountKeyGen,
-		bicf.kAppController,
-		bicf.argInterceptorFactory.FeeHandler,
-		core.MaxTxNonceDeltaAllowed,
-	)
+	txValidator, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:             bicf.accounts,
+		TxStorer:             txStorer,
+		DataPool:             bicf.dataPool,
+		WhiteListHandler:     bicf.whiteListHandler,
+		PubkeyConverter:      bicf.addressPubkeyConverter,
+		SingleSigner:         bicf.argInterceptorFactory.Signer,
+		KeyGen:               bicf.argInterceptorFactory.AccountKeyGen,
+		KAppController:       bicf.kAppController,
+		FeeHandler:           bicf.argInterceptorFactory.FeeHandler,
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 	if err != nil {
 		return nil, err
 	}

@@ -23,26 +23,26 @@ var frozenSender, _ = hex.DecodeString("54ea28e527d4136508be955374afa54a8c25c19a
 var thawedSender, _ = hex.DecodeString("bb687dbba23e1844fec674a32cb8809f0d3207506c53fc3d637e40dc56708d63")
 
 func newFrozenTestValidator(t *testing.T, whiteListed bool) process.TxValidator {
-	v, err := dataValidators.NewTxValidator(
-		getAccAdapter(1_000_000),
-		storageTest,
-		getTxPoolsHolder(),
-		&mock.WhiteListHandlerStub{
+	v, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts: getAccAdapter(1_000_000),
+		TxStorer: storageTest,
+		DataPool: getTxPoolsHolder(),
+		WhiteListHandler: &mock.WhiteListHandlerStub{
 			IsWhiteListedCalled: func(process.InterceptedData) bool {
 				return whiteListed
 			},
 		},
-		mock.NewPubkeyConverterMock(32),
-		&cryptoMock.SingleSignerStub{},
-		&cryptoMock.KeyGenMock{
+		PubkeyConverter: mock.NewPubkeyConverterMock(32),
+		SingleSigner:    &cryptoMock.SingleSignerStub{},
+		KeyGen: &cryptoMock.KeyGenMock{
 			PublicKeyFromByteArrayMock: func([]byte) (crypto.PublicKey, error) {
 				return &cryptoMock.PublicKeyMock{}, nil
 			},
 		},
-		getKAppController(),
-		&mock.FeeHandlerStub{},
-		core.MaxTxNonceDeltaAllowed,
-	)
+		KAppController:       getKAppController(),
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 	require.NoError(t, err)
 
 	return v
@@ -88,26 +88,26 @@ func TestTxValidator_CheckTxValidity_FrozenSender(t *testing.T) {
 		// The bootstrap interceptors run with a disabled kApp controller whose fork
 		// controller is nil, and a disabled accounts adapter that finds no account; the
 		// thawed entry is the one that consults a fork flag.
-		v, err := dataValidators.NewTxValidator(
-			&mock.AccountsStub{
+		v, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+			Accounts: &mock.AccountsStub{
 				GetExistingAccountCalled: func([]byte) (state.AccountHandler, error) {
 					return nil, nil
 				},
 			},
-			storageTest,
-			getTxPoolsHolder(),
-			&mock.WhiteListHandlerStub{},
-			mock.NewPubkeyConverterMock(32),
-			&cryptoMock.SingleSignerStub{},
-			&cryptoMock.KeyGenMock{
+			TxStorer:         storageTest,
+			DataPool:         getTxPoolsHolder(),
+			WhiteListHandler: &mock.WhiteListHandlerStub{},
+			PubkeyConverter:  mock.NewPubkeyConverterMock(32),
+			SingleSigner:     &cryptoMock.SingleSignerStub{},
+			KeyGen: &cryptoMock.KeyGenMock{
 				PublicKeyFromByteArrayMock: func([]byte) (crypto.PublicKey, error) {
 					return &cryptoMock.PublicKeyMock{}, nil
 				},
 			},
-			disabled.NewKAppsController(),
-			&mock.FeeHandlerStub{},
-			core.MaxTxNonceDeltaAllowed,
-		)
+			KAppController:       disabled.NewKAppsController(),
+			FeeHandler:           &mock.FeeHandlerStub{},
+			MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+		})
 		require.NoError(t, err)
 
 		require.NotPanics(t, func() {

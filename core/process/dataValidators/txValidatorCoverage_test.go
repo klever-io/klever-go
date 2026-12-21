@@ -41,22 +41,22 @@ func newTxValidatorWith(
 		kAppController = getKAppController()
 	}
 
-	txValidator, err := dataValidators.NewTxValidator(
-		accounts,
-		storageTest,
-		getTxPoolsHolder(),
-		&mock.WhiteListHandlerStub{},
-		mock.NewPubkeyConverterMock(32),
-		singleSigner,
-		&cryptoMock.KeyGenMock{
+	txValidator, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+		Accounts:         accounts,
+		TxStorer:         storageTest,
+		DataPool:         getTxPoolsHolder(),
+		WhiteListHandler: &mock.WhiteListHandlerStub{},
+		PubkeyConverter:  mock.NewPubkeyConverterMock(32),
+		SingleSigner:     singleSigner,
+		KeyGen: &cryptoMock.KeyGenMock{
 			PublicKeyFromByteArrayMock: func(b []byte) (crypto.PublicKey, error) {
 				return &cryptoMock.PublicKeyMock{}, nil
 			},
 		},
-		kAppController,
-		&mock.FeeHandlerStub{},
-		core.MaxTxNonceDeltaAllowed,
-	)
+		KAppController:       kAppController,
+		FeeHandler:           &mock.FeeHandlerStub{},
+		MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+	})
 	require.NoError(t, err)
 
 	return txValidator
@@ -234,22 +234,22 @@ func TestTxValidator_CheckTxWhiteList(t *testing.T) {
 	t.Parallel()
 
 	newValidator := func(whiteListed bool) process.TxValidator {
-		txValidator, err := dataValidators.NewTxValidator(
-			getAccAdapter(0),
-			storageTest,
-			getTxPoolsHolder(),
-			&mock.WhiteListHandlerStub{
+		txValidator, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
+			Accounts: getAccAdapter(0),
+			TxStorer: storageTest,
+			DataPool: getTxPoolsHolder(),
+			WhiteListHandler: &mock.WhiteListHandlerStub{
 				IsWhiteListedCalled: func(interceptedData process.InterceptedData) bool {
 					return whiteListed
 				},
 			},
-			mock.NewPubkeyConverterMock(32),
-			&cryptoMock.SingleSignerStub{},
-			&cryptoMock.KeyGenMock{},
-			getKAppController(),
-			&mock.FeeHandlerStub{},
-			core.MaxTxNonceDeltaAllowed,
-		)
+			PubkeyConverter:      mock.NewPubkeyConverterMock(32),
+			SingleSigner:         &cryptoMock.SingleSignerStub{},
+			KeyGen:               &cryptoMock.KeyGenMock{},
+			KAppController:       getKAppController(),
+			FeeHandler:           &mock.FeeHandlerStub{},
+			MaxNonceDeltaAllowed: core.MaxTxNonceDeltaAllowed,
+		})
 		require.NoError(t, err)
 
 		return txValidator

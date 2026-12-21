@@ -39,58 +39,61 @@ type txValidator struct {
 	maxNonceDeltaAllowed int
 }
 
+// ArgsTxValidator holds what NewTxValidator needs
+type ArgsTxValidator struct {
+	Accounts             state.AccountsAdapter
+	TxStorer             storage.Storer
+	DataPool             retriever.PoolsHolder
+	WhiteListHandler     process.WhiteListHandler
+	PubkeyConverter      core.PubkeyConverter
+	SingleSigner         crypto.SingleSigner
+	KeyGen               crypto.KeyGenerator
+	KAppController       kapp.KAppController
+	FeeHandler           process.EconomicsDataHandler
+	MaxNonceDeltaAllowed int
+}
+
 // NewTxValidator creates a new nil tx handler validator instance
-func NewTxValidator(
-	accounts state.AccountsAdapter,
-	txStorer storage.Storer,
-	dataPool retriever.PoolsHolder,
-	whiteListHandler process.WhiteListHandler,
-	pubkeyConverter core.PubkeyConverter,
-	singleSigner crypto.SingleSigner,
-	keyGen crypto.KeyGenerator,
-	kAppController kapp.KAppController,
-	feeHandler process.EconomicsDataHandler,
-	maxNonceDeltaAllowed int,
-) (*txValidator, error) {
-	if check.IfNil(accounts) {
+func NewTxValidator(args ArgsTxValidator) (*txValidator, error) {
+	if check.IfNil(args.Accounts) {
 		return nil, common.ErrNilAccountsAdapter
 	}
-	if check.IfNil(whiteListHandler) {
+	if check.IfNil(args.WhiteListHandler) {
 		return nil, process.ErrNilWhiteListHandler
 	}
-	if check.IfNil(txStorer) {
+	if check.IfNil(args.TxStorer) {
 		return nil, process.ErrNilStorage
 	}
-	if check.IfNil(dataPool) {
+	if check.IfNil(args.DataPool) {
 		return nil, common.ErrNilDataPoolHolder
 	}
-	if check.IfNil(pubkeyConverter) {
+	if check.IfNil(args.PubkeyConverter) {
 		return nil, fmt.Errorf("%w in NewTxValidator", common.ErrNilPubkeyConverter)
 	}
-	if check.IfNil(singleSigner) {
+	if check.IfNil(args.SingleSigner) {
 		return nil, common.ErrNilSingleSigner
 	}
-	if check.IfNil(keyGen) {
+	if check.IfNil(args.KeyGen) {
 		return nil, common.ErrNilKeyGen
 	}
-	if check.IfNil(kAppController) {
+	if check.IfNil(args.KAppController) {
 		return nil, common.ErrNilKAppController
 	}
-	if check.IfNil(feeHandler) {
+	if check.IfNil(args.FeeHandler) {
 		return nil, process.ErrNilEconomicsFeeHandler
 	}
 
 	return &txValidator{
-		accounts:             accounts,
-		txStorer:             txStorer,
-		dataPool:             dataPool,
-		whiteListHandler:     whiteListHandler,
-		pubkeyConverter:      pubkeyConverter,
-		maxNonceDeltaAllowed: maxNonceDeltaAllowed,
-		singleSigner:         singleSigner,
-		kAppController:       kAppController,
-		feeHandler:           feeHandler,
-		keyGen:               keyGen,
+		accounts:             args.Accounts,
+		txStorer:             args.TxStorer,
+		dataPool:             args.DataPool,
+		whiteListHandler:     args.WhiteListHandler,
+		pubkeyConverter:      args.PubkeyConverter,
+		maxNonceDeltaAllowed: args.MaxNonceDeltaAllowed,
+		singleSigner:         args.SingleSigner,
+		kAppController:       args.KAppController,
+		feeHandler:           args.FeeHandler,
+		keyGen:               args.KeyGen,
 	}, nil
 }
 
