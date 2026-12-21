@@ -186,6 +186,7 @@ func RegisterRoutes(ctx context.Context, ws *gin.Engine, routesConfig config.API
 		var appStatusHandler core.AppStatusHandler
 		if ok {
 			postConnUrl, postConnApiKey = apiHandler.WSConnectionURL(), apiHandler.WSConnectionAPIKey()
+			hubLimits.MirrorLogs = apiHandler.WSConnectionLogs()
 			subscribeOpts.MaxConnections = apiHandler.WSMaxConnections()
 			subscribeOpts.MaxConnectionsPerIP = apiHandler.WSMaxConnectionsPerIP()
 			hubLimits.MaxAddressesPerSubscribe = wsocket.ClampUint32ToInt(apiHandler.WSMaxAddressesPerSubscribe())

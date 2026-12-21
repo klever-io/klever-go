@@ -374,6 +374,11 @@ func (nf *nodeFacade) WSConnectionAPIKey() string {
 	return nf.config.WSConnectionAPIKey
 }
 
+// WSConnectionLogs reports whether LOGS events are also posted to the ws-conn-url mirror.
+func (nf *nodeFacade) WSConnectionLogs() bool {
+	return nf.config.WSConnectionLogs
+}
+
 // WSMaxConnections returns the node-wide cap on simultaneous live /subscribe
 // WebSocket connections (0 = unlimited).
 func (nf *nodeFacade) WSMaxConnections() uint32 {

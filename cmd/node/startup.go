@@ -1050,6 +1050,7 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 			PprofEnabled:       ctx.GlobalBool(profileMode.Name),
 			WSConnectionAPIKey: ctx.GlobalString(WSConnectionApiKey.Name),
 			WSConnectionURL:    ctx.GlobalString(WSConnectionUrl.Name),
+			WSConnectionLogs:   ctx.GlobalBool(WSConnectionLogs.Name),
 		},
 		APIRoutesConfig:  apiRoutesConfig,
 		AccountsState:    stateComponents.AccountsAdapter,

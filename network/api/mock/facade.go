@@ -98,6 +98,11 @@ func (f *Facade) WSConnectionAPIKey() string {
 	return ""
 }
 
+// WSConnectionLogs -
+func (f *Facade) WSConnectionLogs() bool {
+	return false
+}
+
 // WSMaxConnections -
 func (f *Facade) WSMaxConnections() uint32 {
 	return 0

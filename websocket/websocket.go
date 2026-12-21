@@ -420,13 +420,21 @@ func (h *SocketHub) dispatchToAddress(evType indexer.EventType, address, hash st
 	}
 }
 
+// mirrorsLogs reports whether LOGS entries are posted to the mirror: a mirror endpoint is
+// configured (postQueue != nil) and the operator opted in (Limits.MirrorLogs). Both are
+// fixed at construction and never mutated, so it needs no lock.
+func (h *SocketHub) mirrorsLogs() bool {
+	return h.postQueue != nil && h.limits.mirrorLogs
+}
+
 // HasLogsSubscriberOrMirror reports whether dispatching a LOGS event would actually be
-// delivered anywhere — a mirror endpoint is configured, or at least one client currently
+// delivered anywhere — the mirror receives LOGS (a mirror endpoint is configured and
+// Limits.MirrorLogs is on; a mirror alone is not enough), or at least one client currently
 // watches an address with LOGS accepted. Wired into indexer.SetLogsSubscriberChecker (see
 // network/api/api.go) so the block-commit goroutine can skip the log-conversion cost
 // entirely for a block that nobody would receive it for.
 func (h *SocketHub) HasLogsSubscriberOrMirror() bool {
-	return h.postQueue != nil || h.logsSubscriberCount.Load() > 0
+	return h.mirrorsLogs() || h.logsSubscriberCount.Load() > 0
 }
 
 func (h *SocketHub) broadcastToSubscription(parsed *Send, subscription map[*client]struct{}) {
@@ -575,8 +583,8 @@ func (h *SocketHub) handleLogsEvent(event indexer.Event) {
 // dispatchLogEntry fans one log entry out to every subscriber of any address it is
 // relevant to (see logEntryAddresses). The entry is marshalled once and the same bytes are
 // shared by every per-address envelope, so K fan-out addresses cost K cheap envelope
-// allocations rather than K full json.Marshal passes on the hub goroutine. The mirror, if
-// configured, gets exactly one POST per entry (under entry.Address) — it is a firehose
+// allocations rather than K full json.Marshal passes on the hub goroutine. The mirror, only
+// if configured and opted in to LOGS (Limits.MirrorLogs), gets exactly one POST per entry (under entry.Address) — it is a firehose
 // copy of the entry, not a per-subscriber delivery, so extra copies differing only in the
 // envelope address would just crowd the bounded postQueue.
 //
@@ -594,7 +602,8 @@ func (h *SocketHub) dispatchLogEntry(evType indexer.EventType, entry *data.Logs,
 			targets = append(targets, target{address: address, clients: clients})
 		}
 	}
-	if len(targets) == 0 && h.postQueue == nil {
+	mirror := h.mirrorsLogs()
+	if len(targets) == 0 && !mirror {
 		return
 	}
 
@@ -604,7 +613,9 @@ func (h *SocketHub) dispatchLogEntry(evType indexer.EventType, entry *data.Logs,
 		return
 	}
 
-	h.asyncPost(&Send{Type: evType, Address: entry.Address, Hash: entry.ID, Data: raw})
+	if mirror {
+		h.asyncPost(&Send{Type: evType, Address: entry.Address, Hash: entry.ID, Data: raw})
+	}
 	for _, t := range targets {
 		parsed := &Send{Type: evType, Address: t.address, Hash: entry.ID, Data: raw}
 		for _, c := range t.clients {

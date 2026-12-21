@@ -1280,8 +1280,14 @@ func TestHasLogsSubscriberOrMirror(t *testing.T) {
 	hub.handleClientDelete(c)
 	assert.Equal(t, int64(0), hub.logsSubscriberCount.Load(), "disconnecting a client must decrement the counter for every address it accepted LOGS on")
 
-	mirrorHub := NewHub("http://mirror.example", "", nil)
-	assert.True(t, mirrorHub.HasLogsSubscriberOrMirror(), "a configured mirror must count even with no client subscribers")
+	mirrorHub := NewHub("http://mirror.example", "", nil, Limits{MirrorLogs: true})
+	assert.True(t, mirrorHub.HasLogsSubscriberOrMirror(), "a configured mirror with MirrorLogs must count even with no client subscribers")
+
+	mirrorNoLogsHub := NewHub("http://mirror.example", "", nil)
+	assert.False(t, mirrorNoLogsHub.HasLogsSubscriberOrMirror(), "a mirror without MirrorLogs never receives LOGS, so it must not count")
+
+	logsNoMirrorHub := NewHub("", "", nil, Limits{MirrorLogs: true})
+	assert.False(t, logsNoMirrorHub.HasLogsSubscriberOrMirror(), "MirrorLogs without a mirror URL has nowhere to post and must not count")
 
 	apiKeyOnlyHub := NewHub("", "api-key-without-url", nil)
 	assert.False(t, apiKeyOnlyHub.HasLogsSubscriberOrMirror(), "an API key without a URL never actually enables the mirror (see NewHub)")
@@ -1513,7 +1519,7 @@ func TestDeleteAll_ClosesLogsGate(t *testing.T) {
 // entry relevant to several addresses must be marshalled once and mirrored once, while each
 // subscribed address still receives its own envelope carrying the same payload.
 func TestDispatchLogEntry_MirrorOncePerEntryAndSharedPayload(t *testing.T) {
-	hub := NewHub("http://mirror.example", "", nil)
+	hub := NewHub("http://mirror.example", "", nil, Limits{MirrorLogs: true})
 	c := newTestClient(hub)
 	require.NoError(t, hub.HandleClientInsertion([]indexer.EventType{indexer.LOGS}, []string{"klv1deployer", "klv1newcontract"}, c))
 
@@ -1542,4 +1548,47 @@ func TestDispatchLogEntry_MirrorOncePerEntryAndSharedPayload(t *testing.T) {
 	assert.JSONEq(t, string(mirrored.Data), string(got["klv1newcontract"].Data))
 	assert.Equal(t, "txhash1", got["klv1newcontract"].Hash)
 	assert.Empty(t, c.out, "no delivery for the unsubscribed klv1inner address")
+}
+
+// TestDispatchLogEntry_MirrorLogsOptIn pins the opt-in: a configured mirror receives LOGS
+// only when Limits.MirrorLogs is set. Subscribers are served either way, and the same
+// mirror still gets non-LOGS posts (positive control for the queue being live).
+func TestDispatchLogEntry_MirrorLogsOptIn(t *testing.T) {
+	acceptLogs := func(o userOptions) bool { return o.acceptLogs }
+	entry := &data.Logs{ID: "txhash1", Address: "klv1contract", Events: []*data.Event{{Identifier: "transfer"}}}
+
+	t.Run("off: no subscribers, nothing mirrored", func(t *testing.T) {
+		hub := NewHub("http://mirror.example", "", nil)
+		hub.dispatchLogEntry(indexer.LOGS, entry, acceptLogs)
+		assert.Empty(t, hub.postQueue, "MirrorLogs=false must not post LOGS to the mirror")
+		assert.False(t, hub.HasLogsSubscriberOrMirror())
+
+		// Positive control: the mirror queue is live and still takes other event types.
+		hub.asyncPost(&Send{Type: indexer.BLOCKS, Data: []byte(`{}`)})
+		assert.Len(t, hub.postQueue, 1)
+	})
+
+	t.Run("off: subscriber still receives, nothing mirrored", func(t *testing.T) {
+		hub := NewHub("http://mirror.example", "", nil)
+		c := newTestClient(hub)
+		require.NoError(t, hub.HandleClientInsertion([]indexer.EventType{indexer.LOGS}, []string{"klv1contract"}, c))
+		hub.dispatchLogEntry(indexer.LOGS, entry, acceptLogs)
+		assert.Empty(t, hub.postQueue)
+		assert.Equal(t, "klv1contract", awaitSend(t, c).Address)
+	})
+
+	t.Run("on: no subscribers, mirrored once", func(t *testing.T) {
+		hub := NewHub("http://mirror.example", "", nil, Limits{MirrorLogs: true})
+		assert.True(t, hub.HasLogsSubscriberOrMirror())
+		hub.dispatchLogEntry(indexer.LOGS, entry, acceptLogs)
+		require.Len(t, hub.postQueue, 1)
+		assert.Equal(t, indexer.LOGS, (<-hub.postQueue).Type)
+	})
+
+	t.Run("on without a mirror URL: nothing to post", func(t *testing.T) {
+		hub := NewHub("", "", nil, Limits{MirrorLogs: true})
+		assert.False(t, hub.HasLogsSubscriberOrMirror())
+		hub.dispatchLogEntry(indexer.LOGS, entry, acceptLogs)
+		assert.Nil(t, hub.postQueue)
+	})
 }
