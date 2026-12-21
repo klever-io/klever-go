@@ -18,6 +18,7 @@ import (
 	"github.com/klever-io/klever-go/core/process/kda/kdautils"
 	txProcess "github.com/klever-io/klever-go/core/process/transaction"
 	"github.com/klever-io/klever-go/crypto/hashing"
+	"github.com/klever-io/klever-go/crypto/signing/keyid"
 	"github.com/klever-io/klever-go/data/block"
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/data/transaction"
@@ -2217,10 +2218,13 @@ func (a *accountsKapp) createDefaultOwnerPermission(ownerAcc state.UserAccountHa
 	}
 }
 
+// authorizerCanUpdatePermission reports whether authorizer is an ed25519 signer that alone may
+// update the permissions. A signer of another algorithm is never matched by address: its address
+// is a key id (KLC-2928).
 func authorizerCanUpdatePermission(permissions []*state.Permission, authorizer []byte) bool {
 	for _, permission := range permissions {
 		for _, signer := range permission.Signers {
-			if !bytes.Equal(signer.Address, authorizer) {
+			if keyid.Algorithm(signer.Algorithm) != keyid.Ed25519 || !bytes.Equal(signer.Address, authorizer) {
 				continue
 			}
 
