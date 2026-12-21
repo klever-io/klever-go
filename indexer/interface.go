@@ -78,4 +78,5 @@ type LogsAndEventsHandler interface {
 		txs []*data.Transaction,
 		timestamp int64,
 	) *data.PreparedLogsResults
+	ExtractTransactionDataFromLogs(pool *indexer.Pool, txs []*data.Transaction)
 }
