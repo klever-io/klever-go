@@ -925,7 +925,6 @@ func (s *snapshotDbStub) IsInUse() bool          { return false }
 func (s *snapshotDbStub) DecreaseNumReferences() { s.numReleased++ }
 func (s *snapshotDbStub) IncreaseNumReferences() {}
 func (s *snapshotDbStub) MarkForRemoval()        {}
-func (s *snapshotDbStub) SetPath(_ string)       {}
 
 func TestAccountsDB_IsRootHashAvailableInMainDbShouldNotConsultSnapshots(t *testing.T) {
 	t.Parallel()

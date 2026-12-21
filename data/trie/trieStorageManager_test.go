@@ -1,6 +1,7 @@
 package trie
 
 import (
+	"errors"
 	"os"
 	"path"
 	"strconv"
@@ -797,4 +798,341 @@ func TestTrieCancelPruneIsAdmittedByPruningBufferFilledByAnotherRoot(t *testing.
 	_, err = trieStorage.Database().Get(oldRootHash)
 	assert.Nil(t, err)
 	assert.Equal(t, 0, trieStorage.pruningBuffer.len())
+}
+
+// takeSnapshotAndWait asks for a snapshot (or a checkpoint) of the trie's current root and waits
+// until the storage manager has gone through it.
+func takeSnapshotAndWait(t *testing.T, tr *patriciaMerkleTrie, trieStorage *trieStorageManager, newDb bool) []byte {
+	t.Helper()
+
+	require.NoError(t, tr.Commit())
+	rootHash, err := tr.RootHash()
+	require.NoError(t, err)
+
+	if newDb {
+		trieStorage.TakeSnapshot(rootHash)
+	} else {
+		trieStorage.SetCheckpoint(rootHash)
+	}
+	require.Eventually(t, func() bool {
+		trieStorage.storageOperationMutex.Lock()
+		defer trieStorage.storageOperationMutex.Unlock()
+
+		return trieStorage.pruningBlockingOps == 0
+	}, 10*time.Second, 10*time.Millisecond, "the snapshot was not processed")
+
+	return rootHash
+}
+
+// snapshotDirs returns the names of the snapshot directories on disk, in order.
+func snapshotDirs(t *testing.T, trieStorage *trieStorageManager) []string {
+	t.Helper()
+
+	entries, err := os.ReadDir(trieStorage.snapshotDbCfg.FilePath)
+	if err != nil {
+		return []string{"unreadable: " + err.Error()}
+	}
+
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+
+	return names
+}
+
+func requireSnapshotDirs(t *testing.T, trieStorage *trieStorageManager, expected ...string) {
+	t.Helper()
+
+	// a removed snapshot's directory is deleted in the background
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		found := snapshotDirs(t, trieStorage)
+		if assert.ObjectsAreEqual(expected, found) {
+			return
+		}
+		if time.Now().After(deadline) {
+			require.Equal(t, expected, found, "snapshot directories")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func closeSnapshots(trieStorage *trieStorageManager) {
+	trieStorage.storageOperationMutex.Lock()
+	defer trieStorage.storageOperationMutex.Unlock()
+
+	for _, snapshot := range trieStorage.snapshots {
+		_ = snapshot.Close()
+	}
+}
+
+// A directory that already has the next snapshot's name is skipped, which leaves a gap in the ids
+// of the snapshots in use. The snapshot that is rotated out is still the oldest one, and its own
+// directory is the one deleted: the newer snapshots keep theirs and stay readable.
+func TestSnapshotRotationRemovesTheOldestSnapshotWhenAnIdIsSkipped(t *testing.T) {
+	t.Parallel()
+
+	tr, trieStorage, _ := newEmptyTrie()
+	t.Cleanup(func() {
+		closeSnapshots(trieStorage)
+		_ = os.RemoveAll(trieStorage.snapshotDbCfg.FilePath)
+	})
+
+	_ = tr.Update([]byte("doe"), []byte("reindeer"))
+	rootHash0 := takeSnapshotAndWait(t, tr, trieStorage, true)
+	_ = tr.Update([]byte("dog"), []byte("puppy"))
+	rootHash1 := takeSnapshotAndWait(t, tr, trieStorage, true)
+	requireSnapshotDirs(t, trieStorage, "0", "1")
+
+	// something else owns the directory the next snapshot would take
+	foreignDir := path.Join(trieStorage.snapshotDbCfg.FilePath, "2")
+	require.NoError(t, os.Mkdir(foreignDir, os.ModePerm))
+
+	_ = tr.Update([]byte("dogglesworth"), []byte("cat"))
+	rootHash3 := takeSnapshotAndWait(t, tr, trieStorage, true)
+
+	requireSnapshotDirs(t, trieStorage, "1", "2", "3")
+
+	trieStorage.storageOperationMutex.Lock()
+	require.Equal(t, 2, len(trieStorage.snapshots))
+	trieStorage.storageOperationMutex.Unlock()
+
+	require.Nil(t, trieStorage.GetSnapshotThatContainsHash(rootHash0), "the oldest snapshot was rotated out")
+	for _, rootHash := range [][]byte{rootHash1, rootHash3} {
+		snapshot := trieStorage.GetSnapshotThatContainsHash(rootHash)
+		require.NotNil(t, snapshot)
+		val, err := snapshot.Get(rootHash)
+		require.NoError(t, err)
+		require.NotNil(t, val)
+		snapshot.DecreaseNumReferences()
+	}
+
+	// the snapshot kept in the directory "1" is on disk: a restart finds it there
+	closeSnapshots(trieStorage)
+	_, restartedStorage, _ := newEmptyTrieAt(trieStorage.snapshotDbCfg.FilePath)
+	t.Cleanup(func() { closeSnapshots(restartedStorage) })
+
+	snapshot := restartedStorage.GetSnapshotThatContainsHash(rootHash1)
+	require.NotNil(t, snapshot, "the snapshot that was not rotated out lost its directory")
+}
+
+// A node that starts with a snapshot directory missing in the middle of the sequence rotates the
+// oldest snapshot out, and deletes that snapshot's directory, not the one the gap stands for.
+func TestSnapshotRotationAfterRestartWithAMissingSnapshotDirectory(t *testing.T) {
+	t.Parallel()
+
+	tr, trieStorage, _ := newEmptyTrie()
+	snapshotsPath := trieStorage.snapshotDbCfg.FilePath
+	t.Cleanup(func() { _ = os.RemoveAll(snapshotsPath) })
+
+	_ = tr.Update([]byte("doe"), []byte("reindeer"))
+	rootHash0 := takeSnapshotAndWait(t, tr, trieStorage, true)
+	_ = tr.Update([]byte("dog"), []byte("puppy"))
+	rootHash1 := takeSnapshotAndWait(t, tr, trieStorage, true)
+	requireSnapshotDirs(t, trieStorage, "0", "1")
+	closeSnapshots(trieStorage)
+
+	// the snapshots are now 0 and 2: the id 1 is missing
+	require.NoError(t, os.Rename(path.Join(snapshotsPath, "1"), path.Join(snapshotsPath, "2")))
+
+	restartedTr, restartedStorage, _ := newEmptyTrieAt(snapshotsPath)
+	t.Cleanup(func() { closeSnapshots(restartedStorage) })
+	requireSnapshotDirs(t, restartedStorage, "0", "2")
+
+	_ = restartedTr.Update([]byte("dogglesworth"), []byte("cat"))
+	rootHash3 := takeSnapshotAndWait(t, restartedTr, restartedStorage, true)
+
+	requireSnapshotDirs(t, restartedStorage, "2", "3")
+	require.Nil(t, restartedStorage.GetSnapshotThatContainsHash(rootHash0))
+	for _, rootHash := range [][]byte{rootHash1, rootHash3} {
+		snapshot := restartedStorage.GetSnapshotThatContainsHash(rootHash)
+		require.NotNil(t, snapshot)
+		snapshot.DecreaseNumReferences()
+	}
+}
+
+// A snapshot that is rotated out while a reader still uses it is kept until that reader is done,
+// and then its own directory is deleted, also when the ids of the snapshots have a gap.
+func TestSnapshotInUseIsRemovedFromItsOwnDirectoryWhenReleased(t *testing.T) {
+	t.Parallel()
+
+	tr, trieStorage, _ := newEmptyTrie()
+	t.Cleanup(func() {
+		closeSnapshots(trieStorage)
+		_ = os.RemoveAll(trieStorage.snapshotDbCfg.FilePath)
+	})
+
+	_ = tr.Update([]byte("doe"), []byte("reindeer"))
+	rootHash0 := takeSnapshotAndWait(t, tr, trieStorage, true)
+	_ = tr.Update([]byte("dog"), []byte("puppy"))
+	rootHash1 := takeSnapshotAndWait(t, tr, trieStorage, true)
+
+	inUse := trieStorage.GetSnapshotThatContainsHash(rootHash0)
+	require.NotNil(t, inUse)
+
+	require.NoError(t, os.Mkdir(path.Join(trieStorage.snapshotDbCfg.FilePath, "2"), os.ModePerm))
+	_ = tr.Update([]byte("dogglesworth"), []byte("cat"))
+	_ = takeSnapshotAndWait(t, tr, trieStorage, true)
+
+	// rotated out, but still read
+	requireSnapshotDirs(t, trieStorage, "0", "1", "2", "3")
+	val, err := inUse.Get(rootHash0)
+	require.NoError(t, err)
+	require.NotNil(t, val)
+
+	inUse.DecreaseNumReferences()
+	requireSnapshotDirs(t, trieStorage, "1", "2", "3")
+
+	// releasing it once more does not remove anything else
+	inUse.DecreaseNumReferences()
+	snapshot := trieStorage.GetSnapshotThatContainsHash(rootHash1)
+	require.NotNil(t, snapshot)
+	snapshot.DecreaseNumReferences()
+	requireSnapshotDirs(t, trieStorage, "1", "2", "3")
+}
+
+// A snapshot asked for a root that the newest snapshot database already holds, from an earlier
+// snapshot or from a checkpoint, is not taken again: no database is created and none is rotated out.
+func TestSnapshotOfARootAlreadyInTheNewestSnapshotDbDoesNotRotate(t *testing.T) {
+	t.Parallel()
+
+	tr, trieStorage, _ := newEmptyTrie()
+	t.Cleanup(func() {
+		closeSnapshots(trieStorage)
+		_ = os.RemoveAll(trieStorage.snapshotDbCfg.FilePath)
+	})
+
+	_ = tr.Update([]byte("doe"), []byte("reindeer"))
+	rootHash0 := takeSnapshotAndWait(t, tr, trieStorage, true)
+	_ = tr.Update([]byte("dog"), []byte("puppy"))
+	rootHash1 := takeSnapshotAndWait(t, tr, trieStorage, true)
+	requireSnapshotDirs(t, trieStorage, "0", "1")
+
+	// the same root again, as a snapshot
+	require.Equal(t, rootHash1, takeSnapshotAndWait(t, tr, trieStorage, true))
+	requireSnapshotDirs(t, trieStorage, "0", "1")
+
+	// a checkpoint puts a new root in the newest database; a snapshot of that root finds it there
+	_ = tr.Update([]byte("dogglesworth"), []byte("cat"))
+	rootHash2 := takeSnapshotAndWait(t, tr, trieStorage, false)
+	require.Equal(t, rootHash2, takeSnapshotAndWait(t, tr, trieStorage, true))
+	requireSnapshotDirs(t, trieStorage, "0", "1")
+
+	trieStorage.storageOperationMutex.Lock()
+	require.Equal(t, 2, len(trieStorage.snapshots))
+	require.Equal(t, 2, trieStorage.snapshotId)
+	trieStorage.storageOperationMutex.Unlock()
+
+	for _, rootHash := range [][]byte{rootHash0, rootHash1, rootHash2} {
+		snapshot := trieStorage.GetSnapshotThatContainsHash(rootHash)
+		require.NotNil(t, snapshot)
+		snapshot.DecreaseNumReferences()
+	}
+
+	// the next new root rotates as usual
+	_ = tr.Update([]byte("horse"), []byte("mustang"))
+	_ = takeSnapshotAndWait(t, tr, trieStorage, true)
+	requireSnapshotDirs(t, trieStorage, "1", "2")
+}
+
+// closeCountingDb counts how many times it was closed.
+type closeCountingDb struct {
+	data.DBWriteCacher
+	numCloseCalls int
+	errClose      error
+}
+
+func (ccd *closeCountingDb) Close() error {
+	ccd.numCloseCalls++
+	return ccd.errClose
+}
+
+// A snapshot db marked for removal is closed and deleted once: when it is marked, if nobody uses it,
+// or when its last reader releases it. Marking or releasing it again does nothing more.
+func TestSnapshotDb_IsRemovedOnce(t *testing.T) {
+	t.Parallel()
+
+	newDb := func(t *testing.T) (*snapshotDb, *closeCountingDb, string) {
+		dir := path.Join(t.TempDir(), "0")
+		require.NoError(t, os.Mkdir(dir, os.ModePerm))
+		db := &closeCountingDb{DBWriteCacher: memorydb.New()}
+
+		return &snapshotDb{DBWriteCacher: db, path: dir}, db, dir
+	}
+	requireDeleted := func(t *testing.T, dir string) {
+		require.Eventually(t, func() bool {
+			_, err := os.Stat(dir)
+			return os.IsNotExist(err)
+		}, 10*time.Second, 10*time.Millisecond)
+	}
+
+	t.Run("not in use: removed when marked", func(t *testing.T) {
+		t.Parallel()
+
+		snapshot, db, dir := newDb(t)
+		snapshot.MarkForRemoval()
+		require.Equal(t, 1, db.numCloseCalls)
+		require.True(t, snapshot.removed)
+		requireDeleted(t, dir)
+
+		snapshot.MarkForRemoval()
+		snapshot.DecreaseNumReferences()
+		require.Equal(t, 1, db.numCloseCalls)
+	})
+
+	t.Run("in use: removed by the last release", func(t *testing.T) {
+		t.Parallel()
+
+		snapshot, db, dir := newDb(t)
+		snapshot.IncreaseNumReferences()
+		snapshot.IncreaseNumReferences()
+		snapshot.MarkForRemoval()
+		snapshot.DecreaseNumReferences()
+		require.Equal(t, 0, db.numCloseCalls)
+		require.False(t, snapshot.removed)
+		require.True(t, directoryExists(dir))
+
+		snapshot.DecreaseNumReferences()
+		require.Equal(t, 1, db.numCloseCalls)
+		require.True(t, snapshot.removed)
+		requireDeleted(t, dir)
+
+		snapshot.DecreaseNumReferences()
+		snapshot.MarkForRemoval()
+		require.Equal(t, 1, db.numCloseCalls)
+	})
+
+	t.Run("a db that does not close keeps its directory, and is tried again", func(t *testing.T) {
+		t.Parallel()
+
+		snapshot, db, dir := newDb(t)
+		db.errClose = errors.New("close failed")
+		snapshot.MarkForRemoval()
+		require.Equal(t, 1, db.numCloseCalls)
+
+		// The directory is deleted in the background, so its presence alone proves little: the
+		// snapshot db records whether that deletion was started.
+		require.False(t, snapshot.removed)
+		require.True(t, directoryExists(dir))
+
+		db.errClose = nil
+		snapshot.DecreaseNumReferences()
+		require.Equal(t, 2, db.numCloseCalls)
+		require.True(t, snapshot.removed)
+		requireDeleted(t, dir)
+
+		snapshot.DecreaseNumReferences()
+		require.Equal(t, 2, db.numCloseCalls)
+	})
+
+	t.Run("a db with no directory of its own is never removed", func(t *testing.T) {
+		t.Parallel()
+
+		db := &closeCountingDb{DBWriteCacher: memorydb.New()}
+		snapshot := &snapshotDb{DBWriteCacher: db}
+		snapshot.MarkForRemoval()
+		snapshot.DecreaseNumReferences()
+		require.Equal(t, 0, db.numCloseCalls)
+	})
 }
