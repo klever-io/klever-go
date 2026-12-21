@@ -140,12 +140,7 @@ func (lep *logsAndEventsProcessor) smartContractAddresses(
 		if core.IsEmptyAddress(address) || !core.IsSmartContractAddress(address) {
 			return
 		}
-		encoded, ok := lep.logsData.encodedSC[string(address)]
-		if !ok {
-			encoded = lep.pubKeyConverter.Encode(address)
-			lep.logsData.encodedSC[string(address)] = encoded
-		}
-		add(encoded)
+		add(lep.encodeContract(address))
 	}
 
 	addIfContract(logAddress)
@@ -365,4 +360,15 @@ func createEventsProcessors(args ArgsLogsAndEventsProcessor) (full, lightweight 
 	}
 
 	return full, lightweight
+}
+
+// encodeContract returns the bech32 form of a contract address, encoding each distinct
+// address once per call and serving repeats from the per-call cache.
+func (lep *logsAndEventsProcessor) encodeContract(address []byte) string {
+	encoded, ok := lep.logsData.encodedSC[string(address)]
+	if !ok {
+		encoded = lep.pubKeyConverter.Encode(address)
+		lep.logsData.encodedSC[string(address)] = encoded
+	}
+	return encoded
 }

@@ -1780,3 +1780,55 @@ func TestLogsSubscriberChecker_NeverBlocksOnHubMutex(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 }
+
+// TestLogsSubscriberIndex_ConcurrentReadsDuringChurn runs the lock-free checker methods the
+// block-commit goroutine calls against concurrent insertions, removals and disconnects, so
+// -race catches an unsynchronised read, then checks the index ends consistent.
+func TestLogsSubscriberIndex_ConcurrentReadsDuringChurn(t *testing.T) {
+	original := indexer.GetLogsSubscriberChecker()
+	t.Cleanup(func() { indexer.SetLogsSubscriberChecker(original) })
+
+	hub := NewHub("http://mirror.example", "", nil, Limits{MirrorLogs: true})
+	logs := []indexer.EventType{indexer.LOGS}
+	addrs := []string{idxAddrA, idxAddrB, idxAddrC}
+
+	stop := make(chan struct{})
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			hub.HasLogsSubscriberOrMirror()
+			hub.MirrorsLogs()
+			for _, a := range addrs {
+				hub.HasLogsSubscriber(a)
+			}
+		}
+	}()
+
+	stable := newTestClient(hub)
+	require.NoError(t, hub.HandleClientInsertion(logs, addrs, stable))
+	for i := 0; i < 200; i++ {
+		c := newTestClient(hub)
+		require.NoError(t, hub.HandleClientInsertion(logs, addrs[:1+i%3], c))
+		if i%2 == 0 {
+			hub.HandleClientRemoval(logs, addrs[:1], c)
+		}
+		killClient(c)
+		hub.handleClientDelete(c)
+	}
+
+	// Mid-flight state: only the stable client is left.
+	assertLogsIndex(t, hub, "after churn", map[string]int64{idxAddrA: 1, idxAddrB: 1, idxAddrC: 1})
+
+	close(stop)
+	<-readerDone
+
+	hub.HandleClientRemoval(logs, addrs, stable)
+	assertLogsIndex(t, hub, "everything removed", map[string]int64{})
+	assert.Zero(t, hub.logsSubscriberCount.Load())
+}

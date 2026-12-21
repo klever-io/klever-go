@@ -293,6 +293,7 @@ func NewHub(postConnectionURL, postConnectionAPIKey string, facade WSFacade, lim
 	} else if postConnectionAPIKey != "" {
 		log.Warn("ws.NewHub", "msg", "postConnectionAPIKey set without postConnectionURL; mirror stays disabled")
 	}
+	warnMirrorLogsWithoutURL(l.MirrorLogs, postConnectionURL)
 
 	return &SocketHub{
 		clients:                 make(map[*client]struct{}),
@@ -1292,7 +1293,7 @@ func (h *SocketHub) deleteAll() {
 	// Closed, not nil: nil means "no hub wired" and dispatchLogEvents treats that as
 	// "convert everything", while UseEventQueue stays true after shutdown — so unwiring
 	// would make every later block pay the full conversion for a LOGS event nothing drains.
-	indexer.SetLogsSubscriberChecker(indexer.NoLogsSubscribers)
+	indexer.SetLogsSubscriberChecker(indexer.NoLogsSubscribers())
 
 	for c := range h.clients {
 		c.Close()
@@ -1600,5 +1601,13 @@ func releaseKey(counts map[string]int, key string, n int) {
 		counts[key] = left
 	} else {
 		delete(counts, key)
+	}
+}
+
+// warnMirrorLogsWithoutURL flags a mirror-logs request that can never take effect: without
+// a mirror URL there is no mirror to post to.
+func warnMirrorLogsWithoutURL(mirrorLogs bool, postConnectionURL string) {
+	if mirrorLogs && postConnectionURL == "" {
+		log.Warn("ws.NewHub", "msg", "MirrorLogs set without postConnectionURL; logs are not mirrored")
 	}
 }

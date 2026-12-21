@@ -43,7 +43,7 @@ var logsSubscriberChecker atomic.Value // holds a *LogsSubscriberChecker
 // eventsProcessor.SaveBlock) still runs on every websocket block, because the transactions
 // payload reports the fields it sets. A nil checker
 // means "no hub wired" and converts every block; a hub that is shutting down must install
-// NoLogsSubscribers instead, so later blocks skip the conversion rather than pay for a
+// NoLogsSubscribers() instead, so later blocks skip the conversion rather than pay for a
 // LOGS event nothing drains.
 func SetLogsSubscriberChecker(checker LogsSubscriberChecker) {
 	logsSubscriberChecker.Store(&checker)
@@ -56,8 +56,9 @@ func (noLogsSubscribers) HasLogsSubscriberOrMirror() bool { return false }
 func (noLogsSubscribers) MirrorsLogs() bool               { return false }
 func (noLogsSubscribers) HasLogsSubscriber(string) bool   { return false }
 
-// NoLogsSubscribers is the checker for a stopped hub: nobody can receive logs, so skip.
-var NoLogsSubscribers LogsSubscriberChecker = noLogsSubscribers{}
+// NoLogsSubscribers returns the checker for a stopped hub: nobody can receive logs, so skip.
+// A function rather than a package variable so no importer can reassign the closed gate.
+func NoLogsSubscribers() LogsSubscriberChecker { return noLogsSubscribers{} }
 
 // GetLogsSubscriberChecker returns the currently installed checker, or nil if none is set
 // (no hub wired yet, or this indexer package used outside the websocket feature).

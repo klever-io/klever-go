@@ -647,7 +647,7 @@ func TestEventsProcessor_SaveBlock_DispatchesLogEvents_WhenPrepareIsSkipped(t *t
 func TestEventsProcessor_SaveBlock_SkipsLogConversionWithNoSubscriber(t *testing.T) {
 	testQueue := saveAndRestoreEventQueue(t, true)
 	original := GetLogsSubscriberChecker()
-	SetLogsSubscriberChecker(NoLogsSubscribers)
+	SetLogsSubscriberChecker(NoLogsSubscribers())
 	t.Cleanup(func() { SetLogsSubscriberChecker(original) })
 
 	ep := createTestEventsProcessor(t)
@@ -672,7 +672,7 @@ func TestEventsProcessor_SaveBlock_SkipsLogConversionWithNoSubscriber(t *testing
 func TestEventsProcessor_SaveBlock_SkipsLogConversionWithNoSubscriber_PinsGateOrdering(t *testing.T) {
 	saveAndRestoreEventQueue(t, true)
 	original := GetLogsSubscriberChecker()
-	SetLogsSubscriberChecker(NoLogsSubscribers)
+	SetLogsSubscriberChecker(NoLogsSubscribers())
 	t.Cleanup(func() { SetLogsSubscriberChecker(original) })
 
 	ep := createTestEventsProcessor(t)
@@ -924,7 +924,7 @@ func TestEventsProcessor_SaveBlock_DispatchesAllEventsAndPreparesIndexer(t *test
 func TestEventsProcessor_SaveBlock_LeavesElasticOnlyLogWorkToTheWorker(t *testing.T) {
 	saveAndRestoreEventQueue(t, true)
 	original := GetLogsSubscriberChecker()
-	SetLogsSubscriberChecker(NoLogsSubscribers)
+	SetLogsSubscriberChecker(NoLogsSubscribers())
 	t.Cleanup(func() { SetLogsSubscriberChecker(original) })
 
 	acc := createTestAccountStub()
@@ -1994,7 +1994,7 @@ func TestDispatchLogEvents_PerAddressGate(t *testing.T) {
 	})
 
 	t.Run("closed gate: not converted", func(t *testing.T) {
-		installLogsChecker(t, NoLogsSubscribers)
+		installLogsChecker(t, NoLogsSubscribers())
 
 		converted, sent := runGatedDispatch(t, createTestEventsProcessor(t))
 
@@ -2049,7 +2049,7 @@ func TestDispatchLogEvents_PerAddressGate_EncodesEachAddressOnce(t *testing.T) {
 }
 
 func TestNoLogsSubscribers_IsClosed(t *testing.T) {
-	assert.False(t, NoLogsSubscribers.HasLogsSubscriberOrMirror())
-	assert.False(t, NoLogsSubscribers.MirrorsLogs())
-	assert.False(t, NoLogsSubscribers.HasLogsSubscriber(hexAddr(gateLogAddr)))
+	assert.False(t, NoLogsSubscribers().HasLogsSubscriberOrMirror())
+	assert.False(t, NoLogsSubscribers().MirrorsLogs())
+	assert.False(t, NoLogsSubscribers().HasLogsSubscriber(hexAddr(gateLogAddr)))
 }

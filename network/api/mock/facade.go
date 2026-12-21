@@ -57,6 +57,10 @@ type Facade struct {
 	GetNextNonceHandler                func(address string) (*models.AccountNonceResponse, error)
 	EstimateTransactionGasHandler      func(tx *transaction.Transaction) (*transaction.CostResponse, error)
 	EstimateTransactionFeesHandler     func(tx *transaction.Transaction) (*transaction.FeesResponse, error)
+	// WSConnectionURLValue and WSConnectionLogsValue are what WSConnectionURL and
+	// WSConnectionLogs return.
+	WSConnectionURLValue  string
+	WSConnectionLogsValue bool
 }
 
 // GetThrottlerForEndpoint -
@@ -90,7 +94,7 @@ func (f *Facade) PprofEnabled() bool {
 
 // PprofEnabled -
 func (f *Facade) WSConnectionURL() string {
-	return ""
+	return f.WSConnectionURLValue
 }
 
 // PprofEnabled -
@@ -100,7 +104,7 @@ func (f *Facade) WSConnectionAPIKey() string {
 
 // WSConnectionLogs -
 func (f *Facade) WSConnectionLogs() bool {
-	return false
+	return f.WSConnectionLogsValue
 }
 
 // WSMaxConnections -
