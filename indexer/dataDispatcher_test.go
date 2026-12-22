@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"maps"
@@ -50,6 +51,7 @@ type stallFixture struct {
 	mut    sync.Mutex
 	status int
 	answer string
+	added  int
 	stallState
 }
 
@@ -87,6 +89,7 @@ func newStallFixture(t *testing.T, cacheSize int) *stallFixture {
 	}})
 	require.NoError(t, err)
 	f.dispatcher.retryInterval = 2 * time.Millisecond
+	f.dispatcher.metricsPeriod = 2 * time.Millisecond
 
 	require.NoError(t, logger.AddLogObserver(f, f))
 	t.Cleanup(func() { _ = logger.RemoveLogObserver(f) })
@@ -94,6 +97,7 @@ func newStallFixture(t *testing.T, cacheSize int) *stallFixture {
 	f.dispatcher.StartIndexData()
 	t.Cleanup(func() {
 		f.answerWith(http.StatusOK, bulkAccepted) // lets the worker leave its retry loop
+		f.waitFor("every block to be written", func() bool { return len(f.written) == f.added })
 		_ = f.dispatcher.Close()
 	})
 
@@ -103,7 +107,7 @@ func newStallFixture(t *testing.T, cacheSize int) *stallFixture {
 func (f *stallFixture) SaveHeader(nodeData.HeaderHandler, []byte, int, []string) error { return nil }
 
 func (f *stallFixture) SaveTransactions(header nodeData.HeaderHandler, _ *indexer.Pool, _ any) error {
-	return f.client.DoBulkRequest(f.t.Context(), bytes.NewBufferString(fmt.Sprintf("%d\n", header.GetNonce())), "")
+	return f.client.DoBulkRequest(context.Background(), bytes.NewBufferString(fmt.Sprintf("%d\n", header.GetNonce())), "")
 }
 
 func (f *stallFixture) Write(p []byte) (int, error) { return len(p), nil }
@@ -114,7 +118,7 @@ func (f *stallFixture) Output(line logger.LogLineHandler) []byte {
 	for i := 0; i+1 < len(args); i += 2 {
 		fields[args[i]] = args[i+1]
 	}
-	if strings.HasPrefix(line.GetMessage(), stalledLogStart) && fields["index"] == "stall-test" {
+	if strings.HasPrefix(line.GetMessage(), stalledLogStart) && strings.HasPrefix(fields["documents"], "stall-test/") {
 		f.mut.Lock()
 		f.errors = append(f.errors, fields)
 		f.mut.Unlock()
@@ -125,6 +129,9 @@ func (f *stallFixture) Output(line logger.LogLineHandler) []byte {
 func (f *stallFixture) IsInterfaceNil() bool { return f == nil }
 
 func (f *stallFixture) add(nonces ...uint64) {
+	f.mut.Lock()
+	f.added += len(nonces)
+	f.mut.Unlock()
 	for _, nonce := range nonces {
 		blk := &dataBlock.Block{Header: &dataBlock.BlockHeader{Nonce: nonce}}
 		f.dispatcher.Add(workItems.NewItemBlock(f, &mock.MarshalizerMock{}, &indexer.ArgsSaveBlockData{Header: blk}))
@@ -164,14 +171,16 @@ func TestDataDispatcher_RejectedDocument(t *testing.T) {
 	state := f.state()
 	require.Equal(t, []string{"6"}, state.written, "nothing after the rejected block is written")
 	require.Len(t, state.errors, 1, "logged once, not on every retry")
-	require.Equal(t, "doc-7", state.errors[0]["id"])
-	require.Equal(t, "document_parsing_exception: failed to parse (illegal_argument_exception: bad field)", state.errors[0]["reason"])
+	require.Equal(t, "stall-test/doc-7", state.errors[0]["documents"])
+	require.Equal(t, "document_parsing_exception: failed to parse (illegal_argument_exception: bad field)", state.errors[0]["first reason"])
 	require.Contains(t, state.errors[0]["error"], "nonce 7")
-	require.Equal(t, map[string]uint64{
-		core.MetricIndexerStalled:       1,
-		core.MetricIndexerQueueLength:   2,
-		core.MetricIndexerQueueCapacity: 2,
-	}, state.metrics)
+	f.waitFor("the metrics to report the stall", func() bool {
+		return maps.Equal(f.metrics, map[string]uint64{
+			core.MetricIndexerStalled:       1,
+			core.MetricIndexerQueueLength:   2,
+			core.MetricIndexerQueueCapacity: 2,
+		})
+	})
 
 	// the cluster going away during the stall does not end it, and it is not reported again
 	f.answerWith(http.StatusServiceUnavailable, `{}`)
@@ -204,8 +213,20 @@ func TestDataDispatcher_AlternatingRejectionsAreLoggedOnce(t *testing.T) {
 
 	state := f.state()
 	require.Len(t, state.errors, 2)
-	require.Equal(t, "doc-7", state.errors[0]["id"])
-	require.Equal(t, "doc-8", state.errors[1]["id"])
+	require.Equal(t, "stall-test/doc-7", state.errors[0]["documents"])
+	require.Equal(t, "stall-test/doc-8", state.errors[1]["documents"])
+}
+
+func TestDataDispatcher_OneErrorNamesEveryRejectedDocument(t *testing.T) {
+	item := bulkRejected[strings.Index(bulkRejected, `{"update"`):strings.LastIndex(bulkRejected, `]}`)]
+	f := newStallFixture(t, 5)
+	f.answerWith(http.StatusOK, `{"errors":true,"items":[`+item+","+strings.ReplaceAll(item, "doc-7", "doc-8")+`]}`)
+	f.add(7)
+	f.waitFor("several retries", func() bool { return f.refused > 5 })
+
+	state := f.state()
+	require.Len(t, state.errors, 1)
+	require.Equal(t, "stall-test/doc-7, stall-test/doc-8", state.errors[0]["documents"])
 }
 
 func TestDataDispatcher_TemporaryFailureIsNotAStall(t *testing.T) {
@@ -251,9 +272,8 @@ func TestExtractErrorFromBulk_FindsARejectionAfterOtherFailures(t *testing.T) {
 		strings.Repeat(busy, numOfErrorsToExtractBulkResponse+2) +
 		`{"index":{"_index":"i","_id":"bad","status":400,"error":{"type":"t","reason":"r"}}}]}`))
 
-	var rejected *ErrDocumentRejected
+	var rejected *ErrDocumentsRejected
 	require.ErrorAs(t, err, &rejected)
-	require.Equal(t, "bad", rejected.ID)
-	require.Equal(t, "t: r", rejected.Reason)
+	require.Equal(t, []RejectedDocument{{Index: "i", ID: "bad", Reason: "t: r"}}, rejected.Documents)
 	require.Equal(t, numOfErrorsToExtractBulkResponse, strings.Count(err.Error(), `"busy"`))
 }

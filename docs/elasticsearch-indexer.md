@@ -16,6 +16,8 @@ Blocks and events wait in a queue that holds `indexerCacheSize` entries (100 by 
 | `klv_indexer_queue_length` | blocks and events waiting to be indexed |
 | `klv_indexer_queue_capacity` | the length at which the node stops following the chain |
 
+The metrics are updated every 5 seconds.
+
 Alert when `klv_indexer_stalled` is 1, and when the queue length stays above half of its capacity. The second alert also covers an Elasticsearch that is slow or unreachable, which does not set `klv_indexer_stalled`.
 
 ## When indexing stalls
@@ -23,7 +25,7 @@ Alert when `klv_indexer_stalled` is 1, and when the queue length stays above hal
 Elasticsearch can refuse a document because of its content, for example when a field does not match the type in the index mapping. Sending it again cannot help until the cause is fixed. The node then:
 
 - sets `klv_indexer_stalled` to 1;
-- logs one error that starts with `indexing has stopped`, with the index, the document id, the reason Elasticsearch gave and, for a block, its nonce;
+- logs one error that starts with `indexing has stopped`, with every rejected document as `index/id`, the reason Elasticsearch gave for the first one and, for a block, its nonce;
 - keeps retrying every 3 seconds.
 
 To clear it:
@@ -32,7 +34,7 @@ To clear it:
 2. Read the reason in the error and fix it in Elasticsearch, usually in the settings or the mapping of that index.
 3. Wait for the next retry. The node logs `indexing resumed`, `klv_indexer_stalled` returns to 0 and the queue drains in order.
 
-If the same block then stalls on another document, a new error is logged for that one.
+If the same block then stalls on other documents, a new error is logged for those.
 
 ## Temporary failures
 

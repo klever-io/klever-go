@@ -3,6 +3,8 @@ package indexer
 import (
 	"context"
 	"errors"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	logger "github.com/klever-io/klever-go-logger"
@@ -15,6 +17,9 @@ import (
 var log = logger.GetOrCreate("core/indexer")
 
 const durationBetweenErrorRetry = time.Second * 3
+
+// metricsPeriod is how often the dispatcher exports its metrics
+const metricsPeriod = time.Second * 5
 
 // Options structure holds the indexer's configuration options
 type Options struct {
@@ -30,6 +35,8 @@ const (
 type dataDispatcher struct {
 	backOffTime   time.Duration
 	retryInterval time.Duration
+	metricsPeriod time.Duration
+	stalled       atomic.Bool
 	chanWorkItems chan workItems.WorkItemHandler
 	statusHandler core.AppStatusHandler
 	cancelFunc    func()
@@ -46,13 +53,10 @@ func NewDataDispatcher(cacheSize int, statusHandler core.AppStatusHandler) (*dat
 
 	dd := &dataDispatcher{
 		retryInterval: durationBetweenErrorRetry,
+		metricsPeriod: metricsPeriod,
 		chanWorkItems: make(chan workItems.WorkItemHandler, cacheSize),
 		statusHandler: statusHandler,
 	}
-
-	statusHandler.SetUInt64Value(core.MetricIndexerStalled, 0)
-	statusHandler.SetUInt64Value(core.MetricIndexerQueueCapacity, uint64(cacheSize))
-	dd.reportQueueLength()
 
 	return dd, nil
 }
@@ -63,6 +67,30 @@ func (d *dataDispatcher) StartIndexData() {
 	ctx, d.cancelFunc = context.WithCancel(context.Background())
 
 	go d.startWorker(ctx)
+	go d.exportMetrics(ctx)
+}
+
+// exportMetrics exports the metrics periodically, not on each change: the node's status handler
+// applies writes in any order, so an older value can land last and only a later write corrects it.
+func (d *dataDispatcher) exportMetrics(ctx context.Context) {
+	ticker := time.NewTicker(d.metricsPeriod)
+	defer ticker.Stop()
+
+	for {
+		stalled := uint64(0)
+		if d.stalled.Load() {
+			stalled = 1
+		}
+		d.statusHandler.SetUInt64Value(core.MetricIndexerStalled, stalled)
+		d.statusHandler.SetUInt64Value(core.MetricIndexerQueueLength, uint64(len(d.chanWorkItems)))
+		d.statusHandler.SetUInt64Value(core.MetricIndexerQueueCapacity, uint64(cap(d.chanWorkItems)))
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func (d *dataDispatcher) startWorker(ctx context.Context) {
@@ -94,20 +122,13 @@ func (d *dataDispatcher) Add(item workItems.WorkItemHandler) {
 	}
 
 	d.chanWorkItems <- item
-	d.reportQueueLength()
-}
-
-func (d *dataDispatcher) reportQueueLength() {
-	d.statusHandler.SetUInt64Value(core.MetricIndexerQueueLength, uint64(len(d.chanWorkItems)))
 }
 
 func (d *dataDispatcher) doWork(wi workItems.WorkItemHandler) {
-	rejected := make(map[string]struct{}) // the documents already reported
+	reported := make(map[string]struct{}) // the rejected documents already logged
 	for {
-		d.reportQueueLength()
-
 		err := wi.Save()
-		d.reportStall(err, rejected)
+		d.reportStall(err, reported)
 		if errors.Is(err, ErrBackOff) {
 			log.Warn("dataDispatcher.doWork could not index item",
 				"received back off:", err.Error())
@@ -131,35 +152,45 @@ func (d *dataDispatcher) doWork(wi workItems.WorkItemHandler) {
 
 }
 
-// reportStall sets the stall metric and logs each rejected document once. The stall ends when the
-// item is saved: a temporary failure in between does not mean the document was accepted.
+// reportStall tracks whether the indexer is stalled and logs the rejected documents not logged
+// before. The stall ends when the item is saved: a temporary failure in between does not mean the
+// documents were accepted.
 func (d *dataDispatcher) reportStall(err error, reported map[string]struct{}) {
 	if err == nil {
-		if len(reported) > 0 {
-			d.statusHandler.SetUInt64Value(core.MetricIndexerStalled, 0)
+		if d.stalled.Swap(false) {
 			log.Info("indexing resumed, Elasticsearch accepted what it had rejected")
 		}
 		return
 	}
 
-	var rejected *ErrDocumentRejected
+	var rejected *ErrDocumentsRejected
 	if !errors.As(err, &rejected) {
 		return
 	}
-	// a retry rebuilds the request in a different order, so the first rejected document can change
-	document := rejected.Index + "/" + rejected.ID
-	if _, ok := reported[document]; ok {
+	d.stalled.Store(true)
+
+	unreported := make([]string, 0)
+	reason := ""
+	for _, document := range rejected.Documents {
+		key := document.Index + "/" + document.ID
+		if _, ok := reported[key]; ok {
+			continue
+		}
+		reported[key] = struct{}{}
+		if len(unreported) == 0 {
+			reason = document.Reason
+		}
+		unreported = append(unreported, key)
+	}
+	if len(unreported) == 0 {
 		return
 	}
-	reported[document] = struct{}{}
 
-	d.statusHandler.SetUInt64Value(core.MetricIndexerStalled, 1)
-	log.Error("indexing has stopped: Elasticsearch rejected a document. "+
-		"It is retried until accepted, and the node stops too once the indexer queue is full. "+
+	log.Error("indexing has stopped: Elasticsearch rejected documents. "+
+		"They are retried until accepted, and the node stops too once the indexer queue is full. "+
 		"Fix the cause in Elasticsearch, do not restart the node: that loses the queued blocks",
-		"index", rejected.Index,
-		"id", rejected.ID,
-		"reason", rejected.Reason,
+		"documents", strings.Join(unreported, ", "),
+		"first reason", reason,
 		"queued", len(d.chanWorkItems),
 		"queue capacity", cap(d.chanWorkItems),
 		"error", err.Error(),

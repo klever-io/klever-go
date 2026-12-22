@@ -114,7 +114,7 @@ func extractErrorFromBulkBodyResponseBytes(bodyBytes []byte) error {
 
 	count := 0
 	errorsString := ""
-	var rejected *ErrDocumentRejected
+	var rejected []RejectedDocument
 	for _, item := range response.Items {
 		var selectedItem Item
 
@@ -135,8 +135,8 @@ func extractErrorFromBulkBodyResponseBytes(bodyBytes []byte) error {
 			continue
 		}
 
-		if selectedItem.Status == http.StatusBadRequest && rejected == nil {
-			rejected = &ErrDocumentRejected{Index: selectedItem.Index, ID: selectedItem.ID, Reason: selectedItem.reason()}
+		if selectedItem.Status == http.StatusBadRequest {
+			rejected = append(rejected, RejectedDocument{Index: selectedItem.Index, ID: selectedItem.ID, Reason: selectedItem.reason()})
 		}
 
 		count++
@@ -147,9 +147,8 @@ func extractErrorFromBulkBodyResponseBytes(bodyBytes []byte) error {
 			selectedItem.Index, selectedItem.ID, selectedItem.Status, selectedItem.Error.Type, selectedItem.Error.Reason, selectedItem.Error.Cause.Type, selectedItem.Error.Cause.Reason)
 	}
 
-	if rejected != nil {
-		rejected.Details = errorsString
-		return rejected
+	if len(rejected) > 0 {
+		return &ErrDocumentsRejected{Documents: rejected, Details: errorsString}
 	}
 
 	return fmt.Errorf("%s", errorsString)
