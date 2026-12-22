@@ -174,13 +174,18 @@ func setupNodes(t *testing.T) ([]*processorNode.ProcessorNode, []*processorNode.
 	nodes, wallets, err := commonTxTest.CreateStandardSetupForTxTests(2)
 	require.NoError(t, err)
 	time.Sleep(300 * time.Millisecond)
+	closeAtEnd(t, nodes)
+	require.True(t, nodes[0].ForkController.PQSignaturesV1(), "the integration config must enable PQSignaturesV1")
+	return nodes, wallets
+}
+
+func closeAtEnd(t *testing.T, nodes []*processorNode.ProcessorNode) {
+	t.Helper()
 	t.Cleanup(func() {
 		for _, n := range nodes {
 			n.Messenger.Close()
 		}
 	})
-	require.True(t, nodes[0].ForkController.PQSignaturesV1(), "the integration config must enable PQSignaturesV1")
-	return nodes, wallets
 }
 
 // KLC-2925: a registered ML-DSA-44 key reaches the account's data trie on every node, and an
@@ -394,11 +399,18 @@ const defaultFeePerPQSignature = 1_000_000
 // addToEveryPool puts a transaction straight into every node's pool, past admission
 func addToEveryPool(t *testing.T, nodes []*processorNode.ProcessorNode, tx *transaction.Transaction) {
 	t.Helper()
-	poolHash, err := tools.CalculateHash(nodes[0].InternalMarshalizer, nodes[0].Hasher, tx.GetRaw())
-	require.NoError(t, err)
+	key := poolKey(t, nodes[0], tx)
 	for _, n := range nodes {
-		n.DataPool.Transactions().AddData(poolHash, tx, 100, "0")
+		n.DataPool.Transactions().AddData(key, tx, 100, "0")
 	}
+}
+
+// poolKey is the key a transaction has in a node's pool
+func poolKey(t *testing.T, node *processorNode.ProcessorNode, tx *transaction.Transaction) []byte {
+	t.Helper()
+	key, err := tools.CalculateHash(node.InternalMarshalizer, node.Hasher, tx.GetRaw())
+	require.NoError(t, err)
+	return key
 }
 
 // KLC-2924: the fee for post-quantum signatures comes from the permission in state when the

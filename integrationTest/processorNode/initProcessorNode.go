@@ -8,9 +8,11 @@ import (
 
 	"github.com/klever-io/klever-go/common/mock"
 	"github.com/klever-io/klever-go/config"
+	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/core/accumulator"
 	"github.com/klever-io/klever-go/core/bootstrap/disabled"
 	consensusMock "github.com/klever-io/klever-go/core/consensus/mock"
+	"github.com/klever-io/klever-go/core/fork"
 	"github.com/klever-io/klever-go/core/process"
 	"github.com/klever-io/klever-go/core/process/block/bootstrapStorage"
 	"github.com/klever-io/klever-go/core/process/headerCheck"
@@ -59,10 +61,36 @@ func NewProcessorNode(opts ...Option) (*ProcessorNode, error) {
 	return node, nil
 }
 
+// NewForkControllerFunc builds a node's fork controller on the node's epoch notifier
+type NewForkControllerFunc func(epochNotifier process.EpochNotifier) (core.ForkController, error)
+
+// ForksFromConfig gives a node the production fork controller, so forks activate at their epochs
+func ForksFromConfig(enableEpochs config.EnableEpochs) NewForkControllerFunc {
+	return func(epochNotifier process.EpochNotifier) (core.ForkController, error) {
+		return fork.NewForkController(enableEpochs, epochNotifier)
+	}
+}
+
+func allForksEnabled(process.EpochNotifier) (core.ForkController, error) {
+	return mock.NewForkControllerStub(), nil
+}
+
+// CreateNodesWithNodesCoordinatorAndHeaderSigVerifier creates nodes with every fork enabled,
+// whatever mainConfig.EnableEpochs says
 func CreateNodesWithNodesCoordinatorAndHeaderSigVerifier(
 	numOfNodes int,
 	numConsensusSize int,
 	mainConfig config.Config,
+) ([]*ProcessorNode, error) {
+	return CreateNodesWithForkController(numOfNodes, numConsensusSize, mainConfig, allForksEnabled)
+}
+
+// CreateNodesWithForkController creates nodes that each get their fork controller from newForkController
+func CreateNodesWithForkController(
+	numOfNodes int,
+	numConsensusSize int,
+	mainConfig config.Config,
+	newForkController NewForkControllerFunc,
 ) ([]*ProcessorNode, error) {
 	singleSigner := &mclsinglesig.BlsSingleSigner{}
 	blockKeyGen := signing.NewKeyGenerator(mcl.NewSuiteBLS12())
@@ -177,6 +205,7 @@ func CreateNodesWithNodesCoordinatorAndHeaderSigVerifier(
 			mainConfig,
 			syncer,
 			genesisTime,
+			newForkController,
 		)
 		if err != nil {
 			return nil, err
@@ -625,6 +654,7 @@ func NewTestProcessorNodeWithCustomNodesCoordinator(
 	mainConfig config.Config,
 	syncer ntp.SyncTimer,
 	genesisTime time.Time,
+	newForkController NewForkControllerFunc,
 ) (*ProcessorNode, error) {
 	singleSigner := &mclsinglesig.BlsSingleSigner{}
 	blockSingleSigner := &mclsinglesig.BlsSingleSigner{}
@@ -646,9 +676,13 @@ func NewTestProcessorNodeWithCustomNodesCoordinator(
 		return nil, err
 	}
 
-	forkControllerStub := mock.NewForkControllerStub()
+	epochNotifier := notifier.NewGenericEpochNotifier()
+	forkController, err := newForkController(epochNotifier)
+	if err != nil {
+		return nil, err
+	}
 
-	proposalController, err := kapps.NewProposalController(forkControllerStub)
+	proposalController, err := kapps.NewProposalController(forkController)
 	if err != nil {
 		return nil, err
 	}
@@ -697,7 +731,7 @@ func NewTestProcessorNodeWithCustomNodesCoordinator(
 		InputAntifloodHandler:   disabled.NewAntiFloodHandler(),
 		TxAccumulator:           txAccumulator,
 		MinTransactionVersion:   MinTransactionVersion,
-		EpochNotifier:           notifier.NewGenericEpochNotifier(),
+		EpochNotifier:           epochNotifier,
 		ChanStopNodeProcess:     make(chan endProcess.ArgEndProcess),
 		PeerHonestyHandler:      &mock.PeerHonestyHandlerStub{},
 		Watchdog:                &watchdog.DisabledWatchdog{},
@@ -708,7 +742,7 @@ func NewTestProcessorNodeWithCustomNodesCoordinator(
 		FeeHandler:              freeFeeHandlerMock(),
 	}
 
-	pn.ForkController = forkControllerStub
+	pn.ForkController = forkController
 
 	//Add keys
 	pn.PrivKey = blockSignKeyPair.Sk
