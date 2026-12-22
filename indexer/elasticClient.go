@@ -172,13 +172,13 @@ func (ec *elasticClient) CheckAndCreateAliasedIndex(alias string, index string, 
 		return nil
 	}
 
-	response, err := io.ReadAll(res.Body)
-	if err != nil {
-		return err
+	response, readErr := io.ReadAll(res.Body)
+	if readErr != nil {
+		log.Warn(caller, "index", index, "could not read the whole refusal", readErr.Error())
 	}
 
 	refusal := make(map[string]interface{})
-	// a body that is not JSON names no error type, and is logged below
+	// a body that is cut off or not JSON names no error type, and is logged below
 	_ = json.Unmarshal(response, &refusal)
 	if errIsAlreadyExists(refusal) {
 		log.Warn(caller, "index", index, "adding missing alias", alias)

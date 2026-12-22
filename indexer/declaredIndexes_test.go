@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -35,6 +36,7 @@ type logsCluster struct {
 	deleteStatus int
 	putStatus    int
 	putResponse  string
+	putCutOff    bool // closes the connection before the whole response is sent
 	seen         []string
 	body         map[string]interface{}
 	readErr      error
@@ -66,6 +68,9 @@ func (c *logsCluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var raw []byte
 		if raw, c.readErr = io.ReadAll(r.Body); c.readErr == nil {
 			c.readErr = json.Unmarshal(raw, &c.body)
+		}
+		if c.putCutOff {
+			w.Header().Set("Content-Length", strconv.Itoa(len(c.putResponse)+1))
 		}
 		w.WriteHeader(c.putStatus)
 		_, _ = io.WriteString(w, c.putResponse)
@@ -124,6 +129,9 @@ func TestCheckAndCreateAliasedIndex(t *testing.T) {
 			[]string{headLogs, getTemplate, putLogs}},
 		{"a create refused without JSON does not touch the alias",
 			logsCluster{headStatus: missing, putStatus: bad, putResponse: "resource_already_exists_exception"},
+			[]string{headLogs, getTemplate, putLogs}},
+		{"a create refused with a response that is cut off does not stop the start-up",
+			logsCluster{headStatus: missing, putStatus: forbidden, putResponse: `{"error":`, putCutOff: true},
 			[]string{headLogs, getTemplate, putLogs}},
 		{"a hidden template does not stop the create",
 			logsCluster{headStatus: missing, getStatus: forbidden, putStatus: ok},
