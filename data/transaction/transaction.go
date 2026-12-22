@@ -1332,7 +1332,7 @@ func (t *Transaction) addConfigMarketplace(txArgs TXArgs) error {
 // permissionSigner builds a signer of a permission update. A signer that is not ed25519 is refused
 // before PQSignaturesV1: the chain would ignore its algorithm and store its key id as an ed25519
 // signer, which the key can't sign for. What the chain would refuse anyway is refused here, before a
-// fee is spent on it: an algorithm it doesn't verify, or a public key that isn't the key id's.
+// fee is spent on it: an algorithm it doesn't verify, or a public key or proof that isn't the key's.
 func permissionSigner(nodeHelper NodeHelper, s models.SignerTXRequest) (*AccKey, error) {
 	algorithm := SignatureAlgorithm(s.Algorithm)
 	if algorithm == SignatureAlgorithm_SigEd25519 {
@@ -1360,32 +1360,66 @@ func permissionSigner(nodeHelper NodeHelper, s models.SignerTXRequest) (*AccKey,
 	if err != nil || len(keyID) != keyid.Size {
 		return nil, errors.New("invalid signer key id")
 	}
-	publicKey, err := signerPublicKey(keyAlgorithm, keyID, s.PublicKey)
+	publicKey, proof, err := signerKeyBytes(keyAlgorithm, keyID, s)
 	if err != nil {
 		return nil, err
-	}
-	proof, err := hex.DecodeString(s.Proof)
-	if err != nil {
-		return nil, errors.New("error decoding signer proof")
 	}
 
 	return &AccKey{Address: keyID, Weight: s.Weight, Algorithm: algorithm, PublicKey: publicKey, Proof: proof}, nil
 }
 
-// signerPublicKey decodes a signer's public key and checks it is the key id's. A stored key has none.
-func signerPublicKey(algorithm keyid.Algorithm, keyID []byte, encoded string) ([]byte, error) {
-	publicKey, err := hex.DecodeString(encoded)
+// signerKeyBytes decodes the public key and proof of a signer and checks them as the chain does. They
+// come together, or not at all for a key the account already stores.
+func signerKeyBytes(algorithm keyid.Algorithm, keyID []byte, s models.SignerTXRequest) (publicKey []byte, proof []byte, err error) {
+	publicKey, err = hex.DecodeString(s.PublicKey)
 	if err != nil {
-		return nil, errors.New("error decoding signer public key")
+		return nil, nil, errors.New("error decoding signer public key")
 	}
-	if len(publicKey) == 0 {
-		return publicKey, nil
+	proof, err = hex.DecodeString(s.Proof)
+	if err != nil {
+		return nil, nil, errors.New("error decoding signer proof")
 	}
+	if len(publicKey) == 0 && len(proof) == 0 {
+		return publicKey, proof, nil
+	}
+	if len(publicKey) == 0 || len(proof) == 0 {
+		return nil, nil, errors.New("signer public key and proof must be given together")
+	}
+
 	id, err := keyid.KeyID(algorithm, publicKey)
 	if err != nil || !bytes.Equal(id, keyID) {
-		return nil, errors.New("signer key id is not its public key's")
+		return nil, nil, errors.New("signer key id is not its public key's")
 	}
-	return publicKey, nil
+	message, err := keyid.PossessionMessage(keyID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err = pqsig.VerifyProof(algorithm, publicKey, message, proof); err != nil {
+		return nil, nil, errors.New("signer proof does not verify for its public key")
+	}
+
+	return publicKey, proof, nil
+}
+
+// permissionSigners builds the signers of one permission. withBytes holds the keys whose public key
+// and proof the update already carries: the chain takes them once per update.
+func permissionSigners(nodeHelper NodeHelper, requests []models.SignerTXRequest, withBytes map[string]bool) ([]*AccKey, error) {
+	signers := make([]*AccKey, 0, len(requests))
+	for _, s := range requests {
+		signer, err := permissionSigner(nodeHelper, s)
+		if err != nil {
+			return nil, err
+		}
+		if len(signer.PublicKey) > 0 {
+			if withBytes[string(signer.Address)] {
+				return nil, errors.New("signer public key and proof must be given once per update")
+			}
+			withBytes[string(signer.Address)] = true
+		}
+		signers = append(signers, signer)
+	}
+
+	return signers, nil
 }
 
 func (t *Transaction) updateAccountPermission(txArgs TXArgs) error {
@@ -1396,15 +1430,11 @@ func (t *Transaction) updateAccountPermission(txArgs TXArgs) error {
 	}
 
 	permissions := make([]*AccPermission, 0)
+	withBytes := make(map[string]bool)
 	for _, p := range contractRequest.Permissions {
-		signers := make([]*AccKey, 0)
-		for _, s := range p.Signers {
-			signer, err := permissionSigner(txArgs.NodeHelper, s)
-			if err != nil {
-				return err
-			}
-
-			signers = append(signers, signer)
+		signers, err := permissionSigners(txArgs.NodeHelper, p.Signers, withBytes)
+		if err != nil {
+			return err
 		}
 
 		operations, err := hex.DecodeString(p.Operations)

@@ -66,4 +66,4 @@ FLAGS:
 {"weight": 1, "algorithm": 1, "keyId": "...", "publicKey": "...", "proof": "..."}
 ```
 
-Once the account stores the key, `algorithm` and `keyId` are enough. The proof names no account, so it can be handed over once and used for any account. An update on an account that stores such a key must list its Owner permission.
+An update carries a key's `publicKey` and `proof` once: to list a new key in more than one permission, give them in one and only `algorithm` and `keyId` in the others. Once the account stores the key, `algorithm` and `keyId` are enough everywhere. The proof names no account, so it can be handed over once and used for any account. An update on an account that stores such a key must list its Owner permission.

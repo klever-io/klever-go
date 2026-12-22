@@ -2,6 +2,7 @@ package transaction_test
 
 import (
 	"bytes"
+	"crypto/mldsa"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/crypto/pubkeyConverter"
 	"github.com/klever-io/klever-go/crypto/signing/keyid"
+	"github.com/klever-io/klever-go/crypto/signing/mldsa44"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/kapps"
 	"github.com/stretchr/testify/assert"
@@ -1326,12 +1328,20 @@ func TestAddTransaction_UpdateAccountPermissionSigners(t *testing.T) {
 	t.Parallel()
 
 	const address = "klv17e8zzgn73h6ehe3c6q9vlt77kuxk5euddmhymy5uhv2rhv0dc0nqlfp0ap"
-	publicKey := bytes.Repeat([]byte{0xab}, 1312)
+	private, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	require.NoError(t, err)
+	publicKey := private.PublicKey().Bytes()
 	keyID, err := keyid.KeyID(keyid.MLDSA44, publicKey)
 	require.NoError(t, err)
-	id, public := hex.EncodeToString(keyID), hex.EncodeToString(publicKey)
+	message, err := keyid.PossessionMessage(keyID)
+	require.NoError(t, err)
+	proof, err := private.SignDeterministic(message, &mldsa.Options{Context: mldsa44.ProofContext})
+	require.NoError(t, err)
+	txSignature, err := private.SignDeterministic(message, &mldsa.Options{Context: mldsa44.Context})
+	require.NoError(t, err)
+	id, public, proofHex := hex.EncodeToString(keyID), hex.EncodeToString(publicKey), hex.EncodeToString(proof)
 
-	build := func(signer string, pqFork bool) (*transaction.AccKey, error) {
+	buildUpdate := func(permissions string, pqFork bool) ([]*transaction.AccPermission, error) {
 		helper := createMockNodeHelper()
 		helper.GetForkControllerCalled = func() core.ForkController {
 			return mock.NewForkControllerStub().SetFork("PQSignaturesV1", pqFork)
@@ -1340,7 +1350,7 @@ func TestAddTransaction_UpdateAccountPermissionSigners(t *testing.T) {
 		err := tx.AddTransaction(transaction.TXArgs{
 			Type:       uint32(transaction.TXContract_UpdateAccountPermissionContractType),
 			Sender:     bytes.Repeat([]byte{1}, 32),
-			Contract:   json.RawMessage(`{"permissions":[{"type":0,"threshold":1,"operations":"","signers":[` + signer + `]}]}`),
+			Contract:   json.RawMessage(`{"permissions":[` + permissions + `]}`),
 			NodeHelper: helper,
 		})
 		if err != nil {
@@ -1348,21 +1358,33 @@ func TestAddTransaction_UpdateAccountPermissionSigners(t *testing.T) {
 		}
 		contract, err := tx.GetContracts()[0].GetUpdateAccountPermissionContract()
 		require.NoError(t, err)
-		return contract.Permissions[0].Signers[0], nil
+		return contract.Permissions, nil
+	}
+	permission := func(kind string, signers ...string) string {
+		return `{"type":` + kind + `,"threshold":1,"operations":"","signers":[` + strings.Join(signers, ",") + `]}`
+	}
+	build := func(signer string, pqFork bool) (*transaction.AccKey, error) {
+		permissions, err := buildUpdate(permission("0", signer), pqFork)
+		if err != nil {
+			return nil, err
+		}
+		return permissions[0].Signers[0], nil
 	}
 
-	mldsa44 := transaction.SignatureAlgorithm_SigMLDSA44
+	algorithm := transaction.SignatureAlgorithm_SigMLDSA44
+	newKey := `{"weight":2,"algorithm":1,"keyId":"` + id + `","publicKey":"` + public + `","proof":"` + proofHex + `"}`
+	storedKey := `{"weight":2,"algorithm":1,"keyId":"` + id + `"}`
 	valid := map[string]struct {
 		signer string
 		want   *transaction.AccKey
 	}{
 		"a new key": {
-			`{"weight":2,"algorithm":1,"keyId":"` + id + `","publicKey":"` + public + `","proof":"0304"}`,
-			&transaction.AccKey{Address: keyID, Weight: 2, Algorithm: mldsa44, PublicKey: publicKey, Proof: []byte{3, 4}},
+			newKey,
+			&transaction.AccKey{Address: keyID, Weight: 2, Algorithm: algorithm, PublicKey: publicKey, Proof: proof},
 		},
 		"a stored key, as the API shows it": {
 			`{"address":"","weight":2,"algorithm":1,"algorithmName":"MLDSA44","keyId":"` + id + `"}`,
-			&transaction.AccKey{Address: keyID, Weight: 2, Algorithm: mldsa44},
+			&transaction.AccKey{Address: keyID, Weight: 2, Algorithm: algorithm},
 		},
 	}
 	for name, c := range valid {
@@ -1380,8 +1402,12 @@ func TestAddTransaction_UpdateAccountPermissionSigners(t *testing.T) {
 	invalid := map[string]struct{ signer, want string }{
 		"an unknown algorithm":             {`{"weight":1,"algorithm":99,"keyId":"` + id + `"}`, "invalid signer algorithm"},
 		"an algorithm not enabled yet":     {`{"weight":1,"algorithm":2,"keyId":"` + id + `"}`, "invalid signer algorithm"},
-		"another key's id":                 {`{"weight":1,"algorithm":1,"keyId":"` + strings.Repeat("ab", 32) + `","publicKey":"` + public + `"}`, "signer key id is not its public key's"},
-		"a cut public key":                 {`{"weight":1,"algorithm":1,"keyId":"` + id + `","publicKey":"` + public[2:] + `"}`, "signer key id is not its public key's"},
+		"another key's id":                 {`{"weight":1,"algorithm":1,"keyId":"` + strings.Repeat("ab", 32) + `","publicKey":"` + public + `","proof":"` + proofHex + `"}`, "signer key id is not its public key's"},
+		"a cut public key":                 {`{"weight":1,"algorithm":1,"keyId":"` + id + `","publicKey":"` + public[2:] + `","proof":"` + proofHex + `"}`, "signer key id is not its public key's"},
+		"a public key with no proof":       {`{"weight":1,"algorithm":1,"keyId":"` + id + `","publicKey":"` + public + `"}`, "signer public key and proof must be given together"},
+		"a proof with no public key":       {`{"weight":1,"algorithm":1,"keyId":"` + id + `","proof":"` + proofHex + `"}`, "signer public key and proof must be given together"},
+		"a cut proof":                      {`{"weight":1,"algorithm":1,"keyId":"` + id + `","publicKey":"` + public + `","proof":"` + proofHex[2:] + `"}`, "signer proof does not verify for its public key"},
+		"a transaction signature as proof": {`{"weight":1,"algorithm":1,"keyId":"` + id + `","publicKey":"` + public + `","proof":"` + hex.EncodeToString(txSignature) + `"}`, "signer proof does not verify for its public key"},
 		"a negative algorithm":             {`{"weight":1,"algorithm":-1,"keyId":"` + id + `"}`, "invalid signer algorithm"},
 		"no algorithm":                     {`{"weight":1,"keyId":"` + id + `"}`, "signer with a key id, public key or proof needs its algorithm"},
 		"an address on a post-quantum key": {`{"address":"` + address + `","weight":1,"algorithm":1,"keyId":"` + id + `"}`, "signer that is not ed25519 is named by its key id, not an address"},
@@ -1397,4 +1423,16 @@ func TestAddTransaction_UpdateAccountPermissionSigners(t *testing.T) {
 			assert.EqualError(t, err, c.want)
 		})
 	}
+
+	t.Run("a new key in two permissions carries its bytes once", func(t *testing.T) {
+		t.Parallel()
+		permissions, err := buildUpdate(permission("0", newKey)+","+permission("1", storedKey), true)
+		require.NoError(t, err)
+		require.Len(t, permissions, 2)
+		assert.Equal(t, publicKey, permissions[0].Signers[0].PublicKey)
+		assert.Empty(t, permissions[1].Signers[0].PublicKey)
+
+		_, err = buildUpdate(permission("0", newKey)+","+permission("1", newKey), true)
+		assert.EqualError(t, err, "signer public key and proof must be given once per update")
+	})
 }
