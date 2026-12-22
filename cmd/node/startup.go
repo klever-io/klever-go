@@ -65,14 +65,19 @@ import (
 	"github.com/urfave/cli"
 )
 
-// checkAndStartNode starts the node if this binary can verify ML-DSA-44 signatures
-func checkAndStartNode(ctx *cli.Context, log logger.Logger, version string) error {
-	err := mldsa44.SelfTest()
-	if err != nil {
-		return err
+// openLogAndSelfTest opens the log file, if there is one, then checks that this binary can verify
+// ML-DSA-44 signatures, so the log file has the reason when the node refuses to start
+func openLogAndSelfTest(workingDir string, withLogFile bool) (tools.FileLoggingHandler, error) {
+	var fileLogging tools.FileLoggingHandler
+	var err error
+	if withLogFile {
+		fileLogging, err = logging.NewFileLogging(workingDir, defaultLogsPath, logFilePrefix)
+		if err != nil {
+			return nil, fmt.Errorf("%w creating a log file", err)
+		}
 	}
 
-	return startNode(ctx, log, version)
+	return fileLogging, mldsa44.SelfTest()
 }
 
 func startNode(ctx *cli.Context, log logger.Logger, version string) error {
@@ -99,13 +104,9 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 	}
 	bugsnag.Configure(bugsnagConfig)
 
-	var fileLogging tools.FileLoggingHandler
-	var err error
-	if withLogFile {
-		fileLogging, err = logging.NewFileLogging(workingDir, defaultLogsPath, logFilePrefix)
-		if err != nil {
-			return fmt.Errorf("%w creating a log file", err)
-		}
+	fileLogging, err := openLogAndSelfTest(workingDir, withLogFile)
+	if err != nil {
+		return err
 	}
 
 	err = logger.SetDisplayByteSlice(logger.ToHex)

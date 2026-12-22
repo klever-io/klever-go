@@ -68,15 +68,16 @@ jobs:
             echo 1 > test-exit-integration.txt
           fi
 
-      # KLC-3238: the node's start-up self-test must still catch a build that has no ML-DSA. The
-      # message is checked, not only the failure, so a build error doesn't count.
-      - name: Check that the ML-DSA-44 self-test refuses GOFIPS140=v1.0.0
+      # KLC-3238: a node built with no ML-DSA must refuse to start and leave the reason in its log
+      # file. It runs in an empty directory, so without the check it stops on its missing config.
+      - name: Check that a GOFIPS140=v1.0.0 node refuses to start
         if: matrix.shard == 'rest'
         run: |
-          output=$(GOFIPS140=v1.0.0 go test -count=1 -run '^TestSelfTest$' ./crypto/signing/mldsa44 2>&1) || true
-          if ! grep -qF "Go Cryptographic Module v1.0.0 has no ML-DSA" <<<"$output"; then
-            echo "$output"
-            echo "::error::the ML-DSA-44 self-test did not refuse GOFIPS140=v1.0.0"
+          dir=$(mktemp -d)
+          GOFIPS140=v1.0.0 go build -o "$dir/node" ./cmd/node || echo "::error::the node did not build"
+          (cd "$dir" && timeout 60 ./node --log-save) || true
+          if ! grep -rqF "Go Cryptographic Module v1.0.0 has no ML-DSA" "$dir/logs"; then
+            echo "::error::a GOFIPS140=v1.0.0 node did not log that it can't verify ML-DSA-44"
             echo 1 > test-exit-rest.txt
           fi
 

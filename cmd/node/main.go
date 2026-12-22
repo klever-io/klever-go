@@ -417,7 +417,7 @@ func main() {
 	}
 
 	app.Action = func(c *cli.Context) error {
-		return checkAndStartNode(c, log, app.Version)
+		return startNode(c, log, app.Version)
 	}
 
 	// will check environment variables and initialize the tracing system if configured
