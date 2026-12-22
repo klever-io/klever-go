@@ -1,11 +1,14 @@
 package builtInFunctions
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 
 	"github.com/klever-io/klever-go/common/mock"
 	"github.com/klever-io/klever-go/core/kapp"
+	"github.com/klever-io/klever-go/crypto/signing/keyid"
+	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/kvm/mock/stub"
 	"github.com/klever-io/klever-go/vmcommon"
@@ -37,6 +40,16 @@ func TestNewKleverUpdateAccountPermissionFunc(t *testing.T) {
 		assert.NotNil(t, kuap)
 		assert.Nil(t, err)
 	})
+}
+
+// cacherOf serves one account, with these permissions, for every address
+func cacherOf(permissions []*state.Permission) func() state.AccountsCacher {
+	account := &mock.UserAccountHandlerStub{GetPermissionsCalled: func() []*state.Permission { return permissions }}
+	return func() state.AccountsCacher {
+		return &mock.AccountsCacherStub{
+			GetExistingUserCalled: func([]byte) (state.UserAccountHandler, error) { return account, nil },
+		}
+	}
 }
 
 func createMock() *kleverUpdateAccountPermission {
@@ -128,6 +141,7 @@ func TestProcessBuiltinFunction(t *testing.T) {
 		kuap := createMock()
 		kuap.kappController.(*stub.KAppControllerStub).GetAccountsKAppCalled = func() kapp.AccountsKapp {
 			return &stub.KAppAccountsStub{
+				GetAccountsCacherCalled: cacherOf(nil),
 				UpdatePermissionCalled: func(authorizer []byte, target []byte, contract *transaction.UpdateAccountPermissionContract) (transaction.Transaction_TXResultCode, error) {
 					return transaction.Transaction_AccountError, errors.New("update error")
 				},
@@ -151,6 +165,7 @@ func TestProcessBuiltinFunction(t *testing.T) {
 		kuap := createMock()
 		kuap.kappController.(*stub.KAppControllerStub).GetAccountsKAppCalled = func() kapp.AccountsKapp {
 			return &stub.KAppAccountsStub{
+				GetAccountsCacherCalled: cacherOf(nil),
 				UpdatePermissionCalled: func(authorizer []byte, target []byte, contract *transaction.UpdateAccountPermissionContract) (transaction.Transaction_TXResultCode, error) {
 					return transaction.Transaction_AccountError, nil
 				},
@@ -173,7 +188,7 @@ func TestProcessBuiltinFunction(t *testing.T) {
 	t.Run("SuccessfulUpdate", func(t *testing.T) {
 		kuap := createMock()
 		kuap.kappController.(*stub.KAppControllerStub).GetAccountsKAppCalled = func() kapp.AccountsKapp {
-			return &stub.KAppAccountsStub{}
+			return &stub.KAppAccountsStub{GetAccountsCacherCalled: cacherOf(nil)}
 		}
 
 		vmInput := &vmcommon.ContractCallInput{
@@ -198,6 +213,7 @@ func TestProcessBuiltinFunction(t *testing.T) {
 		var capturedAuthorizer []byte
 		kuap.kappController.(*stub.KAppControllerStub).GetAccountsKAppCalled = func() kapp.AccountsKapp {
 			return &stub.KAppAccountsStub{
+				GetAccountsCacherCalled: cacherOf(nil),
 				UpdatePermissionCalled: func(authorizer []byte, target []byte, contract *transaction.UpdateAccountPermissionContract) (transaction.Transaction_TXResultCode, error) {
 					capturedAuthorizer = authorizer
 					return transaction.Transaction_Ok, nil
@@ -301,4 +317,86 @@ func TestIsInterfaceNil(t *testing.T) {
 		kuap, _ := NewKleverUpdateAccountPermissionFunc(100, &mock.MarshalizerMock{}, forkController, kappController)
 		assert.False(t, kuap.IsInterfaceNil())
 	})
+}
+
+// KLC-3239: the arguments carry no algorithm, so a stored post-quantum key keeps its own, in every
+// permission that lists it, and any other signer stays ed25519
+func TestProcessBuiltinFunction_AStoredKeyKeepsItsAlgorithm(t *testing.T) {
+	t.Parallel()
+
+	stored, unknown, wallet := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32), bytes.Repeat([]byte{3}, 32)
+	permissions := []*state.Permission{
+		{Signers: []*state.Key{{Address: wallet, Weight: 1}}},
+		{Signers: []*state.Key{{Address: stored, Weight: 1, Algorithm: uint32(keyid.MLDSA44)}}},
+	}
+	encoded, err := EncodeAccountPermissionData([]*transaction.AccPermission{
+		{Threshold: 1, Signers: []*transaction.AccKey{{Address: wallet, Weight: 1}, {Address: stored, Weight: 2}}},
+		{Threshold: 1, Signers: []*transaction.AccKey{{Address: stored, Weight: 1}, {Address: unknown, Weight: 1}}},
+	})
+	require.NoError(t, err)
+
+	const ed25519, mldsa44 = transaction.SignatureAlgorithm_SigEd25519, transaction.SignatureAlgorithm_SigMLDSA44
+	for name, c := range map[string]struct {
+		pqFork bool
+		want   []transaction.SignatureAlgorithm
+	}{
+		"from the fork":   {true, []transaction.SignatureAlgorithm{ed25519, mldsa44, mldsa44, ed25519}},
+		"before the fork": {false, []transaction.SignatureAlgorithm{ed25519, ed25519, ed25519, ed25519}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var got []transaction.SignatureAlgorithm
+			kappController := newKAppControllerMock()
+			kappController.GetAccountsKAppCalled = func() kapp.AccountsKapp {
+				return &stub.KAppAccountsStub{
+					GetAccountsCacherCalled: cacherOf(permissions),
+					UpdatePermissionCalled: func(_, _ []byte, contract *transaction.UpdateAccountPermissionContract) (transaction.Transaction_TXResultCode, error) {
+						for _, permission := range contract.Permissions {
+							for _, signer := range permission.Signers {
+								got = append(got, signer.Algorithm)
+							}
+						}
+						return transaction.Transaction_Ok, nil
+					},
+				}
+			}
+			kuap, err := NewKleverUpdateAccountPermissionFunc(100, &mock.MarshalizerMock{},
+				mock.NewForkControllerStub().SetFork("PQSignaturesV1", c.pqFork), kappController)
+			require.NoError(t, err)
+
+			_, err = kuap.ProcessBuiltinFunction(&vmcommon.ContractCallInput{
+				VMInput: vmcommon.VMInput{Arguments: [][]byte{wallet, encoded}, GasProvided: 200},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, c.want, got)
+		})
+	}
+}
+
+// An account that can't be loaded reaches UpdatePermission, which adds the receipt that says so
+func TestProcessBuiltinFunction_LeavesAnAccountItCantLoadToUpdatePermission(t *testing.T) {
+	t.Parallel()
+
+	errUpdate := errors.New("reported by UpdatePermission")
+	kuap := createMock()
+	kuap.kappController.(*stub.KAppControllerStub).GetAccountsKAppCalled = func() kapp.AccountsKapp {
+		return &stub.KAppAccountsStub{
+			GetAccountsCacherCalled: func() state.AccountsCacher {
+				return &mock.AccountsCacherStub{
+					GetExistingUserCalled: func([]byte) (state.UserAccountHandler, error) { return nil, errors.New("load failed") },
+				}
+			},
+			UpdatePermissionCalled: func(_, _ []byte, _ *transaction.UpdateAccountPermissionContract) (transaction.Transaction_TXResultCode, error) {
+				return transaction.Transaction_LoadAccountError, errUpdate
+			},
+		}
+	}
+	encoded, err := EncodeAccountPermissionData(nil)
+	require.NoError(t, err)
+
+	_, err = kuap.ProcessBuiltinFunction(&vmcommon.ContractCallInput{
+		VMInput: vmcommon.VMInput{Arguments: [][]byte{makeAddress("target"), encoded}, GasProvided: 200},
+	})
+	require.ErrorIs(t, err, errUpdate)
 }
