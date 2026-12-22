@@ -19,6 +19,7 @@ import (
 
 const (
 	headLogs       = "HEAD /logs"
+	getTemplate    = "GET /_template/logs"
 	deleteTemplate = "DELETE /_template/logs"
 	putLogs        = "PUT /logs-000001"
 	putAlias       = "PUT /logs-000001/_aliases/logs"
@@ -27,8 +28,10 @@ const (
 // logsCluster answers the requests CheckAndCreateAliasedIndex sends.
 type logsCluster struct {
 	headStatus   int
+	template     string // the stored index_patterns, none when empty
 	deleteStatus int
 	putStatus    int
+	putResponse  string
 	seen         []string
 	body         map[string]interface{}
 	readErr      error
@@ -44,6 +47,12 @@ func (c *logsCluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch request {
 	case headLogs:
 		w.WriteHeader(c.headStatus)
+	case getTemplate:
+		if c.template == "" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = io.WriteString(w, `{"logs":{"index_patterns":`+c.template+`}}`)
 	case deleteTemplate:
 		w.WriteHeader(c.deleteStatus)
 	case putLogs:
@@ -52,6 +61,7 @@ func (c *logsCluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			c.readErr = json.Unmarshal(raw, &c.body)
 		}
 		w.WriteHeader(c.putStatus)
+		_, _ = io.WriteString(w, c.putResponse)
 	case putAlias:
 		w.WriteHeader(http.StatusOK)
 	default:
@@ -62,25 +72,47 @@ func (c *logsCluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func TestCheckAndCreateAliasedIndex(t *testing.T) {
 	t.Parallel()
 
-	const ok, missing, bad = http.StatusOK, http.StatusNotFound, http.StatusBadRequest
+	// Cleanups run after the parallel subtests; the body of the test finishes before them.
+	t.Cleanup(func() {
+		require.NotContains(t, templates.LogsIndex, "aliases", "the shared body must not be modified")
+	})
+
+	const (
+		ok, missing, bad, forbidden = http.StatusOK, http.StatusNotFound, http.StatusBadRequest, http.StatusForbidden
+
+		ours   = `["logs-*"]`
+		exists = `{"error":{"type":"resource_already_exists_exception"}}`
+		badMap = `{"error":{"type":"mapper_parsing_exception"}}`
+	)
 
 	tests := []struct {
 		name    string
 		cluster logsCluster
 		want    []string
 	}{
-		{"an existing index or alias is only read",
-			logsCluster{headStatus: ok}, []string{headLogs}},
+		{"an existing index or alias is left alone",
+			logsCluster{headStatus: ok}, []string{headLogs, getTemplate}},
+		{"the stored template is removed from an existing cluster",
+			logsCluster{headStatus: ok, template: ours, deleteStatus: ok}, []string{headLogs, getTemplate, deleteTemplate}},
 		{"a new cluster gets the index",
-			logsCluster{headStatus: missing, deleteStatus: missing, putStatus: ok}, []string{headLogs, deleteTemplate, putLogs}},
-		{"a stored template is removed first",
-			logsCluster{headStatus: missing, deleteStatus: ok, putStatus: ok}, []string{headLogs, deleteTemplate, putLogs}},
+			logsCluster{headStatus: missing, putStatus: ok}, []string{headLogs, getTemplate, putLogs}},
+		{"the stored template is removed before the create",
+			logsCluster{headStatus: missing, template: ours, deleteStatus: ok, putStatus: ok},
+			[]string{headLogs, getTemplate, deleteTemplate, putLogs}},
+		{"another application's template is left alone",
+			logsCluster{headStatus: missing, template: `["logs-*","audit-*"]`, putStatus: ok},
+			[]string{headLogs, getTemplate, putLogs}},
 		{"a template that cannot be removed does not stop the create",
-			logsCluster{headStatus: missing, deleteStatus: http.StatusForbidden, putStatus: ok}, []string{headLogs, deleteTemplate, putLogs}},
-		{"a refused create falls back to the alias, for an index that lost it",
-			logsCluster{headStatus: missing, deleteStatus: missing, putStatus: bad}, []string{headLogs, deleteTemplate, putLogs, putAlias}},
+			logsCluster{headStatus: missing, template: ours, deleteStatus: forbidden, putStatus: ok},
+			[]string{headLogs, getTemplate, deleteTemplate, putLogs}},
+		{"an index that lost its alias gets it back",
+			logsCluster{headStatus: missing, putStatus: bad, putResponse: exists},
+			[]string{headLogs, getTemplate, putLogs, putAlias}},
+		{"a create refused for another reason does not touch the alias",
+			logsCluster{headStatus: missing, putStatus: bad, putResponse: badMap},
+			[]string{headLogs, getTemplate, putLogs}},
 		{"an unclear existence check writes nothing",
-			logsCluster{headStatus: http.StatusForbidden}, []string{headLogs}},
+			logsCluster{headStatus: forbidden}, []string{headLogs}},
 	}
 
 	for _, tt := range tests {
@@ -111,8 +143,6 @@ func TestCheckAndCreateAliasedIndex(t *testing.T) {
 
 		require.Error(t, newMappingClient(t, server.URL).CheckAndCreateAliasedIndex(logsIndex, "logs-000001", templates.LogsIndex))
 	})
-
-	require.NotContains(t, templates.LogsIndex, "aliases", "the shared body must not be modified")
 }
 
 // TestDeclaredIndexes_MapEveryField holds each mapping to the structs it describes, and each

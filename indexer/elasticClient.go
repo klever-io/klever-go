@@ -116,10 +116,14 @@ func (ec *elasticClient) CheckAndCreateAlias(alias string, indexName string) err
 	return ec.createAlias(alias, indexName)
 }
 
+// indexAlreadyExists is the error type of a create refused because the index is there.
+const indexAlreadyExists = "resource_already_exists_exception"
+
 // CheckAndCreateAliasedIndex creates index with the given settings and mappings and with
 // alias pointing at it, unless something already answers to the alias name: the alias, or a
-// concrete index of that name, which older builds let the first write create. Like the other
-// create steps it logs a refusal and carries on; only an unreachable cluster is an error.
+// concrete index of that name, which older builds let the first write create. An index that
+// lost its alias gets it back. Like the other create steps it logs a refusal and carries on;
+// only an unreachable cluster is an error.
 func (ec *elasticClient) CheckAndCreateAliasedIndex(alias string, index string, body templates.Object) error {
 	const caller = "elasticClient.CheckAndCreateAliasedIndex"
 
@@ -130,15 +134,22 @@ func (ec *elasticClient) CheckAndCreateAliasedIndex(alias string, index string, 
 	closeResponseBody(res, caller)
 
 	// Anything but a clear "not found" leaves the cluster alone.
-	if res.StatusCode != http.StatusNotFound {
-		if res.IsError() {
-			log.Warn(caller, "alias", alias, "status", res.Status())
-		}
+	missing := res.StatusCode == http.StatusNotFound
+	if res.IsError() && !missing {
+		log.Warn(caller, "alias", alias, "status", res.Status())
 		return nil
 	}
 
-	// A template older builds stored under this name would be merged into the new index.
-	ec.deleteLegacyTemplate(alias)
+	// A template older builds stored would be merged into the new index, or into a later one
+	// created next to an existing index.
+	err = ec.deleteLegacyTemplate(alias)
+	if err != nil {
+		log.Warn(caller, "template", alias, "error", err.Error())
+	}
+
+	if !missing {
+		return nil
+	}
 
 	request := templates.Object{"aliases": templates.Object{alias: templates.Object{}}}
 	for key, value := range body {
@@ -156,28 +167,62 @@ func (ec *elasticClient) CheckAndCreateAliasedIndex(alias string, index string, 
 		return nil
 	}
 
-	log.Warn(caller, "alias", alias, "index", index, "response", res.String())
+	response := res.String()
+	if strings.Contains(response, indexAlreadyExists) {
+		log.Warn(caller, "index", index, "adding missing alias", alias)
+		return ec.createAlias(alias, index)
+	}
 
-	// The index may already exist and only lack its alias.
-	return ec.createAlias(alias, index)
+	// The first write will now create a concrete index named like the alias.
+	log.Error(caller, "alias", alias, "index", index, "response", response)
+
+	return nil
 }
 
-// deleteLegacyTemplate removes a legacy template if there is one. A failure is only logged:
-// the index create that follows reports whether it mattered.
-func (ec *elasticClient) deleteLegacyTemplate(name string) {
+// deleteLegacyTemplate removes the legacy template older builds stored for alias. A template
+// of the same name with any other pattern belongs to another application and is left alone.
+func (ec *elasticClient) deleteLegacyTemplate(alias string) error {
 	const caller = "elasticClient.deleteLegacyTemplate"
 
-	res, err := ec.es.Indices.DeleteTemplate(name)
+	res, err := ec.es.Indices.GetTemplate(ec.es.Indices.GetTemplate.WithName(alias))
 	if err != nil {
-		log.Warn(caller, "template", name, "error", err.Error())
-		return
+		return err
 	}
 
 	defer closeResponseBody(res, caller)
 
-	if res.IsError() && res.StatusCode != http.StatusNotFound {
-		log.Warn(caller, "template", name, "response", res.String())
+	if res.StatusCode == http.StatusNotFound {
+		return nil
 	}
+	if res.IsError() {
+		return fmt.Errorf("get template: %s", res.String())
+	}
+
+	stored := map[string]struct {
+		IndexPatterns []string `json:"index_patterns"`
+	}{}
+	err = json.NewDecoder(res.Body).Decode(&stored)
+	if err != nil {
+		return err
+	}
+
+	patterns := stored[alias].IndexPatterns
+	if len(patterns) != 1 || patterns[0] != alias+"-*" {
+		return nil
+	}
+
+	deleted, err := ec.es.Indices.DeleteTemplate(alias)
+	if err != nil {
+		return err
+	}
+
+	defer closeResponseBody(deleted, caller)
+
+	if deleted.IsError() && deleted.StatusCode != http.StatusNotFound {
+		return fmt.Errorf("delete template: %s", deleted.String())
+	}
+
+	return nil
 }
 
 // CheckFieldMapping compares the properties with the live mapping of index and returns the
