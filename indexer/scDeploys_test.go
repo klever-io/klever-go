@@ -11,6 +11,7 @@ import (
 	dataBlock "github.com/klever-io/klever-go/data/block"
 	"github.com/klever-io/klever-go/data/indexer"
 	"github.com/klever-io/klever-go/data/transaction"
+	"github.com/klever-io/klever-go/indexer/data"
 	imock "github.com/klever-io/klever-go/indexer/mock"
 	"github.com/klever-io/klever-go/tools"
 	"github.com/stretchr/testify/require"
@@ -81,4 +82,33 @@ func TestSaveTransactions_ContractCountCarriesTheBlock(t *testing.T) {
 
 	_, replacement := send(contractBlock(7, 96))
 	require.NotEqual(t, marker(count), marker(replacement), "another block at the same height is counted")
+}
+
+// The rules that skip a repeat run inside Elasticsearch, so this only checks that they are sent.
+func TestSCDeploysScripts_SkipWhatIsAlreadyIndexed(t *testing.T) {
+	t.Parallel()
+
+	script := func(payload []byte) string {
+		var update struct {
+			Script struct {
+				Source string `json:"source"`
+			} `json:"script"`
+		}
+		require.NoError(t, json.Unmarshal(payload, &update))
+		return update.Script.Source
+	}
+
+	buffSlice := data.NewBufferSlice(data.DefaultMaxBulkSize)
+	require.NoError(t, SerializeAlteredSmartContracts(
+		map[string][]*data.AlteredSmartContract{"contract": {{}}}, "b10c", buffSlice, scDeploysIndex))
+	count := script(bytes.Split(buffSlice.Buffers()[0].Bytes(), []byte("\n"))[1])
+	require.Contains(t, count, "if (ctx._source.lastCountedBlock == params.block) {ctx.op = 'none';} else {")
+	require.Contains(t, count, "ctx._source.lastCountedBlock = params.block;")
+
+	payload, err := serializeDeploy(&data.ScDeployInfo{TxHash: "deploy"})
+	require.NoError(t, err)
+	deploy := script(payload)
+	require.Contains(t, deploy, "boolean known = ctx._source.deployTxHash == params.elem.upgradeTxHash;")
+	require.Contains(t, deploy, "if (upgrade.upgradeTxHash == params.elem.upgradeTxHash) {known = true;}")
+	require.Contains(t, deploy, "if (known) {ctx.op = 'none';} else {ctx._source.upgrades.add(params.elem);}")
 }
