@@ -1,6 +1,7 @@
 package mldsa44
 
 import (
+	"crypto/fips140"
 	"encoding/json"
 	"os"
 	"testing"
@@ -35,13 +36,15 @@ func TestSelfTest_VectorIsTheSharedOne(t *testing.T) {
 }
 
 func TestSelfTest_FailsWhenAVectorDoesNotVerify(t *testing.T) {
+	signature := []byte(readSelfTestVector(t)["signature"])
+	signature[0] ^= 1 // still a hex digit
 	cases := map[string]struct {
 		field, value string
 		cause        error
 		names        string
 	}{
 		"key":       {"publicKey", "00", ErrInvalidPublicKey, "pinned transaction signature"},
-		"signature": {"message", "00", ErrInvalidSignature, "pinned transaction signature"},
+		"signature": {"signature", string(signature), ErrInvalidSignature, "pinned transaction signature"},
 		"proof":     {"possessionMessage", "00", ErrInvalidSignature, "pinned proof of possession"},
 	}
 	for name, c := range cases {
@@ -55,9 +58,15 @@ func TestSelfTest_FailsWhenAVectorDoesNotVerify(t *testing.T) {
 			require.ErrorIs(t, err, ErrSelfTestFailed)
 			assert.ErrorIs(t, err, c.cause)
 			assert.ErrorContains(t, err, c.names)
-			assert.ErrorContains(t, err, "GOFIPS140=v1.0.0")
+			assert.ErrorContains(t, err, "Go Cryptographic Module "+fips140.Version())
 		})
 	}
 
 	assert.ErrorIs(t, selfTest([]byte(`{"publicKey":"zz"}`)), ErrSelfTestFailed)
+}
+
+func TestModuleHint_BlamesOnlyTheModuleWithoutMLDSA(t *testing.T) {
+	assert.Contains(t, moduleHint("v1.0.0"), "has no ML-DSA, rebuild")
+	assert.Equal(t, "latest", moduleHint("latest"))
+	assert.Equal(t, "v1.26.0", moduleHint("v1.26.0"))
 }

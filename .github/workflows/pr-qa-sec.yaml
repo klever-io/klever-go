@@ -68,6 +68,18 @@ jobs:
             echo 1 > test-exit-integration.txt
           fi
 
+      # KLC-3238: the node's start-up self-test must still catch a build that has no ML-DSA. The
+      # message is checked, not only the failure, so a build error doesn't count.
+      - name: Check that the ML-DSA-44 self-test refuses GOFIPS140=v1.0.0
+        if: matrix.shard == 'rest'
+        run: |
+          output=$(GOFIPS140=v1.0.0 go test -count=1 -run '^TestSelfTest$' ./crypto/signing/mldsa44 2>&1) || true
+          if ! grep -qF "Go Cryptographic Module v1.0.0 has no ML-DSA" <<<"$output"; then
+            echo "$output"
+            echo "::error::the ML-DSA-44 self-test did not refuse GOFIPS140=v1.0.0"
+            echo 1 > test-exit-rest.txt
+          fi
+
       - name: Upload shard results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

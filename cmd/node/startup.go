@@ -65,7 +65,7 @@ import (
 	"github.com/urfave/cli"
 )
 
-// checkAndStartNode starts the node if this binary can verify every signature its peers accept
+// checkAndStartNode starts the node if this binary can verify ML-DSA-44 signatures
 func checkAndStartNode(ctx *cli.Context, log logger.Logger, version string) error {
 	err := mldsa44.SelfTest()
 	if err != nil {

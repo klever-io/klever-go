@@ -46,8 +46,16 @@ func selfTest(vector []byte) error {
 }
 
 func selfTestError(what string, err error) error {
-	return fmt.Errorf("%w: pinned %s: %w (Go Cryptographic Module %s; GOFIPS140=v1.0.0 has no ML-DSA, "+
-		"rebuild with GOFIPS140 off or a later version)", ErrSelfTestFailed, what, err, fips140.Version())
+	return fmt.Errorf("%w: pinned %s: %w (Go Cryptographic Module %s)",
+		ErrSelfTestFailed, what, err, moduleHint(fips140.Version()))
+}
+
+// moduleHint names the module version, with the fix for the one known to have no ML-DSA
+func moduleHint(version string) string {
+	if version == "v1.0.0" {
+		return version + " has no ML-DSA, rebuild with GOFIPS140 off or a later version"
+	}
+	return version
 }
 
 type hexBytes []byte
