@@ -15,6 +15,7 @@ import (
 	"github.com/klever-io/klever-go/crypto/signing/ed25519"
 	"github.com/klever-io/klever-go/crypto/signing/ed25519/singlesig"
 	"github.com/klever-io/klever-go/crypto/signing/keyid"
+	"github.com/klever-io/klever-go/crypto/signing/pqsig"
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/stretchr/testify/assert"
@@ -382,4 +383,11 @@ func TestEnvelopeAlgorithms_AreRegistered(t *testing.T) {
 		assert.True(t, process.EnvelopeAlgorithmEnabled(alg))
 	}
 	assert.False(t, process.EnvelopeAlgorithmEnabled(keyid.MLDSA65))
+
+	// the transaction builder refuses a signer by pqsig.Supported, so the two must agree
+	for _, alg := range keyid.Known() {
+		if alg != keyid.Ed25519 {
+			assert.Equal(t, process.EnvelopeAlgorithmEnabled(alg), pqsig.Supported(alg), alg.String())
+		}
+	}
 }

@@ -360,7 +360,7 @@ func subAccount() []*cobra.Command {
 			return permission(signerAddress, permissions)
 		},
 	}
-	cmdPermission.Flags().StringArrayVarP(&perms, "perm", "", []string{}, `--perm='{"type":1, "threshold": 2, "operations":"0fff", "signers": [{"address":"klv1fpwjz234gy8aaae3gx0e8q9f52vymzzn3z5q0s5h60pvktzx0n0qwvtux5", "weight": 1},{"address":"klv18cgjm6mfahuvnl3vj8kx3fph8qvth048we0486cd8xp9nenm4saqg0h9jl", "weight": 1}]}'`)
+	cmdPermission.Flags().StringArrayVarP(&perms, "perm", "", []string{}, `--perm='{"type":1, "threshold": 2, "operations":"0fff", "signers": [{"address":"klv1fpwjz234gy8aaae3gx0e8q9f52vymzzn3z5q0s5h60pvktzx0n0qwvtux5", "weight": 1},{"address":"klv18cgjm6mfahuvnl3vj8kx3fph8qvth048we0486cd8xp9nenm4saqg0h9jl", "weight": 1}]}' (a post-quantum signer is {"weight": 1, "algorithm": 1, "keyId": "...", "publicKey": "...", "proof": "..."}, as printed by keygenerator mldsa-proof)`)
 
 	cmdCSV := &cobra.Command{
 		Use:               "csv FILENAME",

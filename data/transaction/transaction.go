@@ -15,6 +15,8 @@ import (
 	"github.com/klever-io/klever-go/common"
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/core/process/kda/kdautils"
+	"github.com/klever-io/klever-go/crypto/signing/keyid"
+	"github.com/klever-io/klever-go/crypto/signing/pqsig"
 	"github.com/klever-io/klever-go/kapps"
 	"github.com/klever-io/klever-go/network/api/models"
 	proto "google.golang.org/protobuf/proto"
@@ -1327,6 +1329,99 @@ func (t *Transaction) addConfigMarketplace(txArgs TXArgs) error {
 	return t.PushContract(TXContract_ConfigMarketplaceContractType, contract)
 }
 
+// permissionSigner builds a signer of a permission update. A signer that is not ed25519 is refused
+// before PQSignaturesV1: the chain would ignore its algorithm and store its key id as an ed25519
+// signer, which the key can't sign for. What the chain would refuse anyway is refused here, before a
+// fee is spent on it: an algorithm it doesn't verify, or a public key or proof that isn't the key's.
+func permissionSigner(nodeHelper NodeHelper, s models.SignerTXRequest) (*AccKey, error) {
+	algorithm := SignatureAlgorithm(s.Algorithm)
+	if algorithm == SignatureAlgorithm_SigEd25519 {
+		if s.KeyID != "" || s.PublicKey != "" || s.Proof != "" {
+			return nil, errors.New("signer with a key id, public key or proof needs its algorithm")
+		}
+		addr, err := nodeHelper.GetAddressPCK().Decode(s.Address)
+		if err != nil {
+			return nil, errors.New("could not create address address from provided param")
+		}
+		return &AccKey{Address: addr, Weight: s.Weight}, nil
+	}
+
+	keyAlgorithm := keyid.Algorithm(uint32(s.Algorithm)) //nolint:gosec // G115: a negative id wraps to an unknown one, refused
+	if !pqsig.Supported(keyAlgorithm) {
+		return nil, errors.New("invalid signer algorithm")
+	}
+	if !nodeHelper.GetForkController().PQSignaturesV1() {
+		return nil, errors.New("signer algorithm not enabled yet")
+	}
+	if s.Address != "" {
+		return nil, errors.New("signer that is not ed25519 is named by its key id, not an address")
+	}
+	keyID, err := hex.DecodeString(s.KeyID)
+	if err != nil || len(keyID) != keyid.Size {
+		return nil, errors.New("invalid signer key id")
+	}
+	publicKey, proof, err := signerKeyBytes(keyAlgorithm, keyID, s)
+	if err != nil {
+		return nil, err
+	}
+
+	return &AccKey{Address: keyID, Weight: s.Weight, Algorithm: algorithm, PublicKey: publicKey, Proof: proof}, nil
+}
+
+// signerKeyBytes decodes the public key and proof of a signer and checks them as the chain does. They
+// come together, or not at all for a key the account already stores.
+func signerKeyBytes(algorithm keyid.Algorithm, keyID []byte, s models.SignerTXRequest) (publicKey []byte, proof []byte, err error) {
+	publicKey, err = hex.DecodeString(s.PublicKey)
+	if err != nil {
+		return nil, nil, errors.New("error decoding signer public key")
+	}
+	proof, err = hex.DecodeString(s.Proof)
+	if err != nil {
+		return nil, nil, errors.New("error decoding signer proof")
+	}
+	if len(publicKey) == 0 && len(proof) == 0 {
+		return publicKey, proof, nil
+	}
+	if len(publicKey) == 0 || len(proof) == 0 {
+		return nil, nil, errors.New("signer public key and proof must be given together")
+	}
+
+	id, err := keyid.KeyID(algorithm, publicKey)
+	if err != nil || !bytes.Equal(id, keyID) {
+		return nil, nil, errors.New("signer key id is not its public key's")
+	}
+	message, err := keyid.PossessionMessage(keyID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err = pqsig.VerifyProof(algorithm, publicKey, message, proof); err != nil {
+		return nil, nil, errors.New("signer proof does not verify for its public key")
+	}
+
+	return publicKey, proof, nil
+}
+
+// permissionSigners builds the signers of one permission. withBytes holds the keys whose public key
+// and proof the update already carries: the chain takes them once per update.
+func permissionSigners(nodeHelper NodeHelper, requests []models.SignerTXRequest, withBytes map[string]bool) ([]*AccKey, error) {
+	signers := make([]*AccKey, 0, len(requests))
+	for _, s := range requests {
+		signer, err := permissionSigner(nodeHelper, s)
+		if err != nil {
+			return nil, err
+		}
+		if len(signer.PublicKey) > 0 {
+			if withBytes[string(signer.Address)] {
+				return nil, errors.New("signer public key and proof must be given once per update")
+			}
+			withBytes[string(signer.Address)] = true
+		}
+		signers = append(signers, signer)
+	}
+
+	return signers, nil
+}
+
 func (t *Transaction) updateAccountPermission(txArgs TXArgs) error {
 	contractRequest := models.UpdateAccountPermissionTXRequest{}
 	err := json.Unmarshal(txArgs.Contract, &contractRequest)
@@ -1335,18 +1430,11 @@ func (t *Transaction) updateAccountPermission(txArgs TXArgs) error {
 	}
 
 	permissions := make([]*AccPermission, 0)
+	withBytes := make(map[string]bool)
 	for _, p := range contractRequest.Permissions {
-		signers := make([]*AccKey, 0)
-		for _, s := range p.Signers {
-			addr, err := txArgs.NodeHelper.GetAddressPCK().Decode(s.Address)
-			if err != nil {
-				return errors.New("could not create address address from provided param")
-			}
-
-			signers = append(signers, &AccKey{
-				Address: addr,
-				Weight:  s.Weight,
-			})
+		signers, err := permissionSigners(txArgs.NodeHelper, p.Signers, withBytes)
+		if err != nil {
+			return err
 		}
 
 		operations, err := hex.DecodeString(p.Operations)

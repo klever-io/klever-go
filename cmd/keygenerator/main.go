@@ -90,6 +90,20 @@ var rootCmd = &cobra.Command{
 			return outputP2PKeys(argsConfig.numKeys, argsConfig.consoleOut, argsConfig.noSplit)
 		}
 
+		if argsConfig.keyType == mldsa44Type {
+			keys, err := generateMLDSA44Keys(argsConfig.numKeys)
+			if err != nil {
+				return err
+			}
+
+			pwd, err = utils.GetPassphraseWithConfirm(pwd, pwdFilePath)
+			if err != nil {
+				return err
+			}
+
+			return outputMLDSA44Keys(os.Stdout, keys, argsConfig.consoleOut, argsConfig.noSplit, pwd)
+		}
+
 		validatorKeys, walletKeys, err := generateKeys(argsConfig.keyType, argsConfig.numKeys)
 		if err != nil {
 			return err
@@ -103,7 +117,7 @@ var rootCmd = &cobra.Command{
 		return outputKeys(validatorKeys, walletKeys, argsConfig.consoleOut, argsConfig.noSplit, pwd)
 	},
 	Long: fmt.Sprintf(`
-This binary will generate a validatorKey.pem, walletKey.pem or p2pKey.pem, each containing private key(s)
+This binary will generate a validatorKey.pem, walletKey.pem, p2pKey.pem or mldsa44Key.pem, each containing private key(s)
 
 %s`, g("type 'keygenerator --help' for details")),
 }
@@ -113,11 +127,12 @@ func init() {
 	rootCmd.Flags().IntVarP(&argsConfig.numKeys, "num-keys", "n", 1, "How many keys should generate. Example: 1")
 	// keyType defines a flag for setting what keys should generate
 	rootCmd.Flags().StringVarP(&argsConfig.keyType, "key-type", "t", "validator", fmt.Sprintf(
-		"What kind of keys should generate. Available options: %s, %s, %s, %s",
+		"What kind of keys should generate. Available options: %s, %s, %s, %s, %s",
 		validatorType,
 		walletType,
 		bothType,
-		p2pType))
+		p2pType,
+		mldsa44Type))
 	// consoleOut is the flag that, if active, will print everything on the console, not on a physical file
 	rootCmd.Flags().BoolVarP(&argsConfig.consoleOut, "console-out", "c", false, "Boolean option that will enable printing the generated keys directly on the console")
 	// noSplit is the flag that, if active, will generate the keys in the same file
@@ -132,7 +147,7 @@ func init() {
 	// subcommand instead of generating keys, which would replace the validatorKey.pem in the directory
 	rootCmd.Args = cobra.NoArgs
 	rootCmd.CompletionOptions.DisableDefaultCmd = true
-	rootCmd.AddCommand(newBLSProofCmd())
+	rootCmd.AddCommand(newBLSProofCmd(), newMLDSAProofCmd())
 }
 
 func main() {

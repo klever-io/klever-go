@@ -322,10 +322,17 @@ type ConfigMarketplaceTXRequest struct {
 	ReferralPercentage uint32 `form:"referralPercentage" json:"referralPercentage"`
 }
 
-// SignerTXRequest -
+// SignerTXRequest is a permission signer, named as an indexed transaction shows one: an ed25519
+// signer by its address, any other by its algorithm and hex key id, with no address. PublicKey and
+// Proof, hex too, come together and only to add a key: one the account stores is listed again with
+// its algorithm and key id alone.
 type SignerTXRequest struct {
-	Address string `form:"address" json:"address"`
-	Weight  int64  `form:"weight" json:"weight"`
+	Address   string `form:"address" json:"address"`
+	Weight    int64  `form:"weight" json:"weight"`
+	Algorithm int32  `form:"algorithm" json:"algorithm,omitempty"`
+	KeyID     string `form:"keyId" json:"keyId,omitempty"`
+	PublicKey string `form:"publicKey" json:"publicKey,omitempty"`
+	Proof     string `form:"proof" json:"proof,omitempty"`
 }
 
 // PermissionTXRequest -
