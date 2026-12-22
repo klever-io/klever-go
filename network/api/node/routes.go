@@ -31,12 +31,6 @@ const (
 	enableEpochs        = "/enable-epochs"
 )
 
-// AccStateCheckpointsKey is used as a key for the number of account state checkpoints in the api response
-const AccStateCheckpointsKey = "klv_num_accounts_state_checkpoints"
-
-// PeerStateCheckpointsKey is used as a key for the number of peer state checkpoints in the api response
-const PeerStateCheckpointsKey = "klv_num_peer_state_checkpoints"
-
 // FacadeHandler interface defines methods that can be used by the gin webserver
 type FacadeHandler interface {
 	GetHeartbeats() ([]data.PubKeyHeartbeat, error)
@@ -190,9 +184,6 @@ func StatusMetrics(c *gin.Context) {
 
 	details := facade.StatusMetrics().StatusMetricsMapWithoutP2P()
 
-	// TODO:
-	//details[AccStateCheckpointsKey] = facade.GetNumCheckpointsFromAccountState()
-	// details[PeerStateCheckpointsKey] = facade.GetNumCheckpointsFromPeerState()
 	c.JSON(
 		http.StatusOK,
 		shared.GenericAPIResponse{

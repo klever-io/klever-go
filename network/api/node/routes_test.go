@@ -222,13 +222,6 @@ func TestStatusMetrics_ShouldDisplayNonP2pMetrics(t *testing.T) {
 	facade.StatusMetricsHandler = func() core.StatusMetricsHandler {
 		return statusMetricsProvider
 	}
-	// numCheckpoints := 2
-	// facade.GetNumCheckpointsFromPeerStateCalled = func() uint32 {
-	// 	return uint32(numCheckpoints)
-	// }
-	// facade.GetNumCheckpointsFromAccountStateCalled = func() uint32 {
-	// 	return uint32(numCheckpoints)
-	// }
 
 	ws := startNodeServer(&facade)
 	req, _ := http.NewRequest("GET", "/node/status", nil)
@@ -242,12 +235,6 @@ func TestStatusMetrics_ShouldDisplayNonP2pMetrics(t *testing.T) {
 	keyAndValueFoundInResponse := strings.Contains(respStr, key) && strings.Contains(respStr, value)
 	assert.True(t, keyAndValueFoundInResponse)
 	assert.False(t, strings.Contains(respStr, p2pKey))
-
-	// keyAndValueFoundInResponse = strings.Contains(respStr, node.AccStateCheckpointsKey) && strings.Contains(respStr, strconv.Itoa(numCheckpoints))
-	// assert.True(t, keyAndValueFoundInResponse)
-
-	// keyAndValueFoundInResponse = strings.Contains(respStr, node.PeerStateCheckpointsKey) && strings.Contains(respStr, strconv.Itoa(numCheckpoints))
-	// assert.True(t, keyAndValueFoundInResponse)
 }
 
 func TestP2PStatusMetrics_NilContextShouldError(t *testing.T) {

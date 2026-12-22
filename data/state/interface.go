@@ -144,7 +144,6 @@ type BasicAccountsAdapter interface {
 // implementation
 type AccountsAdapter interface {
 	BasicAccountsAdapter
-	GetNumCheckpoints() uint32
 
 	RecreateTrie(rootHash []byte) error
 	IsRootHashAvailable(rootHash []byte) bool

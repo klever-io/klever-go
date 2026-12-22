@@ -2,9 +2,7 @@ package state_test
 
 import (
 	"context"
-	"encoding/binary"
 	"testing"
-	"time"
 
 	"github.com/klever-io/klever-go/common"
 	"github.com/klever-io/klever-go/common/mock"
@@ -59,15 +57,6 @@ func newPeerAccountsDBOnStorageManager(
 	require.NoError(t, err)
 
 	return adb
-}
-
-func savedNumCheckpoints(db data.DBWriteCacher) uint32 {
-	val, err := db.Get([]byte("state checkpoint"))
-	if err != nil || len(val) < 4 {
-		return 0
-	}
-
-	return binary.BigEndian.Uint32(val)
 }
 
 func TestNewPeerAccountsDB_WithNilTrieShouldErr(t *testing.T) {
@@ -333,95 +322,6 @@ func TestPeerAccountsDB_QueuesTheCheckpointInsidePruningBufferingMode(t *testing
 			checkpoint.call(adb, []byte("root-hash"))
 
 			assert.Equal(t, []string{"enter", "queue", "exit"}, events)
-		})
-	}
-}
-
-func TestPeerAccountsDB_CheckpointReturnsBeforeTheBatchDelayElapses(t *testing.T) {
-	t.Parallel()
-
-	for _, checkpoint := range peerCheckpointCalls() {
-		t.Run(checkpoint.name, func(t *testing.T) {
-			t.Parallel()
-
-			db := mock.NewMemDbMock()
-			batchDelayElapsed := make(chan struct{})
-			storageManager := &mock.StorageManagerStub{
-				DatabaseCalled: func() data.DBWriteCacher {
-					return db
-				},
-				GetSnapshotDbBatchDelayCalled: func() int {
-					<-batchDelayElapsed
-					return 0
-				},
-			}
-			adb := newPeerAccountsDBOnStorageManager(t, storageManager, core.Normal)
-
-			returned := make(chan struct{})
-			go func() {
-				checkpoint.call(adb, []byte("root-hash"))
-				close(returned)
-			}()
-
-			select {
-			case <-returned:
-			case <-time.After(time.Second):
-				assert.Fail(t, "the call waited for the snapshot batch delay")
-			}
-			assert.Equal(t, uint32(0), savedNumCheckpoints(db))
-
-			close(batchDelayElapsed)
-
-			assert.Eventually(t, func() bool {
-				return savedNumCheckpoints(db) == 1
-			}, time.Second, time.Millisecond)
-			assert.Equal(t, uint32(1), adb.GetNumCheckpoints())
-		})
-	}
-}
-
-func TestPeerAccountsDB_ConcurrentCheckpointsSaveTheFinalCount(t *testing.T) {
-	t.Parallel()
-
-	numCheckpoints := 50
-	db := mock.NewMemDbMock()
-	storageManager := &mock.StorageManagerStub{
-		DatabaseCalled: func() data.DBWriteCacher {
-			return db
-		},
-	}
-	adb := newPeerAccountsDBOnStorageManager(t, storageManager, core.Normal)
-
-	calls := peerCheckpointCalls()
-	for i := range numCheckpoints {
-		calls[i%len(calls)].call(adb, []byte("root-hash"))
-	}
-
-	assert.Eventually(t, func() bool {
-		return adb.GetNumCheckpoints() == uint32(numCheckpoints) &&
-			savedNumCheckpoints(db) == uint32(numCheckpoints)
-	}, time.Second, time.Millisecond)
-}
-
-func TestPeerAccountsDB_ImportDbSavesTheCheckpointCountBeforeReturning(t *testing.T) {
-	t.Parallel()
-
-	for _, checkpoint := range peerCheckpointCalls() {
-		t.Run(checkpoint.name, func(t *testing.T) {
-			t.Parallel()
-
-			db := mock.NewMemDbMock()
-			storageManager := &mock.StorageManagerStub{
-				DatabaseCalled: func() data.DBWriteCacher {
-					return db
-				},
-			}
-			adb := newPeerAccountsDBOnStorageManager(t, storageManager, core.ImportDb)
-
-			checkpoint.call(adb, []byte("root-hash"))
-
-			assert.Equal(t, uint32(1), savedNumCheckpoints(db))
-			assert.Equal(t, uint32(1), adb.GetNumCheckpoints())
 		})
 	}
 }

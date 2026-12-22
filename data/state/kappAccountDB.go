@@ -37,7 +37,6 @@ func NewKAppAccountsDB(
 		return nil, common.ErrNilAccountFactory
 	}
 
-	numCheckpoints := getNumAccountsCheckpoints(trie.GetStorageManager())
 	return &KAppAccountsDB{
 		&AccountsDB{
 			mainTrie:               trie,
@@ -48,7 +47,6 @@ func NewKAppAccountsDB(
 			mutOp:                  sync.RWMutex{},
 			dataTries:              NewDataTriesHolder(),
 			obsoleteDataTrieHashes: make(map[string][][]byte),
-			numCheckpoints:         numCheckpoints,
 			loadCodeMeasurements: &loadingMeasurements{
 				identifier: "load code",
 			},

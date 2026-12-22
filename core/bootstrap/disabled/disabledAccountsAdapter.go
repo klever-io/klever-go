@@ -115,11 +115,6 @@ func (a *accountsAdapter) RecreateAllTries(_ []byte, _ context.Context) (map[str
 	return nil, nil
 }
 
-// GetNumCheckpoints -
-func (a *accountsAdapter) GetNumCheckpoints() uint32 {
-	return 0
-}
-
 // IsInterfaceNil -
 func (a *accountsAdapter) IsInterfaceNil() bool {
 	return a == nil

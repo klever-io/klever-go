@@ -53,10 +53,6 @@ func (k KappsDBMock) RevertToSnapshot(snapshot int) error {
 	return nil
 }
 
-func (k KappsDBMock) GetNumCheckpoints() uint32 {
-	return 0
-}
-
 func (k KappsDBMock) RootHash() ([]byte, error) {
 	return nil, nil
 }

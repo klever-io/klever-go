@@ -38,7 +38,6 @@ func NewPeerAccountsDB(
 		return nil, common.ErrNilAccountFactory
 	}
 
-	numCheckpoints := getNumAccountsCheckpoints(trie.GetStorageManager())
 	return &PeerAccountsDB{
 		&AccountsDB{
 			mainTrie:       trie,
@@ -48,7 +47,6 @@ func NewPeerAccountsDB(
 			entries:        make([]JournalAccountEntry, 0),
 			dataTries:      NewDataTriesHolder(),
 			mutOp:          sync.RWMutex{},
-			numCheckpoints: numCheckpoints,
 			loadCodeMeasurements: &loadingMeasurements{
 				identifier: "load code",
 			},
@@ -65,8 +63,6 @@ func (adb *PeerAccountsDB) SnapshotState(rootHash []byte, _ context.Context) {
 	trieStorageManager.EnterPruningBufferingMode()
 	trieStorageManager.TakeSnapshot(rootHash)
 	trieStorageManager.ExitPruningBufferingMode()
-
-	adb.recordCheckpoint(trieStorageManager)
 }
 
 // SetStateCheckpoint triggers the checkpointing process of the state trie
@@ -77,17 +73,6 @@ func (adb *PeerAccountsDB) SetStateCheckpoint(rootHash []byte, _ context.Context
 	trieStorageManager.EnterPruningBufferingMode()
 	trieStorageManager.SetCheckpoint(rootHash)
 	trieStorageManager.ExitPruningBufferingMode()
-
-	adb.recordCheckpoint(trieStorageManager)
-}
-
-func (adb *PeerAccountsDB) recordCheckpoint(trieStorageManager data.StorageManager) {
-	if adb.processingMode == core.ImportDb {
-		adb.increaseNumCheckpoints(trieStorageManager)
-		return
-	}
-
-	go adb.increaseNumCheckpoints(trieStorageManager)
 }
 
 // RecreateAllTries recreates all the tries from the accounts DB
