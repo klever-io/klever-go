@@ -65,6 +65,16 @@ import (
 	"github.com/urfave/cli"
 )
 
+// checkAndStartNode starts the node if this binary can verify every signature its peers accept
+func checkAndStartNode(ctx *cli.Context, log logger.Logger, version string) error {
+	err := mldsa44.SelfTest()
+	if err != nil {
+		return err
+	}
+
+	return startNode(ctx, log, version)
+}
+
 func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 	log.Trace("startNode called")
 	chanStopNodeProcess := make(chan endProcess.ArgEndProcess, 1)
@@ -131,12 +141,6 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 	docs.SwaggerInfonode.Schemes = []string{"https", "http"}
 
 	log.Info("starting node", "version", version, "pid", os.Getpid())
-
-	err = mldsa44.SelfTest()
-	if err != nil {
-		return err
-	}
-
 	log.Trace("reading configs")
 
 	configurationFileName := ctx.GlobalString(configurationFile.Name)
