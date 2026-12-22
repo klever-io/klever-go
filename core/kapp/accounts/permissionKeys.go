@@ -7,7 +7,6 @@ import (
 	"sort"
 
 	"github.com/klever-io/klever-go/core"
-	"github.com/klever-io/klever-go/core/process"
 	"github.com/klever-io/klever-go/crypto/signing/keyid"
 	"github.com/klever-io/klever-go/crypto/signing/pqsig"
 	"github.com/klever-io/klever-go/data/state"
@@ -59,10 +58,9 @@ func signerAlgorithm(signer *transaction.AccKey) keyid.Algorithm {
 }
 
 // signerAlgorithmEnabled reports whether a non-ed25519 signer algorithm can be registered now.
-// It is exactly the set the signature envelope verifies, so no account can register a signer it
-// can't sign with.
+// The signature envelope reads the same table, so no account can register a signer it can't sign with.
 func (a *accountsKapp) signerAlgorithmEnabled(alg keyid.Algorithm) bool {
-	return a.forkController.PQSignaturesV1() && process.EnvelopeAlgorithmEnabled(alg)
+	return pqsig.Enabled(alg, a.forkController)
 }
 
 // listedKey is a key whose bytes an update carries, with the proof to check once every cheaper

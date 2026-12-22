@@ -9,7 +9,7 @@ import (
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/crypto"
 	"github.com/klever-io/klever-go/crypto/signing/keyid"
-	"github.com/klever-io/klever-go/crypto/signing/mldsa44"
+	"github.com/klever-io/klever-go/crypto/signing/pqsig"
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/kapps"
@@ -59,29 +59,27 @@ type envelopeVerifyFunc func(
 	signature []byte,
 ) error
 
-// envelopeAlgorithm is an algorithm the envelope accepts: its exact signature size and its verifier
+// envelopeAlgorithm is how the envelope checks an algorithm: its exact signature size and its verifier
 type envelopeAlgorithm struct {
 	signatureSize int
 	verify        envelopeVerifyFunc
 }
 
-// envelopeAlgorithms lists the algorithms enabled in the envelope under PQSignaturesV1. It is a
-// subset of the closed keyid registry, so an id that isn't listed here is refused whether it is
-// unknown, reserved or not enabled yet. Account registration accepts exactly these algorithms
-// (EnvelopeAlgorithmEnabled), so an account can't register a signer it can't sign with.
-var envelopeAlgorithms = map[keyid.Algorithm]envelopeAlgorithm{
-	keyid.Ed25519: {signatureSize: ed25519SignatureSize, verify: verifyEd25519Signer},
-	keyid.MLDSA44: {signatureSize: mldsa44.SignatureSize, verify: verifyMLDSA44Signer},
-}
-
 // errStoredKeyMismatch signals a stored public key whose key id is not the signer's address
 var errStoredKeyMismatch = errors.New("stored public key does not match the signer's key id")
 
-// EnvelopeAlgorithmEnabled reports whether the envelope verifies an algorithm once PQSignaturesV1
-// is active. Ed25519 is always enabled.
-func EnvelopeAlgorithmEnabled(alg keyid.Algorithm) bool {
-	_, ok := envelopeAlgorithms[alg]
-	return ok
+// envelopeAlgorithmFor returns how the envelope checks an algorithm, or false for one that is
+// unknown, reserved or not enabled yet. Ed25519 needs only the envelope itself; any other algorithm
+// waits for its own fork (pqsig.Enabled), as account registration does.
+func envelopeAlgorithmFor(alg keyid.Algorithm, forks pqsig.Forks) (envelopeAlgorithm, bool) {
+	if alg == keyid.Ed25519 {
+		return envelopeAlgorithm{signatureSize: ed25519SignatureSize, verify: verifyEd25519Signer}, true
+	}
+	if !pqsig.Enabled(alg, forks) {
+		return envelopeAlgorithm{}, false
+	}
+
+	return envelopeAlgorithm{signatureSize: pqsig.SignatureSize(alg), verify: verifyStoredKeySigner}, true
 }
 
 // verifyEd25519Signer verifies an ed25519 signature: an ed25519 signer's key id is its public key
@@ -101,10 +99,10 @@ func verifyEd25519Signer(
 	return singleSigner.Verify(publicKey, message, signature)
 }
 
-// verifyMLDSA44Signer verifies an ML-DSA-44 signature with the public key stored for the signer.
+// verifyStoredKeySigner verifies a post-quantum signature with the public key stored for the signer.
 // The stored key's id is checked against the signer's address, so verification doesn't rest on
 // every data-trie writer honouring the protected prefix.
-func verifyMLDSA44Signer(
+func verifyStoredKeySigner(
 	_ crypto.KeyGenerator,
 	_ crypto.SingleSigner,
 	keys PermissionKeyReader,
@@ -119,7 +117,8 @@ func verifyMLDSA44Signer(
 	if err != nil {
 		return err
 	}
-	id, err := keyid.KeyID(keyid.MLDSA44, publicKey)
+	alg := keyid.Algorithm(signer.Algorithm)
+	id, err := keyid.KeyID(alg, publicKey)
 	if err != nil {
 		return err
 	}
@@ -127,7 +126,7 @@ func verifyMLDSA44Signer(
 		return errStoredKeyMismatch
 	}
 
-	return mldsa44.Verify(publicKey, message, signature)
+	return pqsig.Verify(alg, publicKey, message, signature)
 }
 
 // ErrNilPermissionKeyReader signals an envelope verified without the account's stored keys
@@ -154,7 +153,7 @@ func CheckSignatureFields(legacy [][]byte, envelope []*transaction.TxSignature, 
 // core.MaxPermissionSigners entries, each with an enabled algorithm, a key id of keyid.Size bytes,
 // the exact signature size for its algorithm, no public key and no unknown fields, and one entry
 // per key id. The envelope is outside the transaction hash, so a relayer could otherwise pad it.
-func CheckSignatureEnvelope(envelope []*transaction.TxSignature) error {
+func CheckSignatureEnvelope(envelope []*transaction.TxSignature, forks pqsig.Forks) error {
 	if len(envelope) == 0 {
 		return common.ErrNoSignatures
 	}
@@ -164,7 +163,7 @@ func CheckSignatureEnvelope(envelope []*transaction.TxSignature) error {
 
 	seen := make(map[string]struct{}, len(envelope))
 	for _, entry := range envelope {
-		err := checkEnvelopeEntry(entry)
+		err := checkEnvelopeEntry(entry, forks)
 		if err != nil {
 			return err
 		}
@@ -180,7 +179,7 @@ func CheckSignatureEnvelope(envelope []*transaction.TxSignature) error {
 	return nil
 }
 
-func checkEnvelopeEntry(entry *transaction.TxSignature) error {
+func checkEnvelopeEntry(entry *transaction.TxSignature, forks pqsig.Forks) error {
 	if entry == nil {
 		return fmt.Errorf("%w: nil entry", ErrInvalidSignatureEnvelope)
 	}
@@ -188,7 +187,7 @@ func checkEnvelopeEntry(entry *transaction.TxSignature) error {
 		return fmt.Errorf("%w: unknown fields", ErrInvalidSignatureEnvelope)
 	}
 
-	_, info, err := envelopeAlgorithmOf(entry)
+	_, info, err := envelopeAlgorithmOf(entry, forks)
 	if err != nil {
 		return err
 	}
@@ -205,14 +204,14 @@ func checkEnvelopeEntry(entry *transaction.TxSignature) error {
 	return nil
 }
 
-func envelopeAlgorithmOf(entry *transaction.TxSignature) (keyid.Algorithm, envelopeAlgorithm, error) {
+func envelopeAlgorithmOf(entry *transaction.TxSignature, forks pqsig.Forks) (keyid.Algorithm, envelopeAlgorithm, error) {
 	// proto3 enums are open: a negative or unlisted number still decodes
 	if entry.Algorithm < 0 {
 		return 0, envelopeAlgorithm{}, fmt.Errorf("%w: %d", ErrSignatureAlgorithmNotEnabled, entry.Algorithm)
 	}
 
 	alg := keyid.Algorithm(entry.Algorithm) // #nosec G115 -- checked non-negative above
-	info, ok := envelopeAlgorithms[alg]
+	info, ok := envelopeAlgorithmFor(alg, forks)
 	if !ok {
 		return 0, envelopeAlgorithm{}, fmt.Errorf("%w: %s", ErrSignatureAlgorithmNotEnabled, alg)
 	}
@@ -248,13 +247,14 @@ func VerifyPermissionEnvelope(
 	permission *state.Permission,
 	envelope []*transaction.TxSignature,
 	txHash []byte,
+	forks pqsig.Forks,
 ) ([][]byte, int64, error) {
-	err := CheckSignatureEnvelope(envelope)
+	err := CheckSignatureEnvelope(envelope, forks)
 	if err != nil {
 		return nil, 0, err
 	}
 
-	signers, err := envelopeSigners(permission, envelope)
+	signers, err := envelopeSigners(permission, envelope, forks)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -288,10 +288,10 @@ type envelopeSigner struct {
 
 // envelopeSigners finds each entry's signer in the permission by key id and algorithm. An entry
 // that names no signer of the permission is common.ErrInvalidSignature.
-func envelopeSigners(permission *state.Permission, envelope []*transaction.TxSignature) ([]envelopeSigner, error) {
+func envelopeSigners(permission *state.Permission, envelope []*transaction.TxSignature, forks pqsig.Forks) ([]envelopeSigner, error) {
 	signers := make([]envelopeSigner, 0, len(envelope))
 	for _, entry := range envelope {
-		alg, info, err := envelopeAlgorithmOf(entry)
+		alg, info, err := envelopeAlgorithmOf(entry, forks)
 		if err != nil {
 			return nil, err
 		}

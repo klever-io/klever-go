@@ -119,7 +119,7 @@ func (txProc *baseTxProcessor) verifySignatures(
 	}
 
 	if len(tx.Signatures) > 0 {
-		signedBy, signWeight, err := process.VerifyPermissionEnvelope(txProc.keyGen, txProc.singleSigner, sender, permission, tx.Signatures, txHash)
+		signedBy, signWeight, err := process.VerifyPermissionEnvelope(txProc.keyGen, txProc.singleSigner, sender, permission, tx.Signatures, txHash, txProc.forkController)
 		if err != nil {
 			return nil, 0, fmt.Errorf(errSignatureVerificationFailedFormat, err)
 		}

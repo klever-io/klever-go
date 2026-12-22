@@ -180,7 +180,7 @@ func (inTx *InterceptedTransaction) CheckTXSignature() error {
 			return err
 		}
 		if len(inTx.tx.Signatures) > 0 {
-			return process.CheckSignatureEnvelope(inTx.tx.Signatures)
+			return process.CheckSignatureEnvelope(inTx.tx.Signatures, inTx.forkController)
 		}
 	}
 

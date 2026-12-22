@@ -1,28 +1,32 @@
 package process
 
 import (
-	"sort"
-
 	"github.com/klever-io/klever-go/crypto/signing/keyid"
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/data/transaction"
 )
 
+// EnvelopeForks is a fork controller with PQSignaturesV1 on or off
+type EnvelopeForks bool
+
+func (f EnvelopeForks) PQSignaturesV1() bool { return bool(f) }
+
 // EnabledEnvelopeAlgorithms returns the algorithms the envelope accepts, in ascending order
-func EnabledEnvelopeAlgorithms() []keyid.Algorithm {
-	ids := make([]keyid.Algorithm, 0, len(envelopeAlgorithms))
-	for alg := range envelopeAlgorithms {
-		ids = append(ids, alg)
+func EnabledEnvelopeAlgorithms(forks EnvelopeForks) []keyid.Algorithm {
+	var enabled []keyid.Algorithm
+	for _, alg := range keyid.Known() {
+		if _, ok := envelopeAlgorithmFor(alg, forks); ok {
+			enabled = append(enabled, alg)
+		}
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	return ids
+	return enabled
 }
 
 // EnvelopeWouldCount tells whether an envelope with these entries names signers of the permission,
 // carries no surplus signature and reaches the threshold: every check VerifyPermissionEnvelope
 // makes before and after it verifies the signatures, without verifying them
 func EnvelopeWouldCount(permission *state.Permission, envelope []*transaction.TxSignature) bool {
-	signers, err := envelopeSigners(permission, envelope)
+	signers, err := envelopeSigners(permission, envelope, EnvelopeForks(true))
 	if err != nil {
 		return false
 	}

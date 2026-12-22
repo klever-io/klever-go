@@ -1,10 +1,8 @@
-// Package pqsig verifies signatures from the non-ed25519 permission key algorithms a node
-// supports. Account registration (the proof of possession, VerifyProof) and the transaction
-// signature envelope (Verify) share it, so both accept exactly the same algorithms. Each signs
-// under its own context, so a proof never verifies as a transaction signature or the reverse.
-//
-// Which algorithms are enabled at an epoch is a fork rule and stays with the callers:
-// Supported only says this binary can verify the algorithm.
+// Package pqsig holds the non-ed25519 permission key algorithms a node supports: how each verifies
+// and the fork that enables it. Account registration (the proof of possession, VerifyProof) and the
+// transaction signature envelope (Verify) read the same table, so an account can't register a
+// signer it can't sign with. Each signs under its own context, so a proof never verifies as a
+// transaction signature or the reverse.
 package pqsig
 
 import (
@@ -18,40 +16,68 @@ import (
 // ErrUnsupportedAlgorithm signals an algorithm this node cannot verify
 var ErrUnsupportedAlgorithm = errors.New("unsupported signature algorithm")
 
+// Forks is the part of core.ForkController that enables algorithms
+type Forks interface {
+	PQSignaturesV1() bool
+}
+
 type verifier func(publicKey, message, signature []byte) error
 
-var verifiers = map[keyid.Algorithm]verifier{
-	keyid.MLDSA44: mldsa44.Verify,
+type algorithm struct {
+	// enabled is the algorithm's own fork. A node that upgrades early must refuse the algorithm
+	// until then, so a new one needs a new fork flag, never one that may already be active.
+	enabled       func(Forks) bool
+	signatureSize int
+	verify        verifier
+	verifyProof   verifier // under the algorithm's proof context
 }
 
-// proofVerifiers check proofs of possession, under each algorithm's proof context
-var proofVerifiers = map[keyid.Algorithm]verifier{
-	keyid.MLDSA44: mldsa44.VerifyProof,
+var algorithms = map[keyid.Algorithm]algorithm{
+	keyid.MLDSA44: {
+		enabled:       Forks.PQSignaturesV1,
+		signatureSize: mldsa44.SignatureSize,
+		verify:        mldsa44.Verify,
+		verifyProof:   mldsa44.VerifyProof,
+	},
 }
 
-// Supported reports whether this node verifies alg. Ed25519 is not listed: it keeps its
-// own verifier, through the node's key generator and single signer.
+// Supported reports whether this node can verify alg, enabled or not. Ed25519 is not listed: it
+// keeps its own verifier, through the node's key generator and single signer.
 func Supported(alg keyid.Algorithm) bool {
-	_, ok := verifiers[alg]
+	_, ok := algorithms[alg]
 	return ok
+}
+
+// Enabled reports whether alg's fork is active, for registration and for transaction signatures
+func Enabled(alg keyid.Algorithm, forks Forks) bool {
+	info, ok := algorithms[alg]
+	return ok && info.enabled(forks)
+}
+
+// SignatureSize is the exact length of alg's signatures, or 0 when it is not supported
+func SignatureSize(alg keyid.Algorithm) int {
+	return algorithms[alg].signatureSize
 }
 
 // Verify checks a transaction signature by publicKey over message under alg
 func Verify(alg keyid.Algorithm, publicKey, message, signature []byte) error {
-	return verifyWith(verifiers, alg, publicKey, message, signature)
+	info, ok := algorithms[alg]
+	if !ok {
+		return unsupported(alg)
+	}
+	return info.verify(publicKey, message, signature)
 }
 
 // VerifyProof checks a proof of possession by publicKey over message under alg. A proof is
 // signed with its own context, never the transaction one.
 func VerifyProof(alg keyid.Algorithm, publicKey, message, proof []byte) error {
-	return verifyWith(proofVerifiers, alg, publicKey, message, proof)
+	info, ok := algorithms[alg]
+	if !ok {
+		return unsupported(alg)
+	}
+	return info.verifyProof(publicKey, message, proof)
 }
 
-func verifyWith(table map[keyid.Algorithm]verifier, alg keyid.Algorithm, publicKey, message, signature []byte) error {
-	verify, ok := table[alg]
-	if !ok {
-		// a number, not alg's name: receipts carry this text and are consensus output
-		return fmt.Errorf("%w: algorithm %d", ErrUnsupportedAlgorithm, uint32(alg))
-	}
-	return verify(publicKey, message, signature)
+func unsupported(alg keyid.Algorithm) error {
+	return fmt.Errorf("%w: %s", ErrUnsupportedAlgorithm, alg)
 }
