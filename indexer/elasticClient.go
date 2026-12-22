@@ -116,8 +116,8 @@ func (ec *elasticClient) CheckAndCreateAlias(alias string, indexName string) err
 	return ec.createAlias(alias, indexName)
 }
 
-// indexAlreadyExists is the error type of a create refused because the index is there.
-const indexAlreadyExists = "resource_already_exists_exception"
+// errTemplateAccessDenied signals that the node's user may not read templates
+var errTemplateAccessDenied = errors.New("no access to templates")
 
 // CheckAndCreateAliasedIndex creates index with the given settings and mappings and with
 // alias pointing at it, unless something already answers to the alias name: the alias, or a
@@ -143,7 +143,12 @@ func (ec *elasticClient) CheckAndCreateAliasedIndex(alias string, index string, 
 	// A template older builds stored would be merged into the new index, or into a later one
 	// created next to an existing index.
 	err = ec.deleteLegacyTemplate(alias)
-	if err != nil {
+	switch {
+	case err == nil:
+	case !missing && errors.Is(err, errTemplateAccessDenied):
+		// the index already works, so this is not worth a warning on every start
+		log.Debug(caller, "template", alias, "error", err.Error())
+	default:
 		log.Warn(caller, "template", alias, "error", err.Error())
 	}
 
@@ -167,14 +172,21 @@ func (ec *elasticClient) CheckAndCreateAliasedIndex(alias string, index string, 
 		return nil
 	}
 
-	response := res.String()
-	if strings.Contains(response, indexAlreadyExists) {
+	response, err := io.ReadAll(res.Body)
+	if err != nil {
+		return err
+	}
+
+	refusal := make(map[string]interface{})
+	// a body that is not JSON names no error type, and is logged below
+	_ = json.Unmarshal(response, &refusal)
+	if errIsAlreadyExists(refusal) {
 		log.Warn(caller, "index", index, "adding missing alias", alias)
 		return ec.createAlias(alias, index)
 	}
 
 	// The first write will now create a concrete index named like the alias.
-	log.Error(caller, "alias", alias, "index", index, "response", response)
+	log.Error(caller, "alias", alias, "index", index, "status", res.Status(), "response", string(response))
 
 	return nil
 }
@@ -193,6 +205,9 @@ func (ec *elasticClient) deleteLegacyTemplate(alias string) error {
 
 	if res.StatusCode == http.StatusNotFound {
 		return nil
+	}
+	if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
+		return fmt.Errorf("get template: %w: %s", errTemplateAccessDenied, res.String())
 	}
 	if res.IsError() {
 		return fmt.Errorf("get template: %s", res.String())

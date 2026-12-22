@@ -102,7 +102,7 @@ If the node operator has configured a mirror endpoint (`postConnectionURL`), del
 **Upgrade note (Elasticsearch):** no manual mapping step is needed.
 
 - **New cluster:** a node with `logs` in `enabledIndexes` creates `logs-000001` at start-up, with its mapping and the `logs` alias. It first deletes the legacy template named `logs` (`_template/logs`) if an older build stored one.
-- **Existing `logs` index:** the node leaves it as it is. Elasticsearch maps the new `status` and `resultCode` fields on the first write, in the same shape a new cluster gets. The same happens to any field added to `data.Logs` or `data.Event` later, while a new cluster only makes it searchable if `indexer/templates/logs.go` declares it.
+- **Existing `logs` index:** the node leaves it as it is, and also deletes that legacy template if it is still stored. Elasticsearch maps the new `status` and `resultCode` fields on the first write, in the same shape a new cluster gets. The same happens to any field added to `data.Logs` or `data.Event` later, while a new cluster only makes it searchable if `indexer/templates/logs.go` declares it.
 
 String fields are `text` with a `.keyword` subfield on both, so use `.keyword` (for example `events.address.keyword`) for exact matches. `events` is an object, not `nested`. `timestamp` is a plain number of seconds.
 

@@ -9,8 +9,10 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	logger "github.com/klever-io/klever-go-logger"
 	"github.com/klever-io/klever-go/indexer/data"
 	imock "github.com/klever-io/klever-go/indexer/mock"
 	"github.com/klever-io/klever-go/indexer/templates"
@@ -29,6 +31,7 @@ const (
 type logsCluster struct {
 	headStatus   int
 	template     string // the stored index_patterns, none when empty
+	getStatus    int    // refuses to show the template when set
 	deleteStatus int
 	putStatus    int
 	putResponse  string
@@ -48,6 +51,10 @@ func (c *logsCluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case headLogs:
 		w.WriteHeader(c.headStatus)
 	case getTemplate:
+		if c.getStatus != 0 {
+			w.WriteHeader(c.getStatus)
+			return
+		}
 		if c.template == "" {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -83,6 +90,7 @@ func TestCheckAndCreateAliasedIndex(t *testing.T) {
 		ours   = `["logs-*"]`
 		exists = `{"error":{"type":"resource_already_exists_exception"}}`
 		badMap = `{"error":{"type":"mapper_parsing_exception"}}`
+		quoted = `{"error":{"type":"illegal_argument_exception","reason":"not a resource_already_exists_exception"}}`
 	)
 
 	tests := []struct {
@@ -110,6 +118,15 @@ func TestCheckAndCreateAliasedIndex(t *testing.T) {
 			[]string{headLogs, getTemplate, putLogs, putAlias}},
 		{"a create refused for another reason does not touch the alias",
 			logsCluster{headStatus: missing, putStatus: bad, putResponse: badMap},
+			[]string{headLogs, getTemplate, putLogs}},
+		{"a create refused with text that only mentions the type does not touch the alias",
+			logsCluster{headStatus: missing, putStatus: bad, putResponse: quoted},
+			[]string{headLogs, getTemplate, putLogs}},
+		{"a create refused without JSON does not touch the alias",
+			logsCluster{headStatus: missing, putStatus: bad, putResponse: "resource_already_exists_exception"},
+			[]string{headLogs, getTemplate, putLogs}},
+		{"a hidden template does not stop the create",
+			logsCluster{headStatus: missing, getStatus: forbidden, putStatus: ok},
 			[]string{headLogs, getTemplate, putLogs}},
 		{"an unclear existence check writes nothing",
 			logsCluster{headStatus: forbidden}, []string{headLogs}},
@@ -143,6 +160,50 @@ func TestCheckAndCreateAliasedIndex(t *testing.T) {
 
 		require.Error(t, newMappingClient(t, server.URL).CheckAndCreateAliasedIndex(logsIndex, "logs-000001", templates.LogsIndex))
 	})
+}
+
+// warningCounter counts the warnings and errors logged about creating an aliased index.
+type warningCounter struct {
+	count atomic.Int32
+}
+
+func (c *warningCounter) Write(p []byte) (int, error) { return len(p), nil }
+
+func (c *warningCounter) Output(line logger.LogLineHandler) []byte {
+	if line.GetMessage() == "elasticClient.CheckAndCreateAliasedIndex" && line.GetLogLevel() >= int32(logger.LogWarning) {
+		c.count.Add(1)
+	}
+	return nil
+}
+
+func (c *warningCounter) IsInterfaceNil() bool { return c == nil }
+
+// TestCheckAndCreateAliasedIndex_WarnsWhenItMatters is not parallel: the log observer is process-wide.
+func TestCheckAndCreateAliasedIndex_WarnsWhenItMatters(t *testing.T) {
+	tests := map[string]struct {
+		cluster logsCluster
+		want    int32
+	}{
+		"hidden template, existing index": {logsCluster{headStatus: http.StatusOK, getStatus: http.StatusForbidden}, 0},
+		"not logged in, existing index":   {logsCluster{headStatus: http.StatusOK, getStatus: http.StatusUnauthorized}, 0},
+		"hidden template, new index":      {logsCluster{headStatus: http.StatusNotFound, getStatus: http.StatusForbidden, putStatus: http.StatusOK}, 1},
+		"template read fails otherwise":   {logsCluster{headStatus: http.StatusOK, getStatus: http.StatusInternalServerError}, 1},
+		"template cannot be deleted":      {logsCluster{headStatus: http.StatusOK, template: `["logs-*"]`, deleteStatus: http.StatusForbidden}, 1},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			cluster := tt.cluster
+			server := httptest.NewServer(&cluster)
+			defer server.Close()
+
+			warnings := &warningCounter{}
+			require.NoError(t, logger.AddLogObserver(warnings, warnings))
+			defer func() { require.NoError(t, logger.RemoveLogObserver(warnings)) }()
+
+			require.NoError(t, newMappingClient(t, server.URL).CheckAndCreateAliasedIndex(logsIndex, "logs-000001", templates.LogsIndex))
+			require.Equal(t, tt.want, warnings.count.Load())
+		})
+	}
 }
 
 // TestDeclaredIndexes_MapEveryField holds each mapping to the structs it describes, and each
