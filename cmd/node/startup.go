@@ -38,6 +38,7 @@ import (
 	"github.com/klever-io/klever-go/core/statistics"
 	"github.com/klever-io/klever-go/crypto"
 	"github.com/klever-io/klever-go/crypto/signing/mcl"
+	"github.com/klever-io/klever-go/crypto/signing/mldsa44"
 	"github.com/klever-io/klever-go/data/endProcess"
 	"github.com/klever-io/klever-go/data/retriever"
 	"github.com/klever-io/klever-go/data/state"
@@ -130,6 +131,12 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 	docs.SwaggerInfonode.Schemes = []string{"https", "http"}
 
 	log.Info("starting node", "version", version, "pid", os.Getpid())
+
+	err = mldsa44.SelfTest()
+	if err != nil {
+		return err
+	}
+
 	log.Trace("reading configs")
 
 	configurationFileName := ctx.GlobalString(configurationFile.Name)
