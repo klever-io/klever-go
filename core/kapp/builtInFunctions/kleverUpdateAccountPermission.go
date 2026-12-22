@@ -6,7 +6,7 @@ import (
 
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/core/kapp"
-	"github.com/klever-io/klever-go/crypto/signing/keyid"
+	"github.com/klever-io/klever-go/core/kapp/accounts"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/tools/check"
 	"github.com/klever-io/klever-go/vmcommon"
@@ -90,10 +90,7 @@ func (e *kleverUpdateAccountPermission) ProcessBuiltinFunction(vmInput *vmcommon
 	}
 	vmOutput := &vmcommon.VMOutput{GasRemaining: gasRemaining, ReturnCode: vmcommon.Ok}
 
-	err = e.keepStoredKeyAlgorithms(address, contract)
-	if err != nil {
-		return nil, err
-	}
+	e.keepStoredKeyAlgorithms(address, contract)
 
 	//Using Kapps
 	resultCode, err := e.kappController.GetAccountsKApp().UpdatePermission(vmInput.CallerAddr, address, contract)
@@ -113,26 +110,19 @@ func (e *kleverUpdateAccountPermission) ProcessBuiltinFunction(vmInput *vmcommon
 
 // keepStoredKeyAlgorithms gives each listed signer that is a post-quantum key the account stores
 // that key's algorithm, which the arguments can't carry. Without it the key would be listed as
-// ed25519 and the update refused. An ed25519 signer is left as it is.
-func (e *kleverUpdateAccountPermission) keepStoredKeyAlgorithms(address []byte, contract *transaction.UpdateAccountPermissionContract) error {
+// ed25519 and the update refused. An ed25519 signer is left as it is. An account that can't be
+// loaded is left for UpdatePermission to report.
+func (e *kleverUpdateAccountPermission) keepStoredKeyAlgorithms(address []byte, contract *transaction.UpdateAccountPermissionContract) {
 	if !e.forkController.PQSignaturesV1() {
-		return nil
+		return
 	}
 
 	account, err := e.kappController.GetAccountsKApp().GetAccountsCacher().GetExistingUser(address)
 	if err != nil {
-		return err
+		return
 	}
 
-	stored := make(map[string]uint32)
-	for _, permission := range account.GetPermissions() {
-		for _, signer := range permission.GetSigners() {
-			if keyid.Algorithm(signer.GetAlgorithm()) != keyid.Ed25519 {
-				stored[string(signer.GetAddress())] = signer.GetAlgorithm()
-			}
-		}
-	}
-
+	stored := accounts.StoredPermissionKeys(account.GetPermissions())
 	for _, permission := range contract.GetPermissions() {
 		for _, signer := range permission.GetSigners() {
 			if algorithm, ok := stored[string(signer.GetAddress())]; ok {
@@ -140,8 +130,6 @@ func (e *kleverUpdateAccountPermission) keepStoredKeyAlgorithms(address []byte, 
 			}
 		}
 	}
-
-	return nil
 }
 
 // getUpdateAccountPermissionContract convert the arguments to an UpdateAccountPermissionContract

@@ -48,7 +48,8 @@ func contractUpdatesPermissions(
 }
 
 // KLC-3239: a contract allowed to update an account names signers by address only. It keeps a
-// stored ML-DSA-44 key by listing its id, drops it by leaving it out, and can't leave out the Owner.
+// stored ML-DSA-44 key by listing its id, drops it by leaving it out, can't add it
+// back, and can't leave out the Owner.
 func TestPQKeys_AContractKeepsOrDropsAStoredKey(t *testing.T) {
 	nodes, wallets := setupNodes(t)
 	key := newMLDSAKey(t, 1)
@@ -97,6 +98,12 @@ func TestPQKeys_AContractKeepsOrDropsAStoredKey(t *testing.T) {
 	err = contractUpdatesPermissions(t, node, contract, wallet, ownerPermission(1, walletSigner(wallet), contractSigner))
 	require.NoError(t, err)
 	require.Equal(t, []signerView{walletView, contractView}, owner())
+	require.Empty(t, storedPQKey(t, node, wallet.Address, key.id))
+
+	// listed again after the drop: only an ed25519 signer, as a contract can't add a post-quantum key
+	err = contractUpdatesPermissions(t, node, contract, wallet, ownerPermission(1, walletSigner(wallet), byAddress(key.id), contractSigner))
+	require.NoError(t, err)
+	require.Equal(t, []signerView{walletView, {key.id, 1, keyid.Ed25519}, contractView}, owner())
 	require.Empty(t, storedPQKey(t, node, wallet.Address, key.id))
 }
 

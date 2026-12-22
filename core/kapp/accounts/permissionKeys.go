@@ -46,7 +46,7 @@ var (
 // key alone, and drop every key it doesn't list: post-quantum protection would end without the
 // update ever saying so. To drop the keys, an update lists the Owner it wants.
 func (a *accountsKapp) checkOwnerListed(current []*state.Permission, hasOwner bool) error {
-	if hasOwner || !a.forkController.PQSignaturesV1() || len(storedPermissionKeys(current)) == 0 {
+	if hasOwner || !a.forkController.PQSignaturesV1() || len(StoredPermissionKeys(current)) == 0 {
 		return nil
 	}
 	return ErrOwnerPermissionRequired
@@ -95,9 +95,9 @@ func (a *accountsKapp) planUpdatePermissionKeys(acc state.UserAccountHandler, tc
 	return a.planPermissionKeys(acc.GetPermissions(), tc.GetPermissions())
 }
 
-// storedPermissionKeys returns the non-ed25519 key ids the permissions list, with their algorithm.
+// StoredPermissionKeys returns the non-ed25519 key ids the permissions list, with their algorithm.
 // The data trie holds exactly these keys.
-func storedPermissionKeys(permissions []*state.Permission) map[string]keyid.Algorithm {
+func StoredPermissionKeys(permissions []*state.Permission) map[string]keyid.Algorithm {
 	keys := make(map[string]keyid.Algorithm)
 	for _, p := range permissions {
 		for _, signer := range p.GetSigners() {
@@ -116,7 +116,7 @@ func storedPermissionKeys(permissions []*state.Permission) map[string]keyid.Algo
 // the same error, since receipts carry its text.
 func (a *accountsKapp) planPermissionKeys(current []*state.Permission, update []*transaction.AccPermission) (*permissionKeyPlan, error) {
 	plan := &permissionKeyPlan{
-		stored:    storedPermissionKeys(current),
+		stored:    StoredPermissionKeys(current),
 		listed:    make(map[string]keyid.Algorithm),
 		withBytes: make(map[string]bool),
 	}

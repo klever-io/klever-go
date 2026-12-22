@@ -374,17 +374,23 @@ func TestProcessBuiltinFunction_AStoredKeyKeepsItsAlgorithm(t *testing.T) {
 	}
 }
 
-func TestProcessBuiltinFunction_ReportsAnAccountItCantLoad(t *testing.T) {
+// An account that can't be loaded reaches UpdatePermission, which adds the receipt that says so
+func TestProcessBuiltinFunction_LeavesAnAccountItCantLoadToUpdatePermission(t *testing.T) {
 	t.Parallel()
 
-	errLoad := errors.New("load failed")
+	errUpdate := errors.New("reported by UpdatePermission")
 	kuap := createMock()
 	kuap.kappController.(*stub.KAppControllerStub).GetAccountsKAppCalled = func() kapp.AccountsKapp {
-		return &stub.KAppAccountsStub{GetAccountsCacherCalled: func() state.AccountsCacher {
-			return &mock.AccountsCacherStub{
-				GetExistingUserCalled: func([]byte) (state.UserAccountHandler, error) { return nil, errLoad },
-			}
-		}}
+		return &stub.KAppAccountsStub{
+			GetAccountsCacherCalled: func() state.AccountsCacher {
+				return &mock.AccountsCacherStub{
+					GetExistingUserCalled: func([]byte) (state.UserAccountHandler, error) { return nil, errors.New("load failed") },
+				}
+			},
+			UpdatePermissionCalled: func(_, _ []byte, _ *transaction.UpdateAccountPermissionContract) (transaction.Transaction_TXResultCode, error) {
+				return transaction.Transaction_LoadAccountError, errUpdate
+			},
+		}
 	}
 	encoded, err := EncodeAccountPermissionData(nil)
 	require.NoError(t, err)
@@ -392,5 +398,5 @@ func TestProcessBuiltinFunction_ReportsAnAccountItCantLoad(t *testing.T) {
 	_, err = kuap.ProcessBuiltinFunction(&vmcommon.ContractCallInput{
 		VMInput: vmcommon.VMInput{Arguments: [][]byte{makeAddress("target"), encoded}, GasProvided: 200},
 	})
-	require.ErrorIs(t, err, errLoad)
+	require.ErrorIs(t, err, errUpdate)
 }
