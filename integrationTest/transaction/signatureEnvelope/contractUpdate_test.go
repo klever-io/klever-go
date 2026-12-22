@@ -64,16 +64,7 @@ func TestPQKeys_AContractKeepsOrDropsAStoredKey(t *testing.T) {
 	node = nodes[0]
 	require.Equal(t, key.public, storedPQKey(t, node, wallet.Address, key.id))
 
-	owner := func() []signerView {
-		permission, _, err := integrationTest.GetUserAccount(node, wallet.Address).GetPermission(0)
-		require.NoError(t, err)
-		require.Equal(t, "Owner", permission.Type.String())
-		var signers []signerView
-		for _, s := range permission.Signers {
-			signers = append(signers, signerView{s.Address, s.Weight, keyid.Algorithm(s.Algorithm)})
-		}
-		return signers
-	}
+	owner := func() []signerView { return ownerSigners(t, node, wallet) }
 	walletView := signerView{wallet.Address, 1, keyid.Ed25519}
 	keyView := signerView{key.id, 1, keyid.MLDSA44}
 	contractView := signerView{contract, 2, keyid.Ed25519}
@@ -111,4 +102,17 @@ type signerView struct {
 	address   []byte
 	weight    int64
 	algorithm keyid.Algorithm
+}
+
+// ownerSigners reads the signers of the wallet's Owner permission
+func ownerSigners(t *testing.T, node *processorNode.ProcessorNode, wallet *processorNode.NodeAccount) []signerView {
+	t.Helper()
+	permission, _, err := integrationTest.GetUserAccount(node, wallet.Address).GetPermission(0)
+	require.NoError(t, err)
+	require.Equal(t, "Owner", permission.Type.String())
+	var signers []signerView
+	for _, s := range permission.Signers {
+		signers = append(signers, signerView{s.Address, s.Weight, keyid.Algorithm(s.Algorithm)})
+	}
+	return signers
 }
