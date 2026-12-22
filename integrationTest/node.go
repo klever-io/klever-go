@@ -1,6 +1,7 @@
 package integrationTest
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -13,7 +14,32 @@ import (
 
 var PushToProposerPool = make(map[string]*transaction.Transaction)
 
-// ProposeAndSyncOneBlock proposes a block, syncs the block and then increments the slot
+// ConsensusNodes returns the nodes in the consensus order of the slot; the first one is its leader
+func ConsensusNodes(nodes []*processorNode.ProcessorNode, slot uint64) ([]*processorNode.ProcessorNode, []string, error) {
+	return consensusNodesSeenBy(nodes[0], nodes, slot)
+}
+
+func consensusNodesSeenBy(
+	observer *processorNode.ProcessorNode,
+	nodes []*processorNode.ProcessorNode,
+	slot uint64,
+) ([]*processorNode.ProcessorNode, []string, error) {
+	currHdr := observer.Blkc.GetCurrentBlockHeader()
+	if check.IfNil(currHdr) {
+		currHdr = observer.Blkc.GetGenesisHeader()
+	}
+
+	pubKeys, err := observer.NodesCoordinator.GetConsensusValidatorsPublicKeys(currHdr.GetRandSeed(), slot, currHdr.GetEpoch())
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return processorNode.SelectTestNodesForPubKeys(nodes, pubKeys), pubKeys, nil
+}
+
+// ProposeAndSyncOneBlock proposes a block, syncs the block and then increments the slot. When nodes
+// could not sync the block, it returns their errors with the next slot, nonce and nodes, as the
+// proposer did commit it.
 func ProposeAndSyncOneBlock(
 	t *testing.T,
 	nodes []*processorNode.ProcessorNode,
@@ -22,20 +48,10 @@ func ProposeAndSyncOneBlock(
 	nonce uint64,
 ) (uint64, uint64, []*processorNode.ProcessorNode, error) {
 
-	currHdr := nodes[xidProposer].Blkc.GetCurrentBlockHeader()
-	if check.IfNil(currHdr) {
-		currHdr = nodes[xidProposer].Blkc.GetGenesisHeader()
-	}
-
-	prevRandomness := currHdr.GetRandSeed()
-	epoch := currHdr.GetEpoch()
-
-	pubKeys, err := nodes[xidProposer].NodesCoordinator.GetConsensusValidatorsPublicKeys(prevRandomness, slot, epoch)
+	consensusNodes, pubKeys, err := consensusNodesSeenBy(nodes[xidProposer], nodes, slot)
 	if err != nil {
 		return 0, 0, nil, err
 	}
-
-	consensusNodes := processorNode.SelectTestNodesForPubKeys(nodes, pubKeys)
 
 	// push TX to pool if any
 	if len(PushToProposerPool) > 0 {
@@ -56,14 +72,11 @@ func ProposeAndSyncOneBlock(
 	log.Info("Sync proposed block...", "slot", slot, "nonce", nonce)
 
 	err = SyncBlock(consensusNodes, xidProposer, nonce)
-	if err != nil {
-		return 0, 0, nil, err
-	}
 
 	slot = IncrementAndPrintSlot(slot)
 	nonce++
 
-	return slot, nonce, consensusNodes, nil
+	return slot, nonce, consensusNodes, err
 }
 
 // ProposeBlock proposes a block for every shard
@@ -104,7 +117,8 @@ func ProposeBlock(nodes []*processorNode.ProcessorNode, pubKeys []string, xidPro
 	return nil
 }
 
-// SyncBlock synchronizes the proposed block in all the other shard nodes
+// SyncBlock makes every other node process and commit the proposed block, and returns the errors of
+// the nodes that could not
 func SyncBlock(
 	nodes []*processorNode.ProcessorNode,
 	xidProposer int,
@@ -112,6 +126,7 @@ func SyncBlock(
 ) error {
 
 	log.Info("All nodes sync the proposed block...")
+	var errs []error
 	for i, n := range nodes {
 		if i == xidProposer {
 			continue
@@ -119,13 +134,15 @@ func SyncBlock(
 
 		err := n.SyncNode(nonce)
 		if err != nil {
-			log.Warn(fmt.Sprintf("SyncNode (%d) on nonce %d could not be synced. Error: %s", i, nonce, err.Error()))
-
-			continue
+			errs = append(errs, fmt.Errorf("node %d did not sync the block at nonce %d: %w", i, nonce, err))
 		}
 	}
 
 	time.Sleep(StepDelay)
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+
 	log.Info("---------- block synchronized ----------", "nonce", nonce)
 	return nil
 }

@@ -1,0 +1,99 @@
+package signatureEnvelope
+
+import (
+	"testing"
+
+	"github.com/klever-io/klever-go/core/process"
+	"github.com/klever-io/klever-go/data/transaction"
+	"github.com/klever-io/klever-go/integrationTest"
+	"github.com/klever-io/klever-go/integrationTest/processorNode"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+)
+
+// KLC-3245: a validator that finds a refused envelope in a proposed block rejects the block and
+// keeps its state. The transaction hash leaves the signatures out, so the proposer can hold a form
+// of the transaction it runs while the validator holds a refused form of the same transaction.
+func TestEnvelope_AValidatorRejectsABlockWithARefusedEnvelope(t *testing.T) {
+	nodes, wallets := setupNodes(t)
+	l := &lifecycle{t: t, nodes: nodes, chain: newChain(), owner: wallets[0], payee: wallets[1]}
+	key := newMLDSAKey(t, 1)
+
+	// either key alone meets the threshold
+	register, _ := updatePermissionTx(t, l.nodes[0], l.owner, ownerPermission(1, walletSigner(l.owner), key.withProof(1)))
+	l.commit(register)
+
+	tx, _ := l.transfer()
+	mixed := proto.Clone(tx).(*transaction.Transaction)
+	mixed.Signatures = []*transaction.TxSignature{walletEntry(t, l.nodes[0], l.owner, tx)}
+	l.rejectBlock(tx, mixed, process.ErrMixedSignatureFields)
+
+	tx, txHash := l.transfer()
+	surplus := envelopeOnly(proto.Clone(tx).(*transaction.Transaction),
+		walletEntry(t, l.nodes[0], l.owner, tx), key.sign(t, txHash))
+	l.rejectBlock(tx, surplus, process.ErrSurplusSignatures)
+}
+
+// rejectBlock proposes a block with a transaction the validators hold in a refused form, checks
+// that they reject the block with an execution mismatch and an unchanged state, and then that they
+// accept the same block with the form the proposer ran
+func (l *lifecycle) rejectBlock(valid, refused *transaction.Transaction, want error) {
+	t := l.t
+	t.Helper()
+	key := poolKey(t, l.nodes[0], valid)
+	require.Equal(t, key, poolKey(t, l.nodes[0], refused), "both forms are the same transaction")
+	_, verdict, err := l.nodes[0].AdmissionVerdicts(refused)
+	require.NoError(t, err)
+	require.ErrorIs(t, verdict, want)
+
+	l.nodes, _, err = integrationTest.ConsensusNodes(l.nodes, l.chain.slot)
+	require.NoError(t, err)
+	proposer, validators := l.nodes[0], l.nodes[1:]
+	require.NotEmpty(t, validators)
+	addToEveryPool(t, l.nodes[:1], valid)
+	addToEveryPool(t, validators, refused)
+	before := make([]nodeState, len(validators))
+	for i, n := range validators {
+		before[i] = l.stateOf(n)
+	}
+
+	blockNonce := l.chain.nonce
+	l.chain.slot, l.chain.nonce, l.nodes, err = integrationTest.ProposeAndSyncOneBlock(t, l.nodes, 0, l.chain.slot, blockNonce)
+	require.ErrorIs(t, err, process.ErrBlockExecutionNotMatchingHeader)
+	require.ErrorIs(t, err, process.ErrInvalidTXFees)
+	require.Equal(t, [][]byte{key}, proposer.Blkc.GetCurrentBlockHeader().GetTxHashes(), "the block carries the transaction")
+	for i, n := range validators {
+		require.Equal(t, before[i], l.stateOf(n), "a rejected block changed the state")
+	}
+
+	l.settled++
+	for _, n := range validators {
+		n.DataPool.Transactions().RemoveData(key, "0")
+		addToEveryPool(t, []*processorNode.ProcessorNode{n}, valid)
+		require.NoError(t, n.SyncNode(blockNonce), "only the refused envelope kept the block out")
+		require.Equal(t, l.stateOf(proposer), l.stateOf(n))
+		require.Equal(t, l.settled, nonce(n, l.owner))
+	}
+}
+
+// nodeState is what a node committed: its head, its tries and the lifecycle accounts
+type nodeState struct {
+	head                   []byte
+	accounts, kapps, peers []byte
+	ownerNonce             uint64
+	ownerBalance, received int64
+}
+
+func (l *lifecycle) stateOf(n *processorNode.ProcessorNode) nodeState {
+	l.t.Helper()
+	accounts, err := n.AccountsAdapter.RootHash()
+	require.NoError(l.t, err)
+	kapps, err := n.KappsAdapter.RootHash()
+	require.NoError(l.t, err)
+	peers, err := n.PeersAdapter.RootHash()
+	require.NoError(l.t, err)
+	return nodeState{
+		head: n.Blkc.GetCurrentBlockHeaderHash(), accounts: accounts, kapps: kapps, peers: peers,
+		ownerNonce: nonce(n, l.owner), ownerBalance: balance(n, l.owner), received: balance(n, l.payee),
+	}
+}
