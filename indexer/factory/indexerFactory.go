@@ -38,6 +38,7 @@ type ArgsIndexerFactory struct {
 	KappsDB                  state.AccountsAdapter
 	KAppController           kapp.KAppController
 	IsInImportDBMode         bool
+	StatusHandler            core.AppStatusHandler
 }
 
 // NewIndexer will create a new instance of Indexer
@@ -56,7 +57,7 @@ func NewIndexer(args *ArgsIndexerFactory) (process.Indexer, error) {
 		return nil, err
 	}
 
-	dispatcher, err := indexer.NewDataDispatcher(args.IndexerCacheSize)
+	dispatcher, err := indexer.NewDataDispatcher(args.IndexerCacheSize, args.StatusHandler)
 	if err != nil {
 		return nil, err
 	}
@@ -128,6 +129,9 @@ func createElasticProcessor(args *ArgsIndexerFactory) (indexer.ElasticProcessor,
 func checkDataIndexerParams(arguments *ArgsIndexerFactory) error {
 	if arguments.IndexerCacheSize < 0 {
 		return indexer.ErrNegativeCacheSize
+	}
+	if check.IfNil(arguments.StatusHandler) {
+		return common.ErrNilStatusHandler
 	}
 	if check.IfNil(arguments.AddressPubkeyConverter) {
 		return fmt.Errorf("%w when setting AddressPubkeyConverter in indexer", indexer.ErrNilPubkeyConverter)

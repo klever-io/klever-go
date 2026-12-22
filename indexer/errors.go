@@ -11,6 +11,21 @@ var ErrorCouldNotCloseBody = "could not close body"
 // ErrBackOff signals that an error was received from the server
 var ErrBackOff = errors.New("back off something is not working well")
 
+// ErrDocumentRejected is returned when Elasticsearch refuses a document because of its content,
+// so sending it again fails until the cause is fixed in Elasticsearch
+type ErrDocumentRejected struct {
+	Index  string
+	ID     string
+	Reason string
+	// Details describes every failed document of the request
+	Details string
+}
+
+// Error returns the details of every failed document
+func (e *ErrDocumentRejected) Error() string {
+	return e.Details
+}
+
 // ErrNoElasticUrlProvided -
 var ErrNoElasticUrlProvided = errors.New("no elastic url provided")
 

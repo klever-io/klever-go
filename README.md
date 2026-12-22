@@ -316,6 +316,8 @@ Quick start:
 
 **Hardening a node's REST API**: See [docs/node-api-hardening.md](docs/node-api-hardening.md)
 
+**Running a node that indexes to Elasticsearch**: See [docs/elasticsearch-indexer.md](docs/elasticsearch-indexer.md)
+
 For security audit information, contact: security@klever.io
 
 ## Support

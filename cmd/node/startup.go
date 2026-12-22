@@ -746,6 +746,7 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		stateComponents.KAppController,
 		int(genesisNodesConfig.KlvDenomination),
 		importDBConfigs.IsImportDBMode,
+		coreComponents.StatusHandler,
 	)
 	if err != nil {
 		return err
@@ -1405,6 +1406,7 @@ func createElasticIndexer(
 	kAppController kapp.KAppController,
 	denomination int,
 	isInImportDBMode bool,
+	statusHandler core.AppStatusHandler,
 ) (process.Indexer, error) {
 
 	indexerFactoryArgs := &indexerFactory.ArgsIndexerFactory{
@@ -1426,6 +1428,7 @@ func createElasticIndexer(
 		Denomination:             denomination,
 		UseKibana:                elasticSearchConfig.UseKibana,
 		IsInImportDBMode:         isInImportDBMode,
+		StatusHandler:            statusHandler,
 	}
 
 	return indexerFactory.NewIndexer(indexerFactoryArgs)

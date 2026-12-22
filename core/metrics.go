@@ -348,3 +348,12 @@ const MetricSCWarmupCompileTimeMs = "klv_sc_warmup_compile_time_ms_total"
 
 // MetricWSSubscribedAddresses is the number of (address, connection) pairs /subscribe watches node-wide, against webSocketMaxTotalAddresses
 const MetricWSSubscribedAddresses = "klv_ws_subscribed_addresses"
+
+// MetricIndexerStalled is 1 while Elasticsearch refuses a document the indexer keeps retrying, 0 otherwise
+const MetricIndexerStalled = "klv_indexer_stalled"
+
+// MetricIndexerQueueLength is the number of blocks and events waiting to be indexed
+const MetricIndexerQueueLength = "klv_indexer_queue_length"
+
+// MetricIndexerQueueCapacity is the queue length at which handing over the next block blocks its commit (indexerCacheSize)
+const MetricIndexerQueueCapacity = "klv_indexer_queue_capacity"

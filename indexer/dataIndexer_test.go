@@ -19,6 +19,7 @@ import (
 	idata "github.com/klever-io/klever-go/indexer/data"
 	imock "github.com/klever-io/klever-go/indexer/mock"
 	"github.com/klever-io/klever-go/indexer/workItems"
+	"github.com/klever-io/klever-go/statusHandler"
 	"github.com/klever-io/klever-go/tools"
 	"github.com/klever-io/klever-go/tools/check"
 	"github.com/klever-io/klever-go/tools/marshal"
@@ -198,7 +199,7 @@ func TestDataIndexer(t *testing.T) {
 func testCreateIndexer(t *testing.T) {
 	indexTemplates, indexPolicies := getIndexTemplateAndPolicies()
 
-	dispatcher, _ := NewDataDispatcher(100)
+	dispatcher, _ := NewDataDispatcher(100, statusHandler.NewNilStatusHandler())
 	dbClient, _ := NewElasticClient(elasticsearch.Config{
 		Addresses: []string{"http://localhost:9200"},
 		Username:  "",

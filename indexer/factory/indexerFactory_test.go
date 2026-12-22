@@ -10,6 +10,7 @@ import (
 	"github.com/klever-io/klever-go/common"
 	"github.com/klever-io/klever-go/common/mock"
 	indexer "github.com/klever-io/klever-go/indexer"
+	"github.com/klever-io/klever-go/statusHandler"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,6 +34,7 @@ func createMockIndexerFactoryArgs() *ArgsIndexerFactory {
 		KappsDB:                  &mock.KappsDBMock{},
 		KAppController:           &mock.KappsControllerMock{},
 		IsInImportDBMode:         false,
+		StatusHandler:            statusHandler.NewNilStatusHandler(),
 	}
 }
 
@@ -50,6 +52,15 @@ func TestNewIndexerFactory(t *testing.T) {
 				return args
 			},
 			exError: indexer.ErrNegativeCacheSize,
+		},
+		{
+			name: "NilStatusHandler",
+			argsFunc: func() *ArgsIndexerFactory {
+				args := createMockIndexerFactoryArgs()
+				args.StatusHandler = nil
+				return args
+			},
+			exError: common.ErrNilStatusHandler,
 		},
 		{
 			name: "NilAddressPubkeyConverter",
