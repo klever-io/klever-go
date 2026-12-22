@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/klever-io/klever-go/common/mock"
-	"github.com/klever-io/klever-go/core/process"
 	ptx "github.com/klever-io/klever-go/core/process/transaction"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/indexer/data"
@@ -721,9 +720,23 @@ func Test_receiptToMap(t *testing.T) {
 			{"address":"","weight":3,"algorithm":1,"algorithmName":"MLDSA44","keyId":"`+hex.EncodeToString(keyID)+`"}]`, string(encoded))
 	})
 
-	t.Run("SignedBy with an invalid signer", func(t *testing.T) {
-		_, err := cp.receiptToMap([][]byte{{byte(ptx.SignedBy), 14}, createAddress("signer")})
-		require.ErrorIs(t, err, process.ErrInvalidSignedBy)
+	t.Run("a SignedBy that can't be read keeps its last pair and lists no signers", func(t *testing.T) {
+		for name, signedBy := range map[string][][]byte{
+			"a weight that is no number": {createAddress("first"), []byte("1"), createAddress("second"), []byte("x")},
+			"an item left over":          {createAddress("first"), []byte("1"), createAddress("second"), []byte("x"), createAddress("third")},
+		} {
+			result, err := cp.receiptToMap(append([][]byte{{byte(ptx.SignedBy), 14}}, signedBy...))
+			require.NoError(t, err, name)
+			require.Equal(t, ptx.SignedBy, result["type"], name)
+			require.Equal(t, "klv1second", result["signer"], name)
+			require.Equal(t, "x", result["weight"], name)
+			require.NotContains(t, result, "signers", name)
+		}
+
+		result, err := cp.receiptToMap([][]byte{{byte(ptx.SignedBy), 14}, createAddress("signer")})
+		require.NoError(t, err)
+		require.NotContains(t, result, "signer", "one item is no pair")
+		require.NotContains(t, result, "signers")
 	})
 
 	t.Run("Claim", func(t *testing.T) {

@@ -272,7 +272,7 @@ func (cm *commonProcessor) receiptToMap(data [][]byte) (map[string]interface{}, 
 		}
 		m["marketplaceId"] = hex.EncodeToString(data[1])
 	case ptx.SignedBy:
-		return addReceiptSigners(cm.addressPubkeyConverter, m, data[1:])
+		addReceiptSigners(cm.addressPubkeyConverter, m, data[1:])
 	case ptx.Claim:
 		if len(data) < 7 {
 			return nil, fmt.Errorf("%w: (%d/%d)", ErrInvalidDataMapLen, len(data), 7)

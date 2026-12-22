@@ -60,6 +60,10 @@ func TestParseSignedBy(t *testing.T) {
 		"a weight that is no number":  {first, []byte("x")},
 		"an algorithm that is none":   {first, []byte("1"), []byte("x")},
 		"an item after the algorithm": {first, []byte("1"), []byte("1"), []byte("1")},
+		"a signed weight":             {first, []byte("+1")},
+		"a padded weight":             {first, []byte("01")},
+		"a padded algorithm":          {first, []byte("1"), []byte("01")},
+		"an explicit ed25519":         {first, []byte("1"), []byte("0")},
 	}
 	for name, data := range invalid {
 		t.Run(name, func(t *testing.T) {

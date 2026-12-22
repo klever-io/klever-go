@@ -33,7 +33,8 @@ func appendSignedBy(signedBy [][]byte, signer *state.Key) [][]byte {
 }
 
 // ParseSignedBy reads the signers appendSignedBy wrote. An item of an address's size starts the
-// next signer; an algorithm id is always shorter.
+// next signer; an algorithm id is always shorter. Only the exact form appendSignedBy writes is read:
+// a number spelled another way, such as "+1" or "01", or an explicit ed25519 algorithm, is an error.
 func ParseSignedBy(signedBy [][]byte) ([]SignedBySigner, error) {
 	signers := make([]SignedBySigner, 0, len(signedBy)/2)
 	for i := 0; i < len(signedBy); {
@@ -46,6 +47,9 @@ func ParseSignedBy(signedBy [][]byte) ([]SignedBySigner, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%w: weight: %w", ErrInvalidSignedBy, err)
 		}
+		if strconv.FormatInt(weight, 10) != string(signedBy[i+1]) {
+			return nil, fmt.Errorf("%w: weight %q", ErrInvalidSignedBy, signedBy[i+1])
+		}
 		signer.Weight = weight
 		i += 2
 
@@ -53,6 +57,9 @@ func ParseSignedBy(signedBy [][]byte) ([]SignedBySigner, error) {
 			algorithm, err := strconv.ParseUint(string(signedBy[i]), 10, 32)
 			if err != nil {
 				return nil, fmt.Errorf("%w: algorithm: %w", ErrInvalidSignedBy, err)
+			}
+			if algorithm == uint64(keyid.Ed25519) || strconv.FormatUint(algorithm, 10) != string(signedBy[i]) {
+				return nil, fmt.Errorf("%w: algorithm %q", ErrInvalidSignedBy, signedBy[i])
 			}
 			signer.Algorithm = uint32(algorithm)
 			i++

@@ -234,7 +234,7 @@ func (ec *elasticClient) CheckAndUpdateMapping(index string, properties template
 	for _, name := range missing {
 		subset[name] = all[name]
 	}
-	body := templates.Object{"properties": subset}
+	body := templates.Object{"properties": templates.PropertiesBody(subset)}
 
 	res, err := ec.es.Indices.PutMapping([]string{index}, body.ToBuffer())
 	if err != nil {

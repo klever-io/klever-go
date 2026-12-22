@@ -439,7 +439,8 @@ func TestBackfill_DryRunWritesNothingAndReportsTheMapping(t *testing.T) {
 	require.Equal(t, 0, cluster.countPath("/transactions-000001/_mapping"), "a dry run must not touch the mapping either")
 	require.Contains(t, out.String(), "mapping: contract.parameter.permissions.signers.algorithm, "+
 		"contract.parameter.permissions.signers.algorithmName, contract.parameter.permissions.signers.keyId, "+
-		"contract.parameter.permissions.signers.publicKey, scAddresses, signatures.address, "+
+		"contract.parameter.permissions.signers.publicKey, receipts.signers.address, receipts.signers.algorithm, "+
+		"receipts.signers.algorithmName, receipts.signers.keyId, scAddresses, signatures.address, "+
 		"signatures.algorithm, signatures.algorithmName, signatures.keyId, signatures.publicKey, signatures.signature "+
 		"not mapped on transactions-000001 yet; a real run maps them before writing")
 	require.Contains(t, out.String(), "with contracts: 1 (dry run, nothing written)")
