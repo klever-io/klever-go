@@ -114,6 +114,13 @@ func FuzzVerifyPermissionEnvelope(f *testing.F) {
 
 		wantSignedBy, wantWeight := referenceSigners(permission, entries)
 		require.Equal(t, wantSignedBy, signedBy, "the receipt's signers, in the envelope's order")
+		parsed, err := process.ParseSignedBy(signedBy)
+		require.NoError(t, err)
+		require.Len(t, parsed, len(entries))
+		for i, signer := range parsed {
+			require.Equal(t, entries[i].key.id, signer.Address)
+			require.Equal(t, uint32(entries[i].key.algorithm), signer.Algorithm) // #nosec G115
+		}
 		require.Equal(t, wantWeight, weight)
 
 		pqEntries := 0
@@ -316,14 +323,17 @@ func referenceWeights(permission *state.Permission, entries []fuzzEntry) ([]int6
 	return weights, true
 }
 
-// referenceSigners is what the verifier reports for an accepted envelope: each entry's key id and
-// weight, in order, and the total weight
+// referenceSigners is what the verifier reports for an accepted envelope: each entry's key id, weight
+// and, unless it is ed25519, algorithm, in order, and the total weight
 func referenceSigners(permission *state.Permission, entries []fuzzEntry) ([][]byte, int64) {
 	var signedBy [][]byte
 	var total int64
 	for _, entry := range entries {
 		weight := listedSigner(permission, entry.key).Weight
 		signedBy = append(signedBy, entry.key.id, []byte(strconv.FormatInt(weight, 10)))
+		if entry.key.algorithm != transaction.SignatureAlgorithm_SigEd25519 {
+			signedBy = append(signedBy, []byte(strconv.FormatUint(uint64(entry.key.algorithm), 10)))
+		}
 		total += weight
 	}
 	return signedBy, total

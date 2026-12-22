@@ -33,7 +33,7 @@ const (
 	Buy
 	Claim
 	Withdraw
-	SignedBy
+	SignedBy // one entry per signer; process.ParseSignedBy reads them
 	UpdateMetadata
 	Deposit
 	UpdateKDAPool

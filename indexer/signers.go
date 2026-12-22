@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/klever-io/klever-go/core"
+	"github.com/klever-io/klever-go/core/process"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/indexer/data"
 )
@@ -52,6 +53,21 @@ func permissionSigner(converter core.PubkeyConverter, signer *transaction.AccKey
 		shown.PublicKey = hex.EncodeToString(signer.GetPublicKey())
 	}
 	return shown
+}
+
+// receiptSigners shows every signer of a SignedBy receipt, each named as a permission signer is
+// (KLC-3237). The receipt carries the algorithms itself, so it needs no fork gate.
+func receiptSigners(converter core.PubkeyConverter, signedBy [][]byte) ([]data.ReceiptSigner, error) {
+	signers, err := process.ParseSignedBy(signedBy)
+	if err != nil {
+		return nil, err
+	}
+	shown := make([]data.ReceiptSigner, 0, len(signers))
+	for _, signer := range signers {
+		address, algorithm := signerIdentity(converter, signer.Address, signer.Algorithm)
+		shown = append(shown, data.ReceiptSigner{Address: address, Weight: signer.Weight, SignerAlgorithm: algorithm})
+	}
+	return shown, nil
 }
 
 // TransactionSignatures shows both signature fields of a transaction as sent: the legacy one

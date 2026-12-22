@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/klever-io/klever-go/common/mock"
+	"github.com/klever-io/klever-go/core/process"
 	ptx "github.com/klever-io/klever-go/core/process/transaction"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/indexer/data"
@@ -692,6 +693,37 @@ func Test_receiptToMap(t *testing.T) {
 		require.Equal(t, ptx.SignedBy, result["type"])
 		require.Equal(t, "klv1signer", result["signer"])
 		require.Equal(t, "50", result["weight"])
+		require.Len(t, result["signers"], 1)
+	})
+
+	t.Run("SignedBy lists every signer, a post-quantum one by its key id", func(t *testing.T) {
+		keyID := bytes.Repeat([]byte{0xab}, 32)
+		mldsa := &data.SignerAlgorithm{Algorithm: 1, AlgorithmName: "MLDSA44", KeyID: hex.EncodeToString(keyID)}
+
+		result, err := cp.receiptToMap([][]byte{
+			{byte(ptx.SignedBy), 14},
+			createAddress("first"), []byte("1"),
+			createAddress("second"), []byte("2"),
+			keyID, []byte("3"), []byte("1"),
+		})
+		require.NoError(t, err)
+		require.Equal(t, []data.ReceiptSigner{
+			{Address: "klv1first", Weight: 1},
+			{Address: "klv1second", Weight: 2},
+			{Weight: 3, SignerAlgorithm: mldsa},
+		}, result["signers"])
+		require.Equal(t, "", result["signer"], "a key id names no account")
+		require.Equal(t, "3", result["weight"])
+
+		encoded, err := json.Marshal(result["signers"])
+		require.NoError(t, err)
+		require.JSONEq(t, `[{"address":"klv1first","weight":1},{"address":"klv1second","weight":2},
+			{"address":"","weight":3,"algorithm":1,"algorithmName":"MLDSA44","keyId":"`+hex.EncodeToString(keyID)+`"}]`, string(encoded))
+	})
+
+	t.Run("SignedBy with an invalid signer", func(t *testing.T) {
+		_, err := cp.receiptToMap([][]byte{{byte(ptx.SignedBy), 14}, createAddress("signer")})
+		require.ErrorIs(t, err, process.ErrInvalidSignedBy)
 	})
 
 	t.Run("Claim", func(t *testing.T) {
