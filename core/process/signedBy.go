@@ -41,30 +41,43 @@ func ParseSignedBy(signedBy [][]byte) ([]SignedBySigner, error) {
 		if len(signedBy[i]) != keyid.Size || i+1 == len(signedBy) {
 			return nil, fmt.Errorf("%w: item %d", ErrInvalidSignedBy, i)
 		}
-		signer := SignedBySigner{Address: signedBy[i], Algorithm: uint32(keyid.Ed25519)}
-
-		weight, err := strconv.ParseInt(string(signedBy[i+1]), 10, 64)
+		weight, err := parseSignedByWeight(signedBy[i+1])
 		if err != nil {
-			return nil, fmt.Errorf("%w: weight: %w", ErrInvalidSignedBy, err)
+			return nil, err
 		}
-		if strconv.FormatInt(weight, 10) != string(signedBy[i+1]) {
-			return nil, fmt.Errorf("%w: weight %q", ErrInvalidSignedBy, signedBy[i+1])
-		}
-		signer.Weight = weight
+		signer := SignedBySigner{Address: signedBy[i], Weight: weight, Algorithm: uint32(keyid.Ed25519)}
 		i += 2
 
 		if i < len(signedBy) && len(signedBy[i]) != keyid.Size {
-			algorithm, err := strconv.ParseUint(string(signedBy[i]), 10, 32)
+			signer.Algorithm, err = parseSignedByAlgorithm(signedBy[i])
 			if err != nil {
-				return nil, fmt.Errorf("%w: algorithm: %w", ErrInvalidSignedBy, err)
+				return nil, err
 			}
-			if algorithm == uint64(keyid.Ed25519) || strconv.FormatUint(algorithm, 10) != string(signedBy[i]) {
-				return nil, fmt.Errorf("%w: algorithm %q", ErrInvalidSignedBy, signedBy[i])
-			}
-			signer.Algorithm = uint32(algorithm)
 			i++
 		}
 		signers = append(signers, signer)
 	}
 	return signers, nil
+}
+
+func parseSignedByWeight(item []byte) (int64, error) {
+	weight, err := strconv.ParseInt(string(item), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%w: weight: %w", ErrInvalidSignedBy, err)
+	}
+	if strconv.FormatInt(weight, 10) != string(item) {
+		return 0, fmt.Errorf("%w: weight %q", ErrInvalidSignedBy, item)
+	}
+	return weight, nil
+}
+
+func parseSignedByAlgorithm(item []byte) (uint32, error) {
+	algorithm, err := strconv.ParseUint(string(item), 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("%w: algorithm: %w", ErrInvalidSignedBy, err)
+	}
+	if algorithm == uint64(keyid.Ed25519) || strconv.FormatUint(algorithm, 10) != string(item) {
+		return 0, fmt.Errorf("%w: algorithm %q", ErrInvalidSignedBy, item)
+	}
+	return uint32(algorithm), nil
 }
