@@ -6,6 +6,7 @@ import (
 
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/core/kapp"
+	"github.com/klever-io/klever-go/crypto/signing/keyid"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/tools/check"
 	"github.com/klever-io/klever-go/vmcommon"
@@ -21,7 +22,7 @@ type kleverUpdateAccountPermission struct {
 	forkController core.ForkController
 }
 
-// NewKleverUpdateAccountPermissionFunc returns the create asset built-in function component
+// NewKleverUpdateAccountPermissionFunc returns the update account permission built-in function component
 func NewKleverUpdateAccountPermissionFunc(
 	funcGasCost uint64,
 	marshaller vmcommon.Marshalizer,
@@ -57,7 +58,16 @@ func (e *kleverUpdateAccountPermission) SetNewGasConfig(gasCost *vmcommon.GasCos
 	e.mutExecution.Unlock()
 }
 
-// ProcessBuiltinFunction resolves KDA transfer function calls
+// ProcessBuiltinFunction replaces an account's permissions with the ones a contract lists: the
+// caller must be the account itself or one of its ed25519 signers that alone may update them.
+//
+// A signer is an address and a weight, with no algorithm. From PQSignaturesV1, on an account that
+// stores post-quantum keys (KLC-3239):
+//   - listing a stored key's id keeps the key and its algorithm;
+//   - leaving a stored key out of every permission drops it;
+//   - an update that lists no Owner is refused and changes nothing;
+//   - a contract can't add a post-quantum key: an id the account doesn't store becomes an ed25519
+//     signer, so a dropped key comes back only through a transaction that carries its bytes.
 func (e *kleverUpdateAccountPermission) ProcessBuiltinFunction(vmInput *vmcommon.ContractCallInput) (*vmcommon.VMOutput, error) {
 	e.mutExecution.RLock()
 	defer e.mutExecution.RUnlock()
@@ -80,6 +90,11 @@ func (e *kleverUpdateAccountPermission) ProcessBuiltinFunction(vmInput *vmcommon
 	}
 	vmOutput := &vmcommon.VMOutput{GasRemaining: gasRemaining, ReturnCode: vmcommon.Ok}
 
+	err = e.keepStoredKeyAlgorithms(address, contract)
+	if err != nil {
+		return nil, err
+	}
+
 	//Using Kapps
 	resultCode, err := e.kappController.GetAccountsKApp().UpdatePermission(vmInput.CallerAddr, address, contract)
 	if err != nil {
@@ -94,6 +109,39 @@ func (e *kleverUpdateAccountPermission) ProcessBuiltinFunction(vmInput *vmcommon
 	}
 
 	return vmOutput, nil
+}
+
+// keepStoredKeyAlgorithms gives each listed signer that is a post-quantum key the account stores
+// that key's algorithm, which the arguments can't carry. Without it the key would be listed as
+// ed25519 and the update refused. An ed25519 signer is left as it is.
+func (e *kleverUpdateAccountPermission) keepStoredKeyAlgorithms(address []byte, contract *transaction.UpdateAccountPermissionContract) error {
+	if !e.forkController.PQSignaturesV1() {
+		return nil
+	}
+
+	account, err := e.kappController.GetAccountsKApp().GetAccountsCacher().GetExistingUser(address)
+	if err != nil {
+		return err
+	}
+
+	stored := make(map[string]uint32)
+	for _, permission := range account.GetPermissions() {
+		for _, signer := range permission.GetSigners() {
+			if keyid.Algorithm(signer.GetAlgorithm()) != keyid.Ed25519 {
+				stored[string(signer.GetAddress())] = signer.GetAlgorithm()
+			}
+		}
+	}
+
+	for _, permission := range contract.GetPermissions() {
+		for _, signer := range permission.GetSigners() {
+			if algorithm, ok := stored[string(signer.GetAddress())]; ok {
+				signer.Algorithm = transaction.SignatureAlgorithm(algorithm) // #nosec G115 a registered algorithm id
+			}
+		}
+	}
+
+	return nil
 }
 
 // getUpdateAccountPermissionContract convert the arguments to an UpdateAccountPermissionContract
