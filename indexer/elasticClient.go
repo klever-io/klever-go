@@ -218,9 +218,14 @@ func (ec *elasticClient) deleteLegacyTemplate(alias string) error {
 
 	defer closeResponseBody(deleted, caller)
 
-	if deleted.IsError() && deleted.StatusCode != http.StatusNotFound {
+	if deleted.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	if deleted.IsError() {
 		return fmt.Errorf("delete template: %s", deleted.String())
 	}
+
+	log.Warn(caller, "deleted template", alias, "index patterns", strings.Join(patterns, ","))
 
 	return nil
 }
