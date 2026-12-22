@@ -10,7 +10,7 @@
 //
 // A node must not run with GOFIPS140 set to a frozen module version that predates ML-DSA (such
 // as v1.0.0): crypto/mldsa then refuses every key, and the node would reject every ML-DSA
-// signature its peers accept.
+// signature its peers accept. SelfTest detects this, and the node runs it before it starts.
 package mldsa44
 
 import (

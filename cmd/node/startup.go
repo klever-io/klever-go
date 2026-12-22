@@ -38,6 +38,7 @@ import (
 	"github.com/klever-io/klever-go/core/statistics"
 	"github.com/klever-io/klever-go/crypto"
 	"github.com/klever-io/klever-go/crypto/signing/mcl"
+	"github.com/klever-io/klever-go/crypto/signing/mldsa44"
 	"github.com/klever-io/klever-go/data/endProcess"
 	"github.com/klever-io/klever-go/data/retriever"
 	"github.com/klever-io/klever-go/data/state"
@@ -64,6 +65,21 @@ import (
 	"github.com/urfave/cli"
 )
 
+// openLogAndSelfTest opens the log file, if there is one, then checks that this binary can verify
+// ML-DSA-44 signatures, so the log file has the reason when the node refuses to start
+func openLogAndSelfTest(workingDir string, withLogFile bool) (tools.FileLoggingHandler, error) {
+	var fileLogging tools.FileLoggingHandler
+	var err error
+	if withLogFile {
+		fileLogging, err = logging.NewFileLogging(workingDir, defaultLogsPath, logFilePrefix)
+		if err != nil {
+			return nil, fmt.Errorf("%w creating a log file", err)
+		}
+	}
+
+	return fileLogging, mldsa44.SelfTest()
+}
+
 func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 	log.Trace("startNode called")
 	chanStopNodeProcess := make(chan endProcess.ArgEndProcess, 1)
@@ -88,13 +104,9 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 	}
 	bugsnag.Configure(bugsnagConfig)
 
-	var fileLogging tools.FileLoggingHandler
-	var err error
-	if withLogFile {
-		fileLogging, err = logging.NewFileLogging(workingDir, defaultLogsPath, logFilePrefix)
-		if err != nil {
-			return fmt.Errorf("%w creating a log file", err)
-		}
+	fileLogging, err := openLogAndSelfTest(workingDir, withLogFile)
+	if err != nil {
+		return err
 	}
 
 	err = logger.SetDisplayByteSlice(logger.ToHex)

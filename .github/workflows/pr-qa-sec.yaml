@@ -68,6 +68,23 @@ jobs:
             echo 1 > test-exit-integration.txt
           fi
 
+      # KLC-3238: a node built with no ML-DSA must refuse to start and leave the reason in its log
+      # file. It runs in an empty directory, so without the check it stops on its missing config.
+      - name: Check that a GOFIPS140=v1.0.0 node refuses to start
+        if: matrix.shard == 'rest'
+        run: |
+          dir=$(mktemp -d)
+          GOFIPS140=v1.0.0 go build -o "$dir/node" ./cmd/node || echo "::error::the node did not build"
+          (cd "$dir" && timeout 60 ./node --log-save) || true
+          if ! grep -rqF "Go Cryptographic Module v1.0.0 has no ML-DSA" "$dir/logs"; then
+            echo "::error::a GOFIPS140=v1.0.0 node did not log that it can't verify ML-DSA-44"
+            echo 1 > test-exit-rest.txt
+          fi
+          if grep -rqF "starting node" "$dir/logs"; then
+            echo "::error::a GOFIPS140=v1.0.0 node started although it can't verify ML-DSA-44"
+            echo 1 > test-exit-rest.txt
+          fi
+
       - name: Upload shard results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
