@@ -16,6 +16,7 @@ import (
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/core/process/kda/kdautils"
 	"github.com/klever-io/klever-go/crypto/signing/keyid"
+	"github.com/klever-io/klever-go/crypto/signing/pqsig"
 	"github.com/klever-io/klever-go/kapps"
 	"github.com/klever-io/klever-go/network/api/models"
 	proto "google.golang.org/protobuf/proto"
@@ -1330,7 +1331,8 @@ func (t *Transaction) addConfigMarketplace(txArgs TXArgs) error {
 
 // permissionSigner builds a signer of a permission update. A signer that is not ed25519 is refused
 // before PQSignaturesV1: the chain would ignore its algorithm and store its key id as an ed25519
-// signer, which the key can't sign for.
+// signer, which the key can't sign for. What the chain would refuse anyway is refused here, before a
+// fee is spent on it: an algorithm it doesn't verify, or a public key that isn't the key id's.
 func permissionSigner(nodeHelper NodeHelper, s models.SignerTXRequest) (*AccKey, error) {
 	algorithm := SignatureAlgorithm(s.Algorithm)
 	if algorithm == SignatureAlgorithm_SigEd25519 {
@@ -1344,7 +1346,8 @@ func permissionSigner(nodeHelper NodeHelper, s models.SignerTXRequest) (*AccKey,
 		return &AccKey{Address: addr, Weight: s.Weight}, nil
 	}
 
-	if _, exist := SignatureAlgorithm_name[s.Algorithm]; !exist {
+	keyAlgorithm := keyid.Algorithm(uint32(s.Algorithm)) //nolint:gosec // G115: a negative id wraps to an unknown one, refused
+	if !pqsig.Supported(keyAlgorithm) {
 		return nil, errors.New("invalid signer algorithm")
 	}
 	if !nodeHelper.GetForkController().PQSignaturesV1() {
@@ -1357,9 +1360,9 @@ func permissionSigner(nodeHelper NodeHelper, s models.SignerTXRequest) (*AccKey,
 	if err != nil || len(keyID) != keyid.Size {
 		return nil, errors.New("invalid signer key id")
 	}
-	publicKey, err := hex.DecodeString(s.PublicKey)
+	publicKey, err := signerPublicKey(keyAlgorithm, keyID, s.PublicKey)
 	if err != nil {
-		return nil, errors.New("error decoding signer public key")
+		return nil, err
 	}
 	proof, err := hex.DecodeString(s.Proof)
 	if err != nil {
@@ -1367,6 +1370,22 @@ func permissionSigner(nodeHelper NodeHelper, s models.SignerTXRequest) (*AccKey,
 	}
 
 	return &AccKey{Address: keyID, Weight: s.Weight, Algorithm: algorithm, PublicKey: publicKey, Proof: proof}, nil
+}
+
+// signerPublicKey decodes a signer's public key and checks it is the key id's. A stored key has none.
+func signerPublicKey(algorithm keyid.Algorithm, keyID []byte, encoded string) ([]byte, error) {
+	publicKey, err := hex.DecodeString(encoded)
+	if err != nil {
+		return nil, errors.New("error decoding signer public key")
+	}
+	if len(publicKey) == 0 {
+		return publicKey, nil
+	}
+	id, err := keyid.KeyID(algorithm, publicKey)
+	if err != nil || !bytes.Equal(id, keyID) {
+		return nil, errors.New("signer key id is not its public key's")
+	}
+	return publicKey, nil
 }
 
 func (t *Transaction) updateAccountPermission(txArgs TXArgs) error {

@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/klever-io/klever-go/common"
 	"github.com/klever-io/klever-go/common/mock"
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/crypto/pubkeyConverter"
+	"github.com/klever-io/klever-go/crypto/signing/keyid"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/kapps"
 	"github.com/stretchr/testify/assert"
@@ -1324,8 +1326,10 @@ func TestAddTransaction_UpdateAccountPermissionSigners(t *testing.T) {
 	t.Parallel()
 
 	const address = "klv17e8zzgn73h6ehe3c6q9vlt77kuxk5euddmhymy5uhv2rhv0dc0nqlfp0ap"
-	keyID := bytes.Repeat([]byte{0xab}, 32)
-	id := hex.EncodeToString(keyID)
+	publicKey := bytes.Repeat([]byte{0xab}, 1312)
+	keyID, err := keyid.KeyID(keyid.MLDSA44, publicKey)
+	require.NoError(t, err)
+	id, public := hex.EncodeToString(keyID), hex.EncodeToString(publicKey)
 
 	build := func(signer string, pqFork bool) (*transaction.AccKey, error) {
 		helper := createMockNodeHelper()
@@ -1353,8 +1357,8 @@ func TestAddTransaction_UpdateAccountPermissionSigners(t *testing.T) {
 		want   *transaction.AccKey
 	}{
 		"a new key": {
-			`{"weight":2,"algorithm":1,"keyId":"` + id + `","publicKey":"0102","proof":"0304"}`,
-			&transaction.AccKey{Address: keyID, Weight: 2, Algorithm: mldsa44, PublicKey: []byte{1, 2}, Proof: []byte{3, 4}},
+			`{"weight":2,"algorithm":1,"keyId":"` + id + `","publicKey":"` + public + `","proof":"0304"}`,
+			&transaction.AccKey{Address: keyID, Weight: 2, Algorithm: mldsa44, PublicKey: publicKey, Proof: []byte{3, 4}},
 		},
 		"a stored key, as the API shows it": {
 			`{"address":"","weight":2,"algorithm":1,"algorithmName":"MLDSA44","keyId":"` + id + `"}`,
@@ -1375,6 +1379,9 @@ func TestAddTransaction_UpdateAccountPermissionSigners(t *testing.T) {
 
 	invalid := map[string]struct{ signer, want string }{
 		"an unknown algorithm":             {`{"weight":1,"algorithm":99,"keyId":"` + id + `"}`, "invalid signer algorithm"},
+		"an algorithm not enabled yet":     {`{"weight":1,"algorithm":2,"keyId":"` + id + `"}`, "invalid signer algorithm"},
+		"another key's id":                 {`{"weight":1,"algorithm":1,"keyId":"` + strings.Repeat("ab", 32) + `","publicKey":"` + public + `"}`, "signer key id is not its public key's"},
+		"a cut public key":                 {`{"weight":1,"algorithm":1,"keyId":"` + id + `","publicKey":"` + public[2:] + `"}`, "signer key id is not its public key's"},
 		"a negative algorithm":             {`{"weight":1,"algorithm":-1,"keyId":"` + id + `"}`, "invalid signer algorithm"},
 		"no algorithm":                     {`{"weight":1,"keyId":"` + id + `"}`, "signer with a key id, public key or proof needs its algorithm"},
 		"an address on a post-quantum key": {`{"address":"` + address + `","weight":1,"algorithm":1,"keyId":"` + id + `"}`, "signer that is not ed25519 is named by its key id, not an address"},

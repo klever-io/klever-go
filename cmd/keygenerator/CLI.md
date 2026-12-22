@@ -60,7 +60,7 @@ FLAGS:
    --password-file value  Path to a file containing the password
 ```
 
-`mldsa-proof` prints the key id, the public key and the proof of possession (hex). The private key is never printed. Adding the key to an account takes all three, in a signer of `operator account permission`:
+`mldsa-proof` prints the key id, the public key and the proof of possession (hex). The private key is never printed. Unlike `bls-proof`, it does not read `$KEY_PASSWORD`, which is the validator key's password. Adding the key to an account takes all three, in a signer of `operator account permission`:
 
 ```
 {"weight": 1, "algorithm": 1, "keyId": "...", "publicKey": "...", "proof": "..."}
