@@ -196,7 +196,7 @@ func TestSerializeAlteredSmartContracts(t *testing.T) {
 		alteredSCs := make(map[string][]*data.AlteredSmartContract)
 		buffSlice := data.NewBufferSlice(data.DefaultMaxBulkSize)
 
-		err := SerializeAlteredSmartContracts(alteredSCs, buffSlice, index)
+		err := SerializeAlteredSmartContracts(alteredSCs, "b10c", buffSlice, index)
 		require.NoError(t, err)
 
 		buffers := buffSlice.Buffers()
@@ -206,7 +206,7 @@ func TestSerializeAlteredSmartContracts(t *testing.T) {
 	t.Run("NilMap", func(t *testing.T) {
 		buffSlice := data.NewBufferSlice(data.DefaultMaxBulkSize)
 
-		err := SerializeAlteredSmartContracts(nil, buffSlice, index)
+		err := SerializeAlteredSmartContracts(nil, "b10c", buffSlice, index)
 		require.NoError(t, err)
 
 		buffers := buffSlice.Buffers()
@@ -225,7 +225,7 @@ func TestSerializeAlteredSmartContracts(t *testing.T) {
 
 		buffSlice := data.NewBufferSlice(data.DefaultMaxBulkSize)
 
-		err := SerializeAlteredSmartContracts(alteredSCs, buffSlice, index)
+		err := SerializeAlteredSmartContracts(alteredSCs, "b10c", buffSlice, index)
 		require.NoError(t, err)
 
 		buffers := buffSlice.Buffers()
@@ -236,8 +236,8 @@ func TestSerializeAlteredSmartContracts(t *testing.T) {
 		require.Contains(t, bufferContent, scAddress)
 		require.Contains(t, bufferContent, `"_index":"smart-contracts"`)
 		require.Contains(t, bufferContent, `"update"`)
-		require.Contains(t, bufferContent, `"params": {"count": 3}`)
-		require.Contains(t, bufferContent, `"upsert": {"totalTransactions": 3}`)
+		require.Contains(t, bufferContent, `"params": {"count": 3, "block": "b10c"}`)
+		require.Contains(t, bufferContent, `"upsert": {"totalTransactions": 3, "lastCountedBlock": "b10c"}`)
 		require.Contains(t, bufferContent, "painless")
 		require.Contains(t, bufferContent, "totalTransactions")
 	})
@@ -260,7 +260,7 @@ func TestSerializeAlteredSmartContracts(t *testing.T) {
 
 		buffSlice := data.NewBufferSlice(data.DefaultMaxBulkSize)
 
-		err := SerializeAlteredSmartContracts(alteredSCs, buffSlice, index)
+		err := SerializeAlteredSmartContracts(alteredSCs, "b10c", buffSlice, index)
 		require.NoError(t, err)
 
 		buffers := buffSlice.Buffers()
@@ -269,8 +269,8 @@ func TestSerializeAlteredSmartContracts(t *testing.T) {
 		bufferContent := buffers[0].String()
 		require.Contains(t, bufferContent, scAddress1)
 		require.Contains(t, bufferContent, scAddress2)
-		require.Contains(t, bufferContent, `"params": {"count": 2}`)
-		require.Contains(t, bufferContent, `"params": {"count": 3}`)
+		require.Contains(t, bufferContent, `"params": {"count": 2, "block": "b10c"}`)
+		require.Contains(t, bufferContent, `"params": {"count": 3, "block": "b10c"}`)
 	})
 
 	t.Run("AddressWithSpecialCharacters", func(t *testing.T) {
@@ -284,7 +284,7 @@ func TestSerializeAlteredSmartContracts(t *testing.T) {
 
 		buffSlice := data.NewBufferSlice(data.DefaultMaxBulkSize)
 
-		err := SerializeAlteredSmartContracts(alteredSCs, buffSlice, index)
+		err := SerializeAlteredSmartContracts(alteredSCs, "b10c", buffSlice, index)
 		require.NoError(t, err)
 
 		buffers := buffSlice.Buffers()
@@ -305,15 +305,15 @@ func TestSerializeAlteredSmartContracts(t *testing.T) {
 
 		buffSlice := data.NewBufferSlice(data.DefaultMaxBulkSize)
 
-		err := SerializeAlteredSmartContracts(alteredSCs, buffSlice, index)
+		err := SerializeAlteredSmartContracts(alteredSCs, "b10c", buffSlice, index)
 		require.NoError(t, err)
 
 		buffers := buffSlice.Buffers()
 		require.Equal(t, 1, len(buffers))
 
 		bufferContent := buffers[0].String()
-		require.Contains(t, bufferContent, `"params": {"count": 1}`)
-		require.Contains(t, bufferContent, `"upsert": {"totalTransactions": 1}`)
+		require.Contains(t, bufferContent, `"params": {"count": 1, "block": "b10c"}`)
+		require.Contains(t, bufferContent, `"upsert": {"totalTransactions": 1, "lastCountedBlock": "b10c"}`)
 	})
 
 	t.Run("VerifyPainlessScript", func(t *testing.T) {
@@ -326,7 +326,7 @@ func TestSerializeAlteredSmartContracts(t *testing.T) {
 
 		buffSlice := data.NewBufferSlice(data.DefaultMaxBulkSize)
 
-		err := SerializeAlteredSmartContracts(alteredSCs, buffSlice, index)
+		err := SerializeAlteredSmartContracts(alteredSCs, "b10c", buffSlice, index)
 		require.NoError(t, err)
 
 		buffers := buffSlice.Buffers()

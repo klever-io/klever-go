@@ -7,6 +7,8 @@ type ScDeployInfo struct {
 	Timestamp         uint64     `json:"timestamp"`
 	Upgrades          []*Upgrade `json:"upgrades"`
 	TotalTransactions uint64     `json:"totalTransactions"`
+	// LastCountedBlock is the hash of the last block added to TotalTransactions, set only by that update
+	LastCountedBlock string `json:"lastCountedBlock,omitempty"`
 }
 
 // Upgrade is the DTO that holds information about a smart contract upgrade

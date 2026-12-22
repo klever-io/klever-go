@@ -14,6 +14,7 @@ var SCDeploysIndex = Object{
 			"deployer":          dynamicString,
 			"timestamp":         dynamicNumber,
 			"totalTransactions": dynamicNumber,
+			"lastCountedBlock":  dynamicString,
 			"upgrades": Object{
 				"type": "object",
 				"properties": Object{

@@ -944,8 +944,9 @@ func SerializeSCDeploys(deploys map[string]*data.ScDeployInfo, buffSlice *data.B
 	return nil
 }
 
-// SerializeAlteredSmartContracts will serialize the provided altered smart contracts in a way that Elasticsearch expects a bulk request
-func SerializeAlteredSmartContracts(alteredSCs map[string][]*data.AlteredSmartContract, buffSlice *data.BufferSlice, index string) error {
+// SerializeAlteredSmartContracts will serialize the provided altered smart contracts in a way that Elasticsearch expects a bulk request.
+// The count is skipped when blockHash is the last block counted for the contract, so a block can be sent again.
+func SerializeAlteredSmartContracts(alteredSCs map[string][]*data.AlteredSmartContract, blockHash string, buffSlice *data.BufferSlice, index string) error {
 	if len(alteredSCs) == 0 {
 		return nil
 	}
@@ -960,19 +961,24 @@ func SerializeAlteredSmartContracts(alteredSCs map[string][]*data.AlteredSmartCo
 		meta := []byte(fmt.Sprintf(`{ "update" : { "_index":"%s", "_id" : "%s" } }%s`, index, converters.JsonEscape(scAddress), "\n"))
 
 		codeToExecute := `
-			if (!ctx._source.containsKey('totalTransactions')) {
-				ctx._source.totalTransactions = params.count;
+			if (ctx._source.lastCountedBlock == params.block) {
+				ctx.op = 'none';
 			} else {
-				ctx._source.totalTransactions += params.count;
+				if (ctx._source.totalTransactions == null) {
+					ctx._source.totalTransactions = params.count;
+				} else {
+					ctx._source.totalTransactions += params.count;
+				}
+				ctx._source.lastCountedBlock = params.block;
 			}
 		`
 
 		serializedData := []byte(fmt.Sprintf(`{"script": {`+
 			`"source": "%s",`+
 			`"lang": "painless",`+
-			`"params": {"count": %d}},`+
-			`"upsert": {"totalTransactions": %d}}`,
-			converters.FormatPainlessSource(codeToExecute), txCount, txCount))
+			`"params": {"count": %d, "block": "%s"}},`+
+			`"upsert": {"totalTransactions": %d, "lastCountedBlock": "%s"}}`,
+			converters.FormatPainlessSource(codeToExecute), txCount, blockHash, txCount, blockHash))
 
 		err := buffSlice.PutData(meta, serializedData)
 		if err != nil {
@@ -983,6 +989,8 @@ func SerializeAlteredSmartContracts(alteredSCs map[string][]*data.AlteredSmartCo
 	return nil
 }
 
+// serializeDeploy creates the contract's document or, when it exists, adds an upgrade to it. A
+// transaction the document already lists is skipped, so a block can be sent again.
 func serializeDeploy(deployInfo *data.ScDeployInfo) ([]byte, error) {
 	deployInfo.Upgrades = make([]*data.Upgrade, 0)
 	deployInfo.TotalTransactions = uint64(0)
@@ -1002,8 +1010,17 @@ func serializeDeploy(deployInfo *data.ScDeployInfo) ([]byte, error) {
 	}
 
 	codeToExecute := `
-		if (!ctx._source.containsKey('upgrades')) {
-			ctx._source.upgrades = [params.elem];
+		boolean known = ctx._source.deployTxHash == params.elem.upgradeTxHash;
+		if (ctx._source.upgrades == null) {
+			ctx._source.upgrades = [];
+		}
+		for (def upgrade : ctx._source.upgrades) {
+			if (upgrade.upgradeTxHash == params.elem.upgradeTxHash) {
+				known = true;
+			}
+		}
+		if (known) {
+			ctx.op = 'none';
 		} else {
 			ctx._source.upgrades.add(params.elem);
 		}
