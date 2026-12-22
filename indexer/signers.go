@@ -55,6 +55,23 @@ func permissionSigner(converter core.PubkeyConverter, signer *transaction.AccKey
 	return shown
 }
 
+// addReceiptSigners adds a SignedBy receipt's signers to its map. signer and weight are the last
+// signer's, kept for clients that read them; signer is empty when that signer is not ed25519.
+func addReceiptSigners(converter core.PubkeyConverter, m map[string]interface{}, signedBy [][]byte) (map[string]interface{}, error) {
+	signers, err := receiptSigners(converter, signedBy)
+	if err != nil {
+		return nil, err
+	}
+
+	m["signers"] = signers
+	if len(signers) > 0 {
+		last := signers[len(signers)-1]
+		m["signer"] = last.Address
+		m["weight"] = strconv.FormatInt(last.Weight, 10)
+	}
+	return m, nil
+}
+
 // receiptSigners shows every signer of a SignedBy receipt, each named as a permission signer is
 // (KLC-3237). The receipt carries the algorithms itself, so it needs no fork gate.
 func receiptSigners(converter core.PubkeyConverter, signedBy [][]byte) ([]data.ReceiptSigner, error) {

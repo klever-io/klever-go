@@ -272,18 +272,7 @@ func (cm *commonProcessor) receiptToMap(data [][]byte) (map[string]interface{}, 
 		}
 		m["marketplaceId"] = hex.EncodeToString(data[1])
 	case ptx.SignedBy:
-		signers, err := receiptSigners(cm.addressPubkeyConverter, data[1:])
-		if err != nil {
-			return nil, err
-		}
-		m["signers"] = signers
-		// signer and weight are the last signer's, kept for clients that read them; signer is empty
-		// when that signer is not ed25519
-		if len(signers) > 0 {
-			last := signers[len(signers)-1]
-			m["signer"] = last.Address
-			m["weight"] = strconv.FormatInt(last.Weight, 10)
-		}
+		return addReceiptSigners(cm.addressPubkeyConverter, m, data[1:])
 	case ptx.Claim:
 		if len(data) < 7 {
 			return nil, fmt.Errorf("%w: (%d/%d)", ErrInvalidDataMapLen, len(data), 7)
