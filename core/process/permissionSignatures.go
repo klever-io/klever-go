@@ -46,7 +46,7 @@ func LoadPermissionSignerKeys(keyGen crypto.KeyGenerator, signers []*state.Key) 
 }
 
 // VerifyPermissionSignatures matches every signature to a signer of the permission, each signer
-// counted once, and returns the signers that signed, each followed by its weight, and their total
+// counted once, and returns the signers that signed, in the SignedBy receipt's form, and their total
 // weight. It consumes signerKeys. A signature no remaining signer verifies is
 // common.ErrInvalidSignature. The threshold is left to CheckPermissionThreshold.
 func VerifyPermissionSignatures(
@@ -72,8 +72,7 @@ func VerifyPermissionSignatures(
 				continue
 			}
 			if singleSigner.Verify(publicKey, txHash, signature) == nil {
-				signedBy = append(signedBy, signer.Address)
-				signedBy = append(signedBy, []byte(fmt.Sprintf("%d", signer.Weight)))
+				signedBy = appendSignedBy(signedBy, signer)
 				signWeight += signer.Weight
 				match = true
 				// a signer counts once

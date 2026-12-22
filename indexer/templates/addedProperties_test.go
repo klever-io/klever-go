@@ -1,6 +1,7 @@
 package templates_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/klever-io/klever-go/indexer/templates"
@@ -37,6 +38,10 @@ func TestTransactionsTemplatesCarryTheAddedProperties(t *testing.T) {
 		"contract.parameter.permissions.signers.algorithm":     algorithmID,
 		"contract.parameter.permissions.signers.algorithmName": keyword,
 		"contract.parameter.permissions.signers.publicKey":     storedOnly,
+		"receipts.signers.address":                             keyword,
+		"receipts.signers.keyId":                               keyword,
+		"receipts.signers.algorithm":                           algorithmID,
+		"receipts.signers.algorithmName":                       keyword,
 	} {
 		require.Equal(t, expected, templates.TransactionsAddedProperties[field], field)
 	}
@@ -46,9 +51,27 @@ func TestTransactionsTemplatesCarryTheAddedProperties(t *testing.T) {
 		"withKibana": withKibana.Transactions,
 	} {
 		properties := template["mappings"].(templates.Object)["properties"].(templates.Object)
+		receipts := properties["receipts"].(templates.Object)
+		require.Equal(t, "nested", receipts[fieldType], name)
+		inReceipts := receipts["properties"].(templates.Object)
+		require.Equal(t, templates.Object{fieldType: "long"}, inReceipts["value"], "%s must keep receipts.value", name)
+
 		for field, mapping := range templates.TransactionsAddedProperties {
-			require.Equal(t, mapping, properties[field],
+			got := properties[field]
+			if inner, ok := strings.CutPrefix(field, "receipts."); ok {
+				require.NotContains(t, properties, field, "Elasticsearch refuses a dotted name under a nested field")
+				got = inReceipts[inner]
+			}
+			require.Equal(t, mapping, got,
 				"%s transactions template must map %s exactly as the live index gets it", name, field)
 		}
 	}
+}
+
+// Without a receipts entry the properties are returned as they are: no receipts object appears
+func TestPropertiesBody_WithoutReceipts(t *testing.T) {
+	t.Parallel()
+
+	properties := templates.Object{"scAddresses": templates.Object{"type": "keyword"}}
+	require.Equal(t, properties, templates.PropertiesBody(properties))
 }

@@ -176,7 +176,7 @@ func TestVerifyPermissionEnvelope_MLDSA44StoredKey(t *testing.T) {
 		signedBy, weight, err := process.VerifyPermissionEnvelope(nil, nil, storedKeys{}.store(key.id, key.public), permission, entries, txHash)
 		require.NoError(t, err)
 		assert.Equal(t, int64(1), weight)
-		assert.Equal(t, [][]byte{key.id, []byte("1")}, signedBy)
+		assert.Equal(t, [][]byte{key.id, []byte("1"), []byte("1")}, signedBy, "key id, weight, algorithm")
 	})
 
 	// only the key id check refuses this one: the signature is valid for the stored key

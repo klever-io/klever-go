@@ -33,7 +33,7 @@ const (
 	Buy
 	Claim
 	Withdraw
-	SignedBy
+	SignedBy // two items per ed25519 signer, three for any other; process.ParseSignedBy reads them
 	UpdateMetadata
 	Deposit
 	UpdateKDAPool

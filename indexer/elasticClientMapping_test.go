@@ -473,9 +473,12 @@ func TestCheckAndUpdateMapping_PutsEveryAddedProperty(t *testing.T) {
 		`"contract.parameter.permissions.signers.keyId":{"type":"keyword"}`,
 		`"signatures.signature":{"doc_values":false,"index":false,"type":"keyword"}`,
 		`"contract.parameter.permissions.signers.publicKey":{"doc_values":false,"index":false,"type":"keyword"}`,
+		`"receipts":{"properties":{"signers.address":{"type":"keyword"},"signers.algorithm":{"type":"long"},` +
+			`"signers.algorithmName":{"type":"keyword"},"signers.keyId":{"type":"keyword"}},"type":"nested"}`,
 	} {
 		require.Contains(t, body, expected)
 	}
+	require.NotContains(t, body, `"receipts.`, "Elasticsearch refuses a dotted name under a nested field")
 }
 
 // A dotted property the index already carries with another type, such as one typed dynamically

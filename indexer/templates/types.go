@@ -3,6 +3,7 @@ package templates
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 )
 
 // Array type will rename type []interface{}
@@ -31,6 +32,7 @@ func (o *Object) ToBuffer() *bytes.Buffer {
 //
 // A field inside an object is named by its dotted path, which Elasticsearch expands into the
 // object mapping, so each entry stays one field with one type, as the live-index check reads it.
+// Elasticsearch refuses that form under receipts, which is nested, so PropertiesBody writes it out.
 var TransactionsAddedProperties = Object{
 	"scAddresses": keyword,
 
@@ -50,7 +52,18 @@ var TransactionsAddedProperties = Object{
 	"contract.parameter.permissions.signers.algorithm":     algorithmID,
 	"contract.parameter.permissions.signers.algorithmName": keyword,
 	"contract.parameter.permissions.signers.publicKey":     storedOnly,
+
+	// a SignedBy receipt's signers (KLC-3237), typed as the same fields are above
+	receiptsPrefix + "signers.address":       keyword,
+	receiptsPrefix + "signers.keyId":         keyword,
+	receiptsPrefix + "signers.algorithm":     algorithmID,
+	receiptsPrefix + "signers.algorithmName": keyword,
 }
+
+const (
+	receiptsField  = "receipts"
+	receiptsPrefix = receiptsField + "."
+)
 
 const mappingType = "type"
 
@@ -69,5 +82,31 @@ func WithTransactionsAddedProperties(properties Object) Object {
 	for name, mapping := range TransactionsAddedProperties {
 		properties[name] = mapping
 	}
-	return properties
+	return PropertiesBody(properties)
+}
+
+// PropertiesBody returns properties in the form Elasticsearch accepts: each "receipts.x" entry
+// moves into the nested receipts object, as a dotted name can't be merged into a nested field.
+func PropertiesBody(properties Object) Object {
+	body := make(Object, len(properties))
+	inReceipts := Object{}
+	for name, mapping := range properties {
+		if field, ok := strings.CutPrefix(name, receiptsPrefix); ok {
+			inReceipts[field] = mapping
+			continue
+		}
+		body[name] = mapping
+	}
+	if len(inReceipts) == 0 {
+		return body
+	}
+
+	if receipts, ok := body[receiptsField].(Object); ok {
+		existing, _ := receipts["properties"].(Object)
+		for name, mapping := range existing {
+			inReceipts[name] = mapping
+		}
+	}
+	body[receiptsField] = Object{mappingType: "nested", "properties": inReceipts}
+	return body
 }

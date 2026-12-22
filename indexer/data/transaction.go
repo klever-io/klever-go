@@ -449,6 +449,13 @@ type AccKey struct {
 	PublicKey string `json:"publicKey,omitempty"`
 }
 
+// ReceiptSigner is one signer of a SignedBy receipt, named as a permission signer is (KLC-3237)
+type ReceiptSigner struct {
+	Address string `json:"address"`
+	Weight  int64  `json:"weight"`
+	*SignerAlgorithm
+}
+
 // SignerAlgorithm names a signer that is not ed25519: its address is a key id, not a public key
 // (KLC-3131). Absent for an ed25519 signer, whose address is its public key.
 type SignerAlgorithm struct {

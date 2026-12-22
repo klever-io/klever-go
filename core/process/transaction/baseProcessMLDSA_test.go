@@ -48,7 +48,7 @@ func TestValidatePermission_MLDSA44ReadsTheSendersKey(t *testing.T) {
 
 	signedBy, err := txProc.ValidateSenderPermission(tx, sender, permission, txHash)
 	require.NoError(t, err)
-	assert.Equal(t, [][]byte{id, []byte("1")}, signedBy)
+	assert.Equal(t, [][]byte{id, []byte("1"), []byte("1")}, signedBy, "key id, weight, algorithm")
 
 	_, err = txProc.ValidateSenderPermission(tx, other, permission, txHash)
 	assert.ErrorIs(t, err, common.ErrInvalidSignature, "another account's data trie doesn't hold the key")
