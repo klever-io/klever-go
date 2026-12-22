@@ -3,6 +3,7 @@ package signatureEnvelope
 import (
 	"bytes"
 	"crypto/mldsa"
+	"encoding/hex"
 	"errors"
 	"strconv"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/klever-io/klever-go/integrationTest/processorNode"
 	commonTxTest "github.com/klever-io/klever-go/integrationTest/transaction"
 	"github.com/klever-io/klever-go/kapps"
+	"github.com/klever-io/klever-go/network/api/models"
 	"github.com/klever-io/klever-go/tools"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -61,9 +63,7 @@ func (k mldsaKey) withProof(weight int64) *transaction.AccKey {
 	}
 }
 
-// updatePermissionTx builds a permission update from the wallet, signed by it through field 2.
-// The node's transaction builder has no fields for ML-DSA signers yet, so the contract is
-// replaced after it is built, and the cost and the signature are computed again.
+// updatePermissionTx builds a permission update from the wallet, signed by it through field 2
 func updatePermissionTx(
 	t *testing.T,
 	node *processorNode.ProcessorNode,
@@ -71,15 +71,31 @@ func updatePermissionTx(
 	permissions ...*transaction.AccPermission,
 ) (*transaction.Transaction, []byte) {
 	t.Helper()
-	tx, _, err := commonTxTest.CreateTransactionOnly(node, wallet, transaction.TXContract_UpdateAccountPermissionContractType,
-		map[string]any{"permissions": []map[string]any{{
-			"type": 0, "threshold": 1, "operations": "",
-			"signers": []map[string]any{{"address": processorNode.TestAddressPubkeyConverter.Encode(wallet.Address), "weight": 1}},
-		}}})
+	request := make([]models.PermissionTXRequest, 0, len(permissions))
+	for _, p := range permissions {
+		signers := make([]models.SignerTXRequest, 0, len(p.Signers))
+		for _, s := range p.Signers {
+			signers = append(signers, signerRequest(s))
+		}
+		request = append(request, models.PermissionTXRequest{
+			Type: int32(p.Type), PermissionName: p.PermissionName, Threshold: p.Threshold,
+			Operations: hex.EncodeToString(p.Operations), Signers: signers,
+		})
+	}
+	tx, txHash, err := commonTxTest.CreateTransactionOnly(node, wallet, transaction.TXContract_UpdateAccountPermissionContractType,
+		map[string]any{"permissions": request})
 	require.NoError(t, err)
+	return tx, txHash
+}
 
-	tx.RawData.Contract[0].Parameter = permissionParameter(t, permissions...)
-	return repriceAndSign(t, node, wallet, tx)
+func signerRequest(s *transaction.AccKey) models.SignerTXRequest {
+	if s.Algorithm == transaction.SignatureAlgorithm_SigEd25519 {
+		return models.SignerTXRequest{Address: processorNode.TestAddressPubkeyConverter.Encode(s.Address), Weight: s.Weight}
+	}
+	return models.SignerTXRequest{
+		Weight: s.Weight, Algorithm: int32(s.Algorithm), KeyID: hex.EncodeToString(s.Address),
+		PublicKey: hex.EncodeToString(s.PublicKey), Proof: hex.EncodeToString(s.Proof),
+	}
 }
 
 func permissionParameter(t *testing.T, permissions ...*transaction.AccPermission) *anypb.Any {

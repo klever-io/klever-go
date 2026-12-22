@@ -2,6 +2,7 @@ package transaction_test
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1315,4 +1316,78 @@ func callValueWireKeys(t *testing.T, b []byte) []string {
 	}
 
 	return keys
+}
+
+// KLC-3241: a signer that is not ed25519 is named by its key id and carries its algorithm, public
+// key and proof
+func TestAddTransaction_UpdateAccountPermissionSigners(t *testing.T) {
+	t.Parallel()
+
+	const address = "klv17e8zzgn73h6ehe3c6q9vlt77kuxk5euddmhymy5uhv2rhv0dc0nqlfp0ap"
+	keyID := bytes.Repeat([]byte{0xab}, 32)
+	id := hex.EncodeToString(keyID)
+
+	build := func(signer string, pqFork bool) (*transaction.AccKey, error) {
+		helper := createMockNodeHelper()
+		helper.GetForkControllerCalled = func() core.ForkController {
+			return mock.NewForkControllerStub().SetFork("PQSignaturesV1", pqFork)
+		}
+		tx := &transaction.Transaction{RawData: &transaction.Transaction_Raw{}}
+		err := tx.AddTransaction(transaction.TXArgs{
+			Type:       uint32(transaction.TXContract_UpdateAccountPermissionContractType),
+			Sender:     bytes.Repeat([]byte{1}, 32),
+			Contract:   json.RawMessage(`{"permissions":[{"type":0,"threshold":1,"operations":"","signers":[` + signer + `]}]}`),
+			NodeHelper: helper,
+		})
+		if err != nil {
+			return nil, err
+		}
+		contract, err := tx.GetContracts()[0].GetUpdateAccountPermissionContract()
+		require.NoError(t, err)
+		return contract.Permissions[0].Signers[0], nil
+	}
+
+	mldsa44 := transaction.SignatureAlgorithm_SigMLDSA44
+	valid := map[string]struct {
+		signer string
+		want   *transaction.AccKey
+	}{
+		"a new key": {
+			`{"weight":2,"algorithm":1,"keyId":"` + id + `","publicKey":"0102","proof":"0304"}`,
+			&transaction.AccKey{Address: keyID, Weight: 2, Algorithm: mldsa44, PublicKey: []byte{1, 2}, Proof: []byte{3, 4}},
+		},
+		"a stored key, as the API shows it": {
+			`{"address":"","weight":2,"algorithm":1,"algorithmName":"MLDSA44","keyId":"` + id + `"}`,
+			&transaction.AccKey{Address: keyID, Weight: 2, Algorithm: mldsa44},
+		},
+	}
+	for name, c := range valid {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			got, err := build(c.signer, true)
+			require.NoError(t, err)
+			assert.True(t, proto.Equal(c.want, got), "%v", got)
+
+			_, err = build(c.signer, false)
+			assert.EqualError(t, err, "signer algorithm not enabled yet")
+		})
+	}
+
+	invalid := map[string]struct{ signer, want string }{
+		"an unknown algorithm":             {`{"weight":1,"algorithm":99,"keyId":"` + id + `"}`, "invalid signer algorithm"},
+		"a negative algorithm":             {`{"weight":1,"algorithm":-1,"keyId":"` + id + `"}`, "invalid signer algorithm"},
+		"no algorithm":                     {`{"weight":1,"keyId":"` + id + `"}`, "signer with a key id, public key or proof needs its algorithm"},
+		"an address on a post-quantum key": {`{"address":"` + address + `","weight":1,"algorithm":1,"keyId":"` + id + `"}`, "signer that is not ed25519 is named by its key id, not an address"},
+		"no key id":                        {`{"weight":1,"algorithm":1}`, "invalid signer key id"},
+		"a short key id":                   {`{"weight":1,"algorithm":1,"keyId":"abcd"}`, "invalid signer key id"},
+		"a public key that isn't hex":      {`{"weight":1,"algorithm":1,"keyId":"` + id + `","publicKey":"zz"}`, "error decoding signer public key"},
+		"a proof that isn't hex":           {`{"weight":1,"algorithm":1,"keyId":"` + id + `","proof":"zz"}`, "error decoding signer proof"},
+	}
+	for name, c := range invalid {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, err := build(c.signer, true)
+			assert.EqualError(t, err, c.want)
+		})
+	}
 }
