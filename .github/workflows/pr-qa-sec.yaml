@@ -80,6 +80,10 @@ jobs:
             echo "::error::a GOFIPS140=v1.0.0 node did not log that it can't verify ML-DSA-44"
             echo 1 > test-exit-rest.txt
           fi
+          if grep -rqF "starting node" "$dir/logs"; then
+            echo "::error::a GOFIPS140=v1.0.0 node started although it can't verify ML-DSA-44"
+            echo 1 > test-exit-rest.txt
+          fi
 
       - name: Upload shard results
         if: always()
