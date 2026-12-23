@@ -41,3 +41,16 @@ If the same block then stalls on other documents, a new error is logged for thos
 An unreachable cluster, a timeout, or a 429 or 5xx answer is retried in the same way, with a `could not index item (will retry)` warning each time. It does not set `klv_indexer_stalled`, and it needs no action on the node once Elasticsearch is back.
 
 A 403 is retried in the same way, but it usually needs a fix in Elasticsearch: the index is blocked for writes, or the node's user may not write to it. `klv_indexer_stalled` stays 0, so watch the queue length and the warnings.
+
+## Claimable rewards
+
+An account document in the `accounts` index holds its claimable KLV rewards in two fields:
+
+- `allowance`: the amount stored in the account.
+- `pendingRewards`: the validator and delegation rewards not yet moved to the account. They grow at each epoch without a transaction.
+
+The total an account can claim is `allowance + pendingRewards`. The node gives the same total, read from its current state, at `/address/:addr/allowance`.
+
+`pendingRewards` is written with every account document. It is also refreshed for all accounts with pending rewards one block after each epoch start. The state is read in the background, so block commits don't wait for it. If the state cannot be read, the node logs an error and the values stay as they are until the next epoch.
+
+Documents indexed by an older version hold the total in `allowance` and have no `pendingRewards`. The first refresh after the upgrade corrects those with pending rewards; after it, a missing `pendingRewards` means 0. Upgrade all the nodes that write to the same Elasticsearch together: an older node writes the total to `allowance` again.

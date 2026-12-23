@@ -1281,6 +1281,19 @@ func TestValidatorsKApp_GetPendingRewardsTotal(t *testing.T) {
 	total, err := v.GetPendingRewardsTotal()
 	require.NoError(t, err)
 	assert.Equal(t, int64(2000007), total)
+
+	all, err := AllPendingRewards(data.NewCompletedTrieIteratorChannels(leaves...))
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int64{
+		string(makeAddress("u1")): 500000,
+		string(makeAddress("u2")): 1500000,
+		string(makeAddress("u3")): 7,
+	}, all)
+
+	errWalk := errors.New("walk interrupted")
+	all, err = AllPendingRewards(data.NewFailedTrieIteratorChannels(errWalk, leaves[0]))
+	require.ErrorIs(t, err, errWalk)
+	assert.Nil(t, all, "a truncated walk must not pass as a complete one")
 }
 
 func TestValidatorsKApp_PendingRewards_ErrorPaths(t *testing.T) {

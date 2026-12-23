@@ -1243,10 +1243,10 @@ func TestCalculateUnfrozenBalance(t *testing.T) {
 	}
 }
 
-func TestGetAllowanceWithPendingRewards(t *testing.T) {
+func TestGetPendingRewards(t *testing.T) {
 	t.Parallel()
 
-	t.Run("nil kappsController returns base allowance", func(t *testing.T) {
+	t.Run("nil kappsController returns 0", func(t *testing.T) {
 		t.Parallel()
 
 		args := createMockElasticProcessorArgs()
@@ -1254,17 +1254,13 @@ func TestGetAllowanceWithPendingRewards(t *testing.T) {
 		ep := newTestElasticSearchDatabase(&imock.DatabaseWriterStub{}, args)
 		ep.kappsController = nil
 
-		userAccount := &mock.UserAccountHandlerStub{
-			GetAllowanceCalled: func() int64 {
-				return 1000
-			},
-		}
+		userAccount := &mock.UserAccountHandlerStub{}
 
-		result := getAllowanceWithPendingRewards(ep.kappsController, userAccount)
-		require.Equal(t, int64(1000), result)
+		result := getPendingRewards(ep.kappsController, userAccount.AddressBytes())
+		require.Equal(t, int64(0), result)
 	})
 
-	t.Run("with pending rewards adds to allowance", func(t *testing.T) {
+	t.Run("returns the pending rewards", func(t *testing.T) {
 		t.Parallel()
 
 		validatorsKapp := &mock.ValidatorsKAppStub{
@@ -1284,19 +1280,16 @@ func TestGetAllowanceWithPendingRewards(t *testing.T) {
 		ep.kappsController = kappController
 
 		userAccount := &mock.UserAccountHandlerStub{
-			GetAllowanceCalled: func() int64 {
-				return 2000
-			},
 			AddressBytesCalled: func() []byte {
 				return []byte("testaddress")
 			},
 		}
 
-		result := getAllowanceWithPendingRewards(ep.kappsController, userAccount)
-		require.Equal(t, int64(2500), result)
+		result := getPendingRewards(ep.kappsController, userAccount.AddressBytes())
+		require.Equal(t, int64(500), result)
 	})
 
-	t.Run("zero pending rewards returns base allowance", func(t *testing.T) {
+	t.Run("zero pending rewards returns 0", func(t *testing.T) {
 		t.Parallel()
 
 		validatorsKapp := &mock.ValidatorsKAppStub{
@@ -1316,19 +1309,16 @@ func TestGetAllowanceWithPendingRewards(t *testing.T) {
 		ep.kappsController = kappController
 
 		userAccount := &mock.UserAccountHandlerStub{
-			GetAllowanceCalled: func() int64 {
-				return 3000
-			},
 			AddressBytesCalled: func() []byte {
 				return []byte("testaddress")
 			},
 		}
 
-		result := getAllowanceWithPendingRewards(ep.kappsController, userAccount)
-		require.Equal(t, int64(3000), result)
+		result := getPendingRewards(ep.kappsController, userAccount.AddressBytes())
+		require.Equal(t, int64(0), result)
 	})
 
-	t.Run("error getting pending rewards returns base allowance", func(t *testing.T) {
+	t.Run("error getting pending rewards returns 0", func(t *testing.T) {
 		t.Parallel()
 
 		validatorsKapp := &mock.ValidatorsKAppStub{
@@ -1348,16 +1338,13 @@ func TestGetAllowanceWithPendingRewards(t *testing.T) {
 		ep.kappsController = kappController
 
 		userAccount := &mock.UserAccountHandlerStub{
-			GetAllowanceCalled: func() int64 {
-				return 4000
-			},
 			AddressBytesCalled: func() []byte {
 				return []byte("testaddress")
 			},
 		}
 
-		result := getAllowanceWithPendingRewards(ep.kappsController, userAccount)
-		require.Equal(t, int64(4000), result)
+		result := getPendingRewards(ep.kappsController, userAccount.AddressBytes())
+		require.Equal(t, int64(0), result)
 	})
 }
 
@@ -1610,7 +1597,7 @@ func TestBuildAccountInfo(t *testing.T) {
 
 		args := createMockElasticProcessorArgs()
 		ep := newTestElasticSearchDatabase(&imock.DatabaseWriterStub{}, args)
-		ep.kappsController = nil // nil so getAllowanceWithPendingRewards returns base allowance
+		ep.kappsController = nil // nil so getPendingRewards returns 0
 
 		account := &data.Account{
 			UserAccount: userAccount,
@@ -1658,7 +1645,7 @@ func TestBuildAccountInfo(t *testing.T) {
 		require.Contains(t, err.Error(), "KDA not found")
 	})
 
-	t.Run("includes pending rewards in allowance", func(t *testing.T) {
+	t.Run("keeps pending rewards out of allowance", func(t *testing.T) {
 		t.Parallel()
 
 		userAccount := &mock.UserAccountHandlerStub{
@@ -1722,8 +1709,8 @@ func TestBuildAccountInfo(t *testing.T) {
 
 		require.NoError(t, err)
 		require.NotNil(t, result)
-		// Base allowance (500) + pending rewards (250) = 750
-		require.Equal(t, int64(750), result.Allowance)
+		require.Equal(t, int64(500), result.Allowance)
+		require.Equal(t, int64(250), result.PendingRewards)
 	})
 }
 
@@ -1912,7 +1899,7 @@ func TestElasticProcessor_SaveAccountsHistoryKeepsTotalValueAcrossUnfreezeCooldo
 			}
 
 			ep := newTestElasticSearchDatabase(&imock.DatabaseWriterStub{}, createMockElasticProcessorArgs())
-			ep.kappsController = nil // nil so getAllowanceWithPendingRewards returns base allowance
+			ep.kappsController = nil // nil so getPendingRewards returns 0
 
 			result, err := buildAccountInfo(ep.addressPubkeyConverter, ep.kappsController, userAccount, 1234567890)
 

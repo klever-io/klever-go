@@ -33,7 +33,8 @@ func buildAccountInfo(
 		Balance:         userAccount.GetBalance(kdautils.KLVIdentifier, true),
 		FrozenBalance:   userKDA.FrozenBalance,
 		UnfrozenBalance: calculateUnfrozenBalance(userKDA.Buckets),
-		Allowance:       getAllowanceWithPendingRewards(kappsController, userAccount),
+		Allowance:       userAccount.GetAllowance(),
+		PendingRewards:  getPendingRewards(kappsController, userAccount.AddressBytes()),
 		Permissions:     convertPermissions(addressPubkeyConverter, userAccount.GetPermissions()),
 		Timestamp:       toMilliseconds(blockTimestamp),
 		UpdatedAt:       toMilliseconds(blockTimestamp),
@@ -78,26 +79,22 @@ func calculateUnfrozenBalance(buckets map[string]*kapps.UserBucket) int64 {
 	return unfrozenBalance
 }
 
-// getAllowanceWithPendingRewards returns the user allowance plus any V2
-// pending validator rewards. A nil controller or missing validators kapp
-// returns the raw allowance.
-func getAllowanceWithPendingRewards(
-	kappsController kapp.KAppController,
-	userAccount dataState.UserAccountHandler,
-) int64 {
-	allowance := userAccount.GetAllowance()
+// getPendingRewards returns the V2 validator rewards that address has not claimed, which are
+// not part of its allowance. It returns 0 without a validators kapp or when the read fails.
+func getPendingRewards(kappsController kapp.KAppController, address []byte) int64 {
 	if check.IfNil(kappsController) {
-		return allowance
+		return 0
 	}
 
 	validatorsKApp := kappsController.GetValidatorsKApp()
 	if check.IfNil(validatorsKApp) {
-		return allowance
+		return 0
 	}
 
-	pendingRewards, err := validatorsKApp.GetPendingRewards(userAccount.AddressBytes())
-	if err == nil && pendingRewards > 0 {
-		allowance += pendingRewards
+	pendingRewards, err := validatorsKApp.GetPendingRewards(address)
+	if err != nil || pendingRewards < 0 {
+		return 0
 	}
-	return allowance
+
+	return pendingRewards
 }

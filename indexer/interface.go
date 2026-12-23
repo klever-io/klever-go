@@ -37,6 +37,8 @@ type ElasticProcessor interface {
 	UpdateProposalsAndParameters(proposalIDs []string) error
 	SaveAssets(assets []*data.Asset) error
 	SaveAccounts(blockTimestamp int64, accounts []*data.Account) error
+	PrepareAccountsRewards() (func() ([]data.AccountRewards, error), error)
+	SaveAccountsRewards(rewards []data.AccountRewards) error
 	SavePeersAccounts(validators []kapp.ValidatorAccountInfoHandler) error
 	IsInterfaceNil() bool
 }

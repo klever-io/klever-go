@@ -46,3 +46,7 @@ type saveAccountsIndexer interface {
 	SaveAccounts(blockTimestamp int64, accounts []*data.Account) error
 	SavePeersAccounts(validators []kapp.ValidatorAccountInfoHandler) error
 }
+
+type saveAccountsRewardsIndexer interface {
+	SaveAccountsRewards(rewards []data.AccountRewards) error
+}

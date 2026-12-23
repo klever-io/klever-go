@@ -1215,7 +1215,7 @@ func TestEventsProcessor_SaveAccounts_WithPermissions(t *testing.T) {
 	}
 }
 
-func TestEventsProcessor_SaveAccounts_AllowanceIncludesPendingRewards(t *testing.T) {
+func TestEventsProcessor_SaveAccounts_PendingRewardsAreNotInAllowance(t *testing.T) {
 	testQueue := saveAndRestoreEventQueue(t, true)
 
 	validatorsKapp := &mock.ValidatorsKAppStub{
@@ -1242,7 +1242,8 @@ func TestEventsProcessor_SaveAccounts_AllowanceIncludesPendingRewards(t *testing
 		require.True(t, ok)
 		require.Len(t, accountsMap, 1)
 		for _, info := range accountsMap {
-			require.Equal(t, int64(150), info.Allowance)
+			require.Equal(t, int64(50), info.Allowance)
+			require.Equal(t, int64(100), info.PendingRewards)
 		}
 	default:
 		t.Fatal("expected account event to be dispatched")
@@ -1364,25 +1365,21 @@ func TestTrySendEvent_QueueFull(t *testing.T) {
 	require.Equal(t, BLOCKS, event.EvType)
 }
 
-func TestEventsProcessor_GetAllowanceWithPendingRewards(t *testing.T) {
+func TestEventsProcessor_GetPendingRewards(t *testing.T) {
 	t.Parallel()
 
-	t.Run("nil kappsController returns base allowance", func(t *testing.T) {
+	t.Run("nil kappsController returns 0", func(t *testing.T) {
 		t.Parallel()
 
 		ep := createTestEventsProcessor(t)
 
-		userAccount := &mock.UserAccountHandlerStub{
-			GetAllowanceCalled: func() int64 {
-				return 1000
-			},
-		}
+		userAccount := &mock.UserAccountHandlerStub{}
 
-		result := getAllowanceWithPendingRewards(ep.kappsController, userAccount)
-		require.Equal(t, int64(1000), result)
+		result := getPendingRewards(ep.kappsController, userAccount.AddressBytes())
+		require.Equal(t, int64(0), result)
 	})
 
-	t.Run("with pending rewards adds to allowance", func(t *testing.T) {
+	t.Run("returns the pending rewards", func(t *testing.T) {
 		t.Parallel()
 
 		validatorsKapp := &mock.ValidatorsKAppStub{
@@ -1400,19 +1397,16 @@ func TestEventsProcessor_GetAllowanceWithPendingRewards(t *testing.T) {
 		ep := createTestEventsProcessorWithKApp(t, kappController)
 
 		userAccount := &mock.UserAccountHandlerStub{
-			GetAllowanceCalled: func() int64 {
-				return 2000
-			},
 			AddressBytesCalled: func() []byte {
 				return []byte("testaddress")
 			},
 		}
 
-		result := getAllowanceWithPendingRewards(ep.kappsController, userAccount)
-		require.Equal(t, int64(2500), result)
+		result := getPendingRewards(ep.kappsController, userAccount.AddressBytes())
+		require.Equal(t, int64(500), result)
 	})
 
-	t.Run("zero pending rewards returns base allowance", func(t *testing.T) {
+	t.Run("zero pending rewards returns 0", func(t *testing.T) {
 		t.Parallel()
 
 		validatorsKapp := &mock.ValidatorsKAppStub{
@@ -1430,19 +1424,16 @@ func TestEventsProcessor_GetAllowanceWithPendingRewards(t *testing.T) {
 		ep := createTestEventsProcessorWithKApp(t, kappController)
 
 		userAccount := &mock.UserAccountHandlerStub{
-			GetAllowanceCalled: func() int64 {
-				return 3000
-			},
 			AddressBytesCalled: func() []byte {
 				return []byte("testaddress")
 			},
 		}
 
-		result := getAllowanceWithPendingRewards(ep.kappsController, userAccount)
-		require.Equal(t, int64(3000), result)
+		result := getPendingRewards(ep.kappsController, userAccount.AddressBytes())
+		require.Equal(t, int64(0), result)
 	})
 
-	t.Run("error getting pending rewards returns base allowance", func(t *testing.T) {
+	t.Run("error getting pending rewards returns 0", func(t *testing.T) {
 		t.Parallel()
 
 		validatorsKapp := &mock.ValidatorsKAppStub{
@@ -1460,16 +1451,13 @@ func TestEventsProcessor_GetAllowanceWithPendingRewards(t *testing.T) {
 		ep := createTestEventsProcessorWithKApp(t, kappController)
 
 		userAccount := &mock.UserAccountHandlerStub{
-			GetAllowanceCalled: func() int64 {
-				return 4000
-			},
 			AddressBytesCalled: func() []byte {
 				return []byte("testaddress")
 			},
 		}
 
-		result := getAllowanceWithPendingRewards(ep.kappsController, userAccount)
-		require.Equal(t, int64(4000), result)
+		result := getPendingRewards(ep.kappsController, userAccount.AddressBytes())
+		require.Equal(t, int64(0), result)
 	})
 }
 

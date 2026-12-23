@@ -124,3 +124,8 @@ func (a *accountsAdapter) GetNumCheckpoints() uint32 {
 func (a *accountsAdapter) IsInterfaceNil() bool {
 	return a == nil
 }
+
+// PinCommittedState -
+func (a *accountsAdapter) PinCommittedState() (*state.PinnedState, error) {
+	return nil, state.ErrStateRootUnavailable
+}

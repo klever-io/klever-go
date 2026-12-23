@@ -23,6 +23,24 @@ type ElasticProcessorStub struct {
 	SaveAccountsCalled                 func(timestamp int64, acc []*data.Account) error
 	SavePeerAccountCalled              func(account *data.ValidatorAccountInfo) error
 	UpdateProposalsAndParametersCalled func([]string) error
+	PrepareAccountsRewardsCalled       func() (func() ([]data.AccountRewards, error), error)
+	SaveAccountsRewardsCalled          func(rewards []data.AccountRewards) error
+}
+
+// PrepareAccountsRewards -
+func (eim *ElasticProcessorStub) PrepareAccountsRewards() (func() ([]data.AccountRewards, error), error) {
+	if eim.PrepareAccountsRewardsCalled != nil {
+		return eim.PrepareAccountsRewardsCalled()
+	}
+	return nil, nil
+}
+
+// SaveAccountsRewards -
+func (eim *ElasticProcessorStub) SaveAccountsRewards(rewards []data.AccountRewards) error {
+	if eim.SaveAccountsRewardsCalled != nil {
+		return eim.SaveAccountsRewardsCalled(rewards)
+	}
+	return nil
 }
 
 // PrepareBlockData -

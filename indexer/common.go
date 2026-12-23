@@ -2473,14 +2473,39 @@ func serializedDataForUpdateAccounts(accounts map[string]*data.AccountInfo, buff
 			`ctx._source.frozenBalance = params.frozenBalance;`+
 			`ctx._source.unfrozenBalance = params.unfrozenBalance;`+
 			`ctx._source.allowance = params.allowance;`+
+			`ctx._source.pendingRewards = params.pendingRewards;`+
 			`ctx._source.permissions = params.permissions;`+
 			`ctx._source.updatedAt = params.updatedAt;`+
+			// a document created by serializeAccountsRewards has no timestamp yet
+			`if (ctx._source.timestamp == null) {ctx._source.timestamp = params.updatedAt}`+
 			`","lang": "painless","params":`+
-			`{"name": "%s", "nonce": %d, "rootHash": "%s", "balance": %d, "frozenBalance": %d, "unfrozenBalance": %d, "allowance": %d, "permissions": %s, "updatedAt": %d}}}`,
-			converters.JsonEscape(acc.Name), acc.Nonce, acc.RootHash, acc.Balance, acc.FrozenBalance, acc.UnfrozenBalance, acc.Allowance, string(pData), acc.UpdatedAt))
+			`{"name": "%s", "nonce": %d, "rootHash": "%s", "balance": %d, "frozenBalance": %d, "unfrozenBalance": %d, "allowance": %d, "pendingRewards": %d, "permissions": %s, "updatedAt": %d}}}`,
+			converters.JsonEscape(acc.Name), acc.Nonce, acc.RootHash, acc.Balance, acc.FrozenBalance, acc.UnfrozenBalance, acc.Allowance, acc.PendingRewards, string(pData), acc.UpdatedAt))
 
 		err = buffSlice.PutData(metaData, serializedData)
 		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// serializeAccountsRewards updates only the reward fields of the account documents, so that
+// it needs neither the rest of the account nor a lookup of which documents exist. An
+// address without a document gets one, completed when the account is next indexed.
+func serializeAccountsRewards(rewards []data.AccountRewards, buffSlice *data.BufferSlice, index string) error {
+	for _, reward := range rewards {
+		meta := []byte(fmt.Sprintf(`{ "update" : { "_index":"%s", "_id" : "%s" } }%s`, index, reward.Address, "\n"))
+		serializedData, err := json.Marshal(map[string]data.AccountRewards{
+			"doc":    {Allowance: reward.Allowance, PendingRewards: reward.PendingRewards},
+			"upsert": reward,
+		})
+		if err != nil {
+			return err
+		}
+
+		if err = buffSlice.PutData(meta, serializedData); err != nil {
 			return err
 		}
 	}

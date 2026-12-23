@@ -1094,6 +1094,25 @@ func Test_serializedDataForUpdateAccounts(t *testing.T) {
 		}
 	})
 
+	t.Run("WritesAllowanceAndPendingRewardsTogether", func(t *testing.T) {
+		accounts := map[string]*data.AccountInfo{"addr": {Address: "addr", Allowance: 50, PendingRewards: 100}}
+
+		buffSlice := data.NewBufferSlice(data.DefaultMaxBulkSize)
+		require.NoError(t, serializedDataForUpdateAccounts(accounts, buffSlice, index))
+
+		var doc struct {
+			Script struct {
+				Source string           `json:"source"`
+				Params data.AccountInfo `json:"params"`
+			} `json:"script"`
+		}
+		require.NoError(t, json.Unmarshal(splitNDJSON(buffSlice.Buffers()[0].Bytes())[1], &doc))
+		require.Contains(t, doc.Script.Source, "ctx._source.allowance = params.allowance;")
+		require.Contains(t, doc.Script.Source, "ctx._source.pendingRewards = params.pendingRewards;")
+		require.Equal(t, int64(50), doc.Script.Params.Allowance)
+		require.Equal(t, int64(100), doc.Script.Params.PendingRewards)
+	})
+
 	t.Run("ValidNameRoundTrips", func(t *testing.T) {
 		for _, name := range []string{"alice", "Klever ❤", "name with spaces", ""} {
 			accounts := map[string]*data.AccountInfo{

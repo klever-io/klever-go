@@ -1,0 +1,64 @@
+package state_test
+
+import (
+	"testing"
+
+	"github.com/klever-io/klever-go/common"
+	"github.com/klever-io/klever-go/common/mock"
+	"github.com/klever-io/klever-go/data"
+	"github.com/klever-io/klever-go/data/state"
+	"github.com/stretchr/testify/require"
+)
+
+func TestAccountsDB_PinCommittedStateOutlivesPruning(t *testing.T) {
+	t.Parallel()
+
+	adb := newPruningProofAccountsDB(t, mock.NewMemDbMock(), &mock.ProtobufMarshalizerMock{})
+	_, err := adb.PinCommittedState()
+	require.ErrorIs(t, err, state.ErrStateRootUnavailable, "nothing is committed yet")
+
+	address := make([]byte, 32)
+	address[0] = 1
+	// changes the account and prunes the root before the change, as a new block does
+	commit := func() []byte {
+		oldRoot, err := adb.RootHash()
+		require.NoError(t, err)
+		putBalance(t, adb, address, 10)
+		newRoot, err := adb.Commit()
+		require.NoError(t, err)
+		adb.CancelPrune(newRoot, data.NewRoot)
+		adb.PruneTrie(oldRoot, data.OldRoot)
+		return newRoot
+	}
+	requireBalance := func(pinned *state.PinnedState, want int64) {
+		t.Helper()
+		account, err := pinned.GetAccount(address)
+		require.NoError(t, err)
+		require.Equal(t, want, account.(state.UserAccountHandler).GetBalance(nil, false))
+	}
+
+	pinnedRoot := commit()
+	pinned, err := adb.PinCommittedState()
+	require.NoError(t, err)
+	commit()
+	commit()
+
+	requireBalance(pinned, 10)
+	require.True(t, adb.IsRootHashAvailable(pinnedRoot))
+	require.Equal(t, 0, adb.NumTrackedDataTries())
+	_, err = pinned.GetAccount(make([]byte, 32))
+	require.ErrorIs(t, err, common.ErrAccNotFound)
+
+	pinned.Release()
+	pinned.Release()
+	commit()
+	require.False(t, adb.IsRootHashAvailable(pinnedRoot), "pruning must resume")
+
+	// a second Release must not undo another pin
+	other, err := adb.PinCommittedState()
+	require.NoError(t, err)
+	pinned.Release()
+	commit()
+	requireBalance(other, 40)
+	other.Release()
+}
