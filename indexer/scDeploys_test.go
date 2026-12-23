@@ -85,6 +85,7 @@ func TestSaveTransactions_ContractCountCarriesTheBlock(t *testing.T) {
 }
 
 // The rules that skip a repeat run inside Elasticsearch, so this only checks that they are sent.
+// TestSCDeploys_BlockSentAgainIntegration runs them.
 func TestSCDeploysScripts_SkipWhatIsAlreadyIndexed(t *testing.T) {
 	t.Parallel()
 
@@ -105,10 +106,35 @@ func TestSCDeploysScripts_SkipWhatIsAlreadyIndexed(t *testing.T) {
 	require.Contains(t, count, "if (ctx._source.lastCountedBlock == params.block) {ctx.op = 'none';} else {")
 	require.Contains(t, count, "ctx._source.lastCountedBlock = params.block;")
 
-	payload, err := serializeDeploy(&data.ScDeployInfo{TxHash: "deploy"})
+	payload, err := serializeDeploys([]*data.ScDeployInfo{{TxHash: "deploy"}})
 	require.NoError(t, err)
 	deploy := script(payload)
-	require.Contains(t, deploy, "boolean known = ctx._source.deployTxHash == params.elem.upgradeTxHash;")
-	require.Contains(t, deploy, "if (upgrade.upgradeTxHash == params.elem.upgradeTxHash) {known = true;}")
-	require.Contains(t, deploy, "if (known) {ctx.op = 'none';} else {ctx._source.upgrades.add(params.elem);}")
+	require.Contains(t, deploy, "if (ctx._source.deployTxHash == event.upgradeTxHash) {known = ctx._source;}")
+	require.Contains(t, deploy, "if (upgrade.upgradeTxHash == event.upgradeTxHash) {known = upgrade;}")
+	require.Contains(t, deploy, "if (known == null) {ctx._source.upgrades.add(event);")
+	require.Contains(t, deploy, "if (!changed) {ctx.op = 'none';}")
+}
+
+func TestSerializeDeploys_KeepsEveryTransactionOnce(t *testing.T) {
+	t.Parallel()
+
+	payload, err := serializeDeploys([]*data.ScDeployInfo{
+		{TxHash: "d", Creator: "a", Timestamp: 5}, {TxHash: "d", Creator: "a", Timestamp: 5},
+		{TxHash: "u1", Creator: "b", Timestamp: 5}, {TxHash: "u2", Creator: "c", Timestamp: 5}, {TxHash: "u2", Creator: "c", Timestamp: 5},
+	})
+	require.NoError(t, err)
+
+	var update struct {
+		Script struct {
+			Params struct {
+				Events []data.Upgrade `json:"events"`
+			} `json:"params"`
+		} `json:"script"`
+		Upsert data.ScDeployInfo `json:"upsert"`
+	}
+	require.NoError(t, json.Unmarshal(payload, &update))
+
+	u1, u2 := data.Upgrade{TxHash: "u1", Upgrader: "b", Timestamp: 5}, data.Upgrade{TxHash: "u2", Upgrader: "c", Timestamp: 5}
+	require.Equal(t, []data.Upgrade{{TxHash: "d", Upgrader: "a", Timestamp: 5}, u1, u2}, update.Script.Params.Events)
+	require.Equal(t, data.ScDeployInfo{TxHash: "d", Creator: "a", Timestamp: 5, Upgrades: []*data.Upgrade{&u1, &u2}}, update.Upsert)
 }

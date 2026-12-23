@@ -3,6 +3,7 @@ package logsevents_test
 import (
 	"bytes"
 	"encoding/hex"
+	"fmt"
 	"testing"
 
 	"github.com/klever-io/klever-go/common/mock"
@@ -18,7 +19,7 @@ import (
 
 const testAddressLen = 32
 
-func extractSCDeploys(t *testing.T, event *transaction.Event) map[string]*data.ScDeployInfo {
+func extractSCDeploys(t *testing.T, events ...*transaction.Event) map[string][]*data.ScDeployInfo {
 	t.Helper()
 
 	processor, err := logsevents.NewLogsAndEventsProcessor(logsevents.ArgsLogsAndEventsProcessor{
@@ -28,16 +29,12 @@ func extractSCDeploys(t *testing.T, event *transaction.Event) map[string]*data.S
 	})
 	require.NoError(t, err)
 
-	pool := &indexer.Pool{
-		Logs: []*coreData.LogData{
-			{
-				LogHandler: &transaction.Log{
-					Address: event.Address,
-					Events:  []*transaction.Event{event},
-				},
-				TxHash: "txHash",
-			},
-		},
+	pool := &indexer.Pool{}
+	for i, event := range events {
+		pool.Logs = append(pool.Logs, &coreData.LogData{
+			LogHandler: &transaction.Log{Address: event.Address, Events: []*transaction.Event{event}},
+			TxHash:     fmt.Sprintf("txHash%d", i),
+		})
 	}
 
 	return processor.ExtractDataFromLogs(pool, nil, 1234).ScDeploys
@@ -57,10 +54,10 @@ func TestSCDeploysProcessor_SystemLogGate(t *testing.T) {
 			})
 
 			require.Len(t, scDeploys, 1)
-			info := scDeploys[hex.EncodeToString(scAddress)]
-			require.NotNil(t, info)
+			require.Len(t, scDeploys[hex.EncodeToString(scAddress)], 1)
+			info := scDeploys[hex.EncodeToString(scAddress)][0]
 			assert.Equal(t, hex.EncodeToString(creator), info.Creator)
-			assert.Equal(t, hex.EncodeToString([]byte("txHash")), info.TxHash)
+			assert.Equal(t, hex.EncodeToString([]byte("txHash0")), info.TxHash)
 			assert.Equal(t, uint64(1234), info.Timestamp)
 		})
 
@@ -75,6 +72,29 @@ func TestSCDeploysProcessor_SystemLogGate(t *testing.T) {
 			assert.Empty(t, scDeploys)
 		})
 	}
+}
+
+func TestSCDeploysProcessor_KeepsEveryEventInOrder(t *testing.T) {
+	scAddress := bytes.Repeat([]byte{1}, testAddressLen)
+	event := func(identifier string) *transaction.Event {
+		return &transaction.Event{
+			Address:     scAddress,
+			Identifier:  []byte(identifier),
+			Topics:      [][]byte{scAddress, bytes.Repeat([]byte{2}, testAddressLen)},
+			IsSystemLog: true,
+		}
+	}
+
+	scDeploys := extractSCDeploys(t,
+		event(core.SCDeployIdentifier), event(core.SCUpgradeIdentifier), event(core.SCUpgradeIdentifier))
+
+	hashes := make([]string, 0)
+	for _, info := range scDeploys[hex.EncodeToString(scAddress)] {
+		hash, err := hex.DecodeString(info.TxHash)
+		require.NoError(t, err)
+		hashes = append(hashes, string(hash))
+	}
+	require.Equal(t, []string{"txHash0", "txHash1", "txHash2"}, hashes)
 }
 
 func TestSCDeploysProcessor_WrongSizeTopics(t *testing.T) {

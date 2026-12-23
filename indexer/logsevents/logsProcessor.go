@@ -21,7 +21,7 @@ import (
 type logsData struct {
 	timestamp int64
 	txsMap    map[string]*data.Transaction
-	scDeploys map[string]*data.ScDeployInfo
+	scDeploys map[string][]*data.ScDeployInfo
 	alteredSC data.AlteredSmartContractsHandler
 	// encodedSC caches raw contract address -> bech32 for one extract call, so a contract
 	// repeated across a block's logs is encoded once. It lives in logsData, which
@@ -172,7 +172,7 @@ func newLogsData(
 
 	ld.txsMap = converters.ConvertTxsSliceIntoMap(txs)
 	ld.timestamp = timestamp
-	ld.scDeploys = make(map[string]*data.ScDeployInfo)
+	ld.scDeploys = make(map[string][]*data.ScDeployInfo)
 	ld.alteredSC = data.NewAlteredSmartContracts()
 	ld.encodedSC = make(map[string]string)
 
@@ -295,7 +295,7 @@ func (lep *logsAndEventsProcessor) prepareLogsForDB(
 
 type argsProcessEvent struct {
 	txHashHexEncoded string
-	scDeploys        map[string]*data.ScDeployInfo
+	scDeploys        map[string][]*data.ScDeployInfo
 	txs              map[string]*data.Transaction
 	event            transaction.EventHandler
 	timestamp        int64

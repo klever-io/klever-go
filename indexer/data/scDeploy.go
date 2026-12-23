@@ -20,6 +20,7 @@ type Upgrade struct {
 
 // PreparedLogsResults is the DTO that holds all the results after processing
 type PreparedLogsResults struct {
-	ScDeploys  map[string]*ScDeployInfo
+	// ScDeploys holds the deploy and upgrades of each contract, in execution order
+	ScDeploys  map[string][]*ScDeployInfo
 	AlteredSCs AlteredSmartContractsHandler
 }

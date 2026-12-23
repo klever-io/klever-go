@@ -926,11 +926,15 @@ func SerializeLogs(logs []*data.Logs, buffSlice *data.BufferSlice, index string)
 }
 
 // SerializeSCDeploys will serialize the provided smart contract deploys in a way that Elasticsearch expects a bulk request
-func SerializeSCDeploys(deploys map[string]*data.ScDeployInfo, buffSlice *data.BufferSlice, index string) error {
-	for scAddr, deployInfo := range deploys {
+func SerializeSCDeploys(deploys map[string][]*data.ScDeployInfo, buffSlice *data.BufferSlice, index string) error {
+	for scAddr, contractDeploys := range deploys {
+		if len(contractDeploys) == 0 {
+			continue
+		}
+
 		meta := []byte(fmt.Sprintf(`{ "update" : { "_index":"%s", "_id" : "%s" } }%s`, index, converters.JsonEscape(scAddr), "\n"))
 
-		serializedData, err := serializeDeploy(deployInfo)
+		serializedData, err := serializeDeploys(contractDeploys)
 		if err != nil {
 			return err
 		}
@@ -989,48 +993,74 @@ func SerializeAlteredSmartContracts(alteredSCs map[string][]*data.AlteredSmartCo
 	return nil
 }
 
-// serializeDeploy creates the contract's document or, when it exists, adds an upgrade to it. A
-// transaction the document already lists is skipped, so a block can be sent again.
-func serializeDeploy(deployInfo *data.ScDeployInfo) ([]byte, error) {
-	deployInfo.Upgrades = make([]*data.Upgrade, 0)
-	deployInfo.TotalTransactions = uint64(0)
-	serializedData, errPrepareD := json.Marshal(deployInfo)
-	if errPrepareD != nil {
-		return nil, errPrepareD
+// serializeDeploys creates the contract's document from its first event or, when the document
+// exists, adds the events to its upgrades. A transaction the document already lists only has its
+// timestamp refreshed, so a block can be sent again and a replacement block corrects the time.
+func serializeDeploys(deploys []*data.ScDeployInfo) ([]byte, error) {
+	document := &data.ScDeployInfo{
+		TxHash:    deploys[0].TxHash,
+		Creator:   deploys[0].Creator,
+		Timestamp: deploys[0].Timestamp,
+		Upgrades:  make([]*data.Upgrade, 0),
+	}
+	events := make([]*data.Upgrade, 0, len(deploys))
+	listed := make(map[string]struct{}, len(deploys))
+	for i, deploy := range deploys {
+		// one transaction can deploy a contract and upgrade it, or upgrade it twice
+		if _, ok := listed[deploy.TxHash]; ok {
+			continue
+		}
+		listed[deploy.TxHash] = struct{}{}
+
+		event := &data.Upgrade{TxHash: deploy.TxHash, Upgrader: deploy.Creator, Timestamp: deploy.Timestamp}
+		events = append(events, event)
+		if i > 0 {
+			document.Upgrades = append(document.Upgrades, event)
+		}
 	}
 
-	upgradeData := &data.Upgrade{
-		TxHash:    deployInfo.TxHash,
-		Upgrader:  deployInfo.Creator,
-		Timestamp: deployInfo.Timestamp,
+	documentSerialized, err := json.Marshal(document)
+	if err != nil {
+		return nil, err
 	}
-	upgradeSerialized, errPrepareU := json.Marshal(upgradeData)
-	if errPrepareU != nil {
-		return nil, errPrepareU
+	eventsSerialized, err := json.Marshal(events)
+	if err != nil {
+		return nil, err
 	}
 
 	codeToExecute := `
-		boolean known = ctx._source.deployTxHash == params.elem.upgradeTxHash;
+		boolean changed = false;
 		if (ctx._source.upgrades == null) {
 			ctx._source.upgrades = [];
 		}
-		for (def upgrade : ctx._source.upgrades) {
-			if (upgrade.upgradeTxHash == params.elem.upgradeTxHash) {
-				known = true;
+		for (def event : params.events) {
+			def known = null;
+			if (ctx._source.deployTxHash == event.upgradeTxHash) {
+				known = ctx._source;
+			}
+			for (def upgrade : ctx._source.upgrades) {
+				if (upgrade.upgradeTxHash == event.upgradeTxHash) {
+					known = upgrade;
+				}
+			}
+			if (known == null) {
+				ctx._source.upgrades.add(event);
+				changed = true;
+			} else if (known.timestamp != event.timestamp) {
+				known.timestamp = event.timestamp;
+				changed = true;
 			}
 		}
-		if (known) {
+		if (!changed) {
 			ctx.op = 'none';
-		} else {
-			ctx._source.upgrades.add(params.elem);
 		}
 `
 	serializedDataStr := fmt.Sprintf(`{"script": {`+
 		`"source": "%s",`+
 		`"lang": "painless",`+
-		`"params": {"elem": %s}},`+
+		`"params": {"events": %s}},`+
 		`"upsert": %s}`,
-		converters.FormatPainlessSource(codeToExecute), string(upgradeSerialized), string(serializedData))
+		converters.FormatPainlessSource(codeToExecute), string(eventsSerialized), string(documentSerialized))
 
 	return []byte(serializedDataStr), nil
 }
