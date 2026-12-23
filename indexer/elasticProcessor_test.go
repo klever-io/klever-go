@@ -2825,3 +2825,36 @@ func TestCapProposalVotersIsStableWhenAmountsTie(t *testing.T) {
 		require.NotContains(t, first, hex.EncodeToString(voterAddress(i)))
 	}
 }
+
+// The epoch index is created by the first document written to it, so only a template that matches
+// its name keeps a validator name that looks like a date from setting the type of the field.
+func TestNewElasticProcessor_EpochTemplateDoesNotGuessDates(t *testing.T) {
+	t.Parallel()
+
+	for _, useKibana := range []bool{true, false} {
+		args := createMockElasticProcessorArgs()
+		args.UseKibana = useKibana
+		indexTemplates, _, err := GetElasticTemplatesAndPolicies(useKibana)
+		require.NoError(t, err)
+		args.IndexTemplates = indexTemplates
+
+		var created struct {
+			Patterns []string `json:"index_patterns"`
+			Mappings struct {
+				DateDetection *bool `json:"date_detection"`
+			} `json:"mappings"`
+		}
+		args.DBClient = &imock.DatabaseWriterStub{CheckAndCreateTemplateCalled: func(name string, template *bytes.Buffer) error {
+			if name != epochIndex {
+				return nil
+			}
+			return json.Unmarshal(template.Bytes(), &created)
+		}}
+		_, err = NewElasticProcessor(args)
+		require.NoError(t, err)
+
+		require.Contains(t, created.Patterns, epochIndex)
+		require.NotNil(t, created.Mappings.DateDetection)
+		require.False(t, *created.Mappings.DateDetection)
+	}
+}

@@ -12,6 +12,7 @@ import (
 
 // DatabaseWriterStub -
 type DatabaseWriterStub struct {
+	CheckAndCreateTemplateCalled     func(templateName string, template *bytes.Buffer) error
 	CheckAndCreateAliasedIndexCalled func(alias string, index string, body templates.Object) error
 	DocExistsCalled                  func(index string, id string) bool
 	GetCalled                        func(index string, id string) (templates.Object, error)
@@ -143,7 +144,10 @@ func (dwm *DatabaseWriterStub) CheckAndCreateAliasedIndex(alias string, index st
 }
 
 // CheckAndCreateTemplate -
-func (dwm *DatabaseWriterStub) CheckAndCreateTemplate(_ string, _ *bytes.Buffer) error {
+func (dwm *DatabaseWriterStub) CheckAndCreateTemplate(templateName string, template *bytes.Buffer) error {
+	if dwm.CheckAndCreateTemplateCalled != nil {
+		return dwm.CheckAndCreateTemplateCalled(templateName, template)
+	}
 	return nil
 }
 

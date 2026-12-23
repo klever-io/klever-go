@@ -251,6 +251,7 @@ func (ei *elasticProcessor) createIndexTemplates(indexTemplates map[string]*byte
 		peersAccountsIndex,
 		kdaPoolsIndex,
 		iTOsIndex,
+		epochIndex,
 	}
 	for _, index := range indexes {
 		indexTemplate := getTemplateByName(index, indexTemplates)
