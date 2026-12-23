@@ -2,6 +2,7 @@ package multisig_test
 
 import (
 	"encoding/hex"
+	"strings"
 	"testing"
 
 	"github.com/herumi/bls-go-binary/bls"
@@ -953,11 +954,9 @@ func Test_ScalarMulPkOK(t *testing.T) {
 	scalarHexStr := mclScalar.GetString(16)
 	scalarBytes := make([]byte, 32)
 
-	// odd length hex string fails hex decoding, so make it even
-	if len(scalarHexStr)%2 != 0 {
-		scalarHexStr = "0" + scalarHexStr
-	}
-	scalarHexStr = "1" + scalarHexStr[1:] //make the first byte non 0 (resulting value will be 32 bytes long in all cases)
+	// GetString leaves out leading zeros, so put them back to always have 32 bytes
+	scalarHexStr = strings.Repeat("0", 2*len(scalarBytes)-len(scalarHexStr)) + scalarHexStr
+	scalarHexStr = "1" + scalarHexStr[1:] // make the first byte non 0
 
 	nb, err := hex.Decode(scalarBytes, []byte(scalarHexStr))
 	require.Nil(t, err)
