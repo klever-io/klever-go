@@ -12,6 +12,7 @@ import (
 	"github.com/klever-io/klever-go/data/endProcess"
 	"github.com/klever-io/klever-go/storage"
 	"github.com/klever-io/klever-go/tools/check"
+	"github.com/klever-io/klever-go/tools/typeConverters/uint64ByteSlice"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -24,8 +25,15 @@ func createMockSliceResolverArg() ArgSliceResolver {
 		Marshalizer:              &mock.MarshalizerMock{},
 		ManualEpochStartNotifier: &mock.ManualEpochStartNotifierStub{},
 		ChanGracefullyClose:      make(chan endProcess.ArgEndProcess),
+		MissingDataExplainer:     explainerStub(func(cause error) error { return cause }),
 	}
 }
+
+type explainerStub func(cause error) error
+
+func (e explainerStub) ExplainMissingData(cause error) error { return e(cause) }
+
+func (e explainerStub) IsInterfaceNil() bool { return e == nil }
 
 func TestNewSliceResolver_NilMessengerShouldErr(t *testing.T) {
 	t.Parallel()
@@ -293,5 +301,84 @@ func TestSliceResolver_RequestDataFromHashArrayKeepsAnEarlierUnreadableSource(t 
 		assert.Equal(t, core.ImportFailed, argClose.Reason)
 	case <-time.After(timeout):
 		assert.Fail(t, "did not write on end chan")
+	}
+}
+
+func TestNewSliceResolver_NilMissingDataExplainerShouldErr(t *testing.T) {
+	t.Parallel()
+
+	arg := createMockSliceResolverArg()
+	arg.MissingDataExplainer = nil
+
+	sr, err := NewSliceResolver(arg)
+
+	assert.Equal(t, common.ErrNilMissingDataExplainer, err)
+	assert.True(t, check.IfNil(sr))
+}
+
+// A transaction that is missing although the source lists later blocks ends the import as failed,
+// one that is missing at the end of the source ends it as complete.
+func TestSliceResolver_MissingTransaction(t *testing.T) {
+	t.Parallel()
+
+	const requestedNonce = uint64(5)
+	requests := map[string]func(sr *sliceResolver) error{
+		"one hash":       func(sr *sliceResolver) error { return sr.RequestDataFromHash([]byte("hash"), 0) },
+		"several hashes": func(sr *sliceResolver) error { return sr.RequestDataFromHashArray([][]byte{[]byte("hash")}, 0) },
+	}
+	sources := map[string]struct {
+		lastNonce uint64
+		reason    string
+	}{
+		"later blocks are listed":       {requestedNonce + incompleteSourceMargin, core.ImportFailed},
+		"the source ends in the margin": {requestedNonce + incompleteSourceMargin - 1, core.ImportComplete},
+	}
+
+	for requestName, request := range requests {
+		for sourceName, source := range sources {
+			t.Run(requestName+", "+sourceName, func(t *testing.T) {
+				t.Parallel()
+
+				converter := uint64ByteSlice.NewBigEndianConverter()
+				argHeader := createMockHeaderResolverArg()
+				argHeader.NonceConverter = converter
+				argHeader.Messenger = &mock.MessageHandlerStub{
+					SendToConnectedPeerCalled: func(string, []byte, core.PeerID) error { return nil },
+				}
+				argHeader.HeadersNoncesStorage = &mock.StorerStub{
+					GetCalled: func([]byte) ([]byte, error) { return nil, storage.ErrKeyNotFound },
+					SearchFirstCalled: func(key []byte) ([]byte, error) {
+						nonce, err := converter.ToUint64(key)
+						if err != nil || nonce > source.lastNonce {
+							return nil, storage.ErrKeyNotFound
+						}
+						return []byte("header hash"), nil
+					},
+				}
+				argHeader.HdrStorage = &mock.StorerStub{
+					SearchFirstCalled: func([]byte) ([]byte, error) { return []byte("header"), nil },
+				}
+				hdrRes, err := NewHeaderResolver(argHeader)
+				assert.NoError(t, err)
+				assert.NoError(t, hdrRes.RequestDataFromNonce(requestedNonce, 0))
+
+				arg := createMockSliceResolverArg()
+				arg.Storage = &mock.StorerStub{
+					GetCalled: func([]byte) ([]byte, error) { return nil, storage.ErrKeyNotFound },
+				}
+				arg.ChanGracefullyClose = make(chan endProcess.ArgEndProcess, 1)
+				arg.MissingDataExplainer = hdrRes
+				sr, err := NewSliceResolver(arg)
+				assert.NoError(t, err)
+
+				assert.ErrorIs(t, request(sr), storage.ErrKeyNotFound)
+				select {
+				case argClose := <-arg.ChanGracefullyClose:
+					assert.Equal(t, source.reason, argClose.Reason)
+				case <-time.After(timeout):
+					assert.Fail(t, "did not write on end chan")
+				}
+			})
+		}
 	}
 }

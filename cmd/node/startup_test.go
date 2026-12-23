@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"flag"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/klever-io/klever-go/common"
 	"github.com/klever-io/klever-go/config"
 	"github.com/klever-io/klever-go/core"
+	processSync "github.com/klever-io/klever-go/core/process/sync"
 	"github.com/klever-io/klever-go/data/endProcess"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli"
@@ -294,17 +296,21 @@ type flusherStub func(ctx context.Context) error
 
 func (f flusherStub) Flush(ctx context.Context) error { return f(ctx) }
 
-func TestFlushIndexerAfterImport_OnlyWhenAnImportStopsByItself(t *testing.T) {
+type syncStopperStub func(ctx context.Context) error
+
+func (s syncStopperStub) StopSyncing(ctx context.Context) error { return s(ctx) }
+
+func TestFinishImport_OnlyWhenAnImportStopsByItself(t *testing.T) {
 	t.Parallel()
 
 	for name, tt := range map[string]struct {
 		importDB bool
 		reason   string
-		want     bool
+		want     []string
 	}{
-		"import at its end":              {importDB: true, reason: core.ImportComplete, want: true},
-		"import that failed":             {importDB: true, reason: core.ImportFailed, want: true},
-		"import that reached sync-until": {importDB: true, reason: "EndSyncUntil", want: true},
+		"import at its end":              {importDB: true, reason: core.ImportComplete, want: []string{"stop", "flush"}},
+		"import that failed":             {importDB: true, reason: core.ImportFailed, want: []string{"stop", "flush"}},
+		"import that reached sync-until": {importDB: true, reason: "EndSyncUntil", want: []string{"stop", "flush"}},
 		"import stopped by a signal":     {importDB: true},
 		"live node that restarts itself": {reason: "alarm"},
 		"live node stopped by a signal":  {},
@@ -312,46 +318,125 @@ func TestFlushIndexerAfterImport_OnlyWhenAnImportStopsByItself(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			flushed := false
-			flusher := flusherStub(func(context.Context) error {
-				flushed = true
-				return nil
-			})
-			err := flushIndexerAfterImport(logger.GetOrCreate("test"), flusher, tt.importDB,
-				endProcess.ArgEndProcess{Reason: tt.reason}, make(chan os.Signal))
+			var calls []string
+			record := func(call string) func(context.Context) error {
+				return func(context.Context) error {
+					calls = append(calls, call)
+					return nil
+				}
+			}
+			err := finishImport(logger.GetOrCreate("test"), syncStopperStub(record("stop")), flusherStub(record("flush")),
+				tt.importDB, endProcess.ArgEndProcess{Reason: tt.reason}, make(chan os.Signal))
 			require.NoError(t, err)
-			require.Equal(t, tt.want, flushed)
+			require.Equal(t, tt.want, calls, "the sync loop must have ended before the flush")
 		})
 	}
 }
 
-func TestFlushIndexerAfterImport_ASignalEndsTheWaitWithAnError(t *testing.T) {
-	t.Parallel()
-
-	sigs := make(chan os.Signal, 1)
-	sigs <- os.Interrupt
-	flusher := flusherStub(func(ctx context.Context) error {
-		<-ctx.Done()
-		return ctx.Err()
-	})
-	err := flushIndexerAfterImport(logger.GetOrCreate("test"), flusher, true,
-		endProcess.ArgEndProcess{Reason: core.ImportComplete}, sigs)
-	require.ErrorIs(t, err, context.Canceled)
+func waitForContext(ctx context.Context) error {
+	<-ctx.Done()
+	return ctx.Err()
 }
 
-type syncStopperStub func(maxWait time.Duration) error
+func TestFinishImport_ASignalEndsTheWaitWithAnError(t *testing.T) {
+	t.Parallel()
 
-func (s syncStopperStub) StopSyncing(maxWait time.Duration) error { return s(maxWait) }
+	finish := func(stopper syncStopperStub, flusher flusherStub) error {
+		sigs := make(chan os.Signal, 1)
+		sigs <- os.Interrupt
+		return finishImport(logger.GetOrCreate("test"), stopper, flusher, true,
+			endProcess.ArgEndProcess{Reason: core.ImportComplete}, sigs)
+	}
+
+	t.Run("while the indexer is flushed", func(t *testing.T) {
+		t.Parallel()
+
+		stopped := func(context.Context) error { return nil }
+		require.ErrorIs(t, finish(stopped, waitForContext), context.Canceled)
+	})
+
+	t.Run("while the sync loop ends", func(t *testing.T) {
+		t.Parallel()
+
+		mustNotFlush := func(context.Context) error {
+			t.Error("the indexer was flushed while blocks could still be handed to it")
+			return nil
+		}
+		require.ErrorIs(t, finish(waitForContext, mustNotFlush), context.Canceled)
+	})
+}
 
 func TestImportSyncCloser(t *testing.T) {
 	t.Parallel()
 
-	errStop := errors.New("still syncing")
-	stopper := syncStopperStub(func(maxWait time.Duration) error {
-		require.Less(t, maxWait, maxTimeToClose, "the databases still have to close after the wait")
-		return errStop
+	t.Run("outside import mode there is nothing to close", func(t *testing.T) {
+		t.Parallel()
+
+		require.Nil(t, importSyncCloser(syncStopperStub(waitForContext), closerFunc(nil), false))
 	})
 
-	require.Nil(t, importSyncCloser(stopper, false))
-	require.ErrorIs(t, importSyncCloser(stopper, true).Close(), errStop)
+	t.Run("a loop that ends leaves the indexer open", func(t *testing.T) {
+		t.Parallel()
+
+		stopper := syncStopperStub(func(ctx context.Context) error {
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok)
+			require.Less(t, time.Until(deadline), maxTimeToClose, "the databases still have to close after the wait")
+			return nil
+		})
+		indexer := closerFunc(func() error {
+			t.Error("the indexer was closed")
+			return nil
+		})
+		require.NoError(t, importSyncCloser(stopper, indexer, true).Close())
+	})
+
+	t.Run("a loop that waits for the indexer ends once that is closed", func(t *testing.T) {
+		t.Parallel()
+
+		closed := false
+		stopper := syncStopperStub(func(context.Context) error {
+			if closed {
+				return nil
+			}
+			return processSync.ErrSyncNotStopped
+		})
+		indexer := closerFunc(func() error {
+			closed = true
+			return nil
+		})
+		require.NoError(t, importSyncCloser(stopper, indexer, true).Close())
+	})
+
+	t.Run("a loop that does not end is reported", func(t *testing.T) {
+		t.Parallel()
+
+		stopper := syncStopperStub(func(context.Context) error { return processSync.ErrSyncNotStopped })
+		indexer := closerFunc(func() error { return nil })
+		require.ErrorIs(t, importSyncCloser(stopper, indexer, true).Close(), processSync.ErrSyncNotStopped)
+	})
+}
+
+func TestCloseAllComponents_KeepsTheDatabasesOpenUnderABlock(t *testing.T) {
+	t.Parallel()
+
+	closers := []io.Closer{
+		closerFunc(func() error { return processSync.ErrSyncNotStopped }),
+		nil,
+		closerFunc(func() error { return nil }),
+	}
+	mustNotClose := closerFunc(func() error {
+		t.Error("closed although a block was still being written")
+		return nil
+	})
+
+	err := closeAllComponents(logger.GetOrCreate("test"), mustNotClose, nil, nil, nil, closers)
+	require.ErrorIs(t, err, processSync.ErrSyncNotStopped)
+}
+
+func TestCloseBackground_OtherErrorsDoNotKeepTheDatabasesOpen(t *testing.T) {
+	t.Parallel()
+
+	closers := []io.Closer{closerFunc(func() error { return errors.New("close failed") })}
+	require.NoError(t, closeBackground(logger.GetOrCreate("test"), closers))
 }

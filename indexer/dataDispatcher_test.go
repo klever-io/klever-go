@@ -321,3 +321,32 @@ func TestExtractErrorFromBulk_FindsARejectionAfterOtherFailures(t *testing.T) {
 	require.Equal(t, []RejectedDocument{{Index: "i", ID: "bad", Reason: "t: r"}}, rejected.Documents)
 	require.Equal(t, numOfErrorsToExtractBulkResponse, strings.Count(err.Error(), `"busy"`))
 }
+
+// A block that is being committed waits here while Elasticsearch does not answer. Closing the
+// dispatcher has to let it finish, so that the node can close its databases.
+func TestDataDispatcher_CloseEndsTheWaitForRoomInTheQueue(t *testing.T) {
+	t.Parallel()
+
+	dispatcher, err := NewDataDispatcher(1, &mock.AppStatusHandlerStub{})
+	require.NoError(t, err)
+	item := workItems.NewItemFlushed(make(chan struct{}))
+	dispatcher.Add(item)
+
+	added := make(chan struct{})
+	go func() {
+		dispatcher.Add(item)
+		close(added)
+	}()
+	select {
+	case <-added:
+		require.Fail(t, "it must wait while the queue is full")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	require.NoError(t, dispatcher.Close())
+	select {
+	case <-added:
+	case <-time.After(10 * time.Second):
+		require.Fail(t, "it must not wait once the dispatcher is closed")
+	}
+}

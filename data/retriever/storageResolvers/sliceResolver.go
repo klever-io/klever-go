@@ -19,6 +19,12 @@ import (
 // maxBuffToSend represents max buffer size to send in bytes
 const maxBuffToSend = 1 << 18 //256KB
 
+// MissingDataExplainer tells why something was not found in the source of an import
+type MissingDataExplainer interface {
+	ExplainMissingData(cause error) error
+	IsInterfaceNil() bool
+}
+
 // ArgSliceResolver is the argument structure used to create a new sliceResolver instance
 type ArgSliceResolver struct {
 	Messenger                retriever.MessageHandler
@@ -29,10 +35,12 @@ type ArgSliceResolver struct {
 	ManualEpochStartNotifier retriever.ManualEpochStartNotifier
 	ChanGracefullyClose      chan endProcess.ArgEndProcess
 	DelayBeforeGracefulClose time.Duration
+	MissingDataExplainer     MissingDataExplainer
 }
 
 type sliceResolver struct {
 	*storageResolver
+	explainer   MissingDataExplainer
 	storage     storage.Storer
 	dataPacker  retriever.DataPacker
 	marshalizer marshal.Marshalizer
@@ -58,6 +66,9 @@ func NewSliceResolver(arg ArgSliceResolver) (*sliceResolver, error) {
 	if arg.ChanGracefullyClose == nil {
 		return nil, common.ErrNilGracefullyCloseChannel
 	}
+	if check.IfNil(arg.MissingDataExplainer) {
+		return nil, common.ErrNilMissingDataExplainer
+	}
 
 	return &sliceResolver{
 		storageResolver: &storageResolver{
@@ -67,6 +78,7 @@ func NewSliceResolver(arg ArgSliceResolver) (*sliceResolver, error) {
 			chanGracefullyClose:      arg.ChanGracefullyClose,
 			delayBeforeGracefulClose: arg.DelayBeforeGracefulClose,
 		},
+		explainer:   arg.MissingDataExplainer,
 		storage:     arg.Storage,
 		dataPacker:  arg.DataPacker,
 		marshalizer: arg.Marshalizer,
@@ -77,7 +89,7 @@ func NewSliceResolver(arg ArgSliceResolver) (*sliceResolver, error) {
 func (sliceRes *sliceResolver) RequestDataFromHash(hash []byte, _ uint32) error {
 	mb, err := sliceRes.storage.Get(hash)
 	if err != nil {
-		sliceRes.signalGracefullyClose(err)
+		sliceRes.signalGracefullyClose(sliceRes.explainer.ExplainMissingData(err))
 
 		return err
 	}
@@ -135,7 +147,7 @@ func (sliceRes *sliceResolver) RequestDataFromHashArray(hashes [][]byte, _ uint3
 			errFetch = fmt.Errorf("%w; first unreadable source error: %w", errFetch, errUnreadable)
 		}
 
-		sliceRes.signalGracefullyClose(errFetch)
+		sliceRes.signalGracefullyClose(sliceRes.explainer.ExplainMissingData(errFetch))
 	}
 
 	return errFetch

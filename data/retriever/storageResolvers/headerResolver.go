@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	logger "github.com/klever-io/klever-go-logger"
@@ -48,6 +49,8 @@ type headerResolver struct {
 	dataPacker       retriever.DataPacker
 	hdrNoncesStorage storage.Storer
 	prefetcher       *blockPrefetcher
+	// lastNonce is the nonce last asked for
+	lastNonce atomic.Uint64
 }
 
 // NewHeaderResolver creates a new storage header resolver
@@ -123,11 +126,12 @@ func (hdrRes *headerResolver) readHeader(hash []byte) ([]byte, error) {
 
 // RequestDataFromNonce requests a header by its nonce, and starts reading the blocks after it
 func (hdrRes *headerResolver) RequestDataFromNonce(nonce uint64, _ uint32) error {
+	hdrRes.lastNonce.Store(nonce)
 	hdrRes.prefetcher.prefetchAfter(nonce)
 
 	buff, err := hdrRes.readHeaderByNonce(nonce)
 	if err != nil {
-		hdrRes.signalGracefullyClose(hdrRes.explainMissingHeader(nonce, err))
+		hdrRes.signalGracefullyClose(hdrRes.explainMissing("block", nonce, err))
 
 		return err
 	}
@@ -144,10 +148,16 @@ func (hdrRes *headerResolver) readHeaderByNonce(nonce uint64) ([]byte, error) {
 	return hdrRes.readHeader(hash)
 }
 
-// explainMissingHeader tells an import that reached the end of its source from one that cannot find
-// a header although the source lists later blocks. That happens when the source was made with other
+// ExplainMissingData does for the transactions of a block what explainMissing does for its header.
+// Which block they belong to is not known here, but it is the one last asked for or shortly before it.
+func (hdrRes *headerResolver) ExplainMissingData(cause error) error {
+	return hdrRes.explainMissing("a transaction near block", hdrRes.lastNonce.Load(), cause)
+}
+
+// explainMissing tells an import that reached the end of its source from one that cannot find
+// something although the source lists later blocks. That happens when the source was made with other
 // storagePruning settings than the ones the import runs with, or when its old epochs were removed.
-func (hdrRes *headerResolver) explainMissingHeader(nonce uint64, cause error) error {
+func (hdrRes *headerResolver) explainMissing(what string, nonce uint64, cause error) error {
 	if errors.Is(cause, storage.ErrImportSourceUnreadable) {
 		return cause
 	}
@@ -161,9 +171,9 @@ func (hdrRes *headerResolver) explainMissingHeader(nonce uint64, cause error) er
 		return cause
 	}
 
-	return fmt.Errorf("%w: block %d was not found but block %d is listed, "+
+	return fmt.Errorf("%w: %s %d was not found but block %d is listed, "+
 		"check that storagePruning in config.yaml matches the node that made the source: %w",
-		storage.ErrImportSourceIncomplete, nonce, laterNonce, cause)
+		storage.ErrImportSourceIncomplete, what, nonce, laterNonce, cause)
 }
 
 // RequestDataFromEpoch requests the epoch start block

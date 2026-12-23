@@ -227,13 +227,13 @@ func (n *Node) GetAppStatusHandler() core.AppStatusHandler {
 	return n.appStatusHandler
 }
 
-// StopSyncing stops the sync loop and waits, up to maxWait, for the block it is working on
-func (n *Node) StopSyncing(maxWait time.Duration) error {
+// StopSyncing stops the sync loop and waits, until ctx ends, for the block it is working on
+func (n *Node) StopSyncing(ctx context.Context) error {
 	if check.IfNil(n.bootstrapper) {
 		return nil
 	}
 
-	return n.bootstrapper.StopSyncing(maxWait)
+	return n.bootstrapper.StopSyncing(ctx)
 }
 
 // GetPeerHonestyHandler returns the peer honesty handler attached to this node.

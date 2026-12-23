@@ -124,6 +124,7 @@ func (boot *MetaBootstrap) LoadStopNodeChannel(chanStopNodeProcess chan endProce
 func (boot *MetaBootstrap) StartSyncingBlocks() {
 	var ctx context.Context
 	ctx, boot.cancelFunc = context.WithCancel(context.Background())
+	boot.stopping = ctx.Done()
 	boot.syncStopped = make(chan struct{})
 	go boot.syncBlocks(ctx)
 }

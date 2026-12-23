@@ -110,6 +110,7 @@ func TestSliceResolver_RequestDataFromHash_SelfSendIsSynchronous(t *testing.T) {
 		Marshalizer:              marshalizer,
 		ManualEpochStartNotifier: &commonMock.ManualEpochStartNotifierStub{},
 		ChanGracefullyClose:      make(chan endProcess.ArgEndProcess, 1),
+		MissingDataExplainer:     explainerStub(func(cause error) error { return cause }),
 	}
 	res, err := NewSliceResolver(arg)
 	require.Nil(t, err)
@@ -175,6 +176,7 @@ func TestSliceResolver_RequestDataFromHashArray_SelfSendDeliversEveryChunk(t *te
 		Marshalizer:              &commonMock.MarshalizerMock{},
 		ManualEpochStartNotifier: &commonMock.ManualEpochStartNotifierStub{},
 		ChanGracefullyClose:      make(chan endProcess.ArgEndProcess, 1),
+		MissingDataExplainer:     explainerStub(func(cause error) error { return cause }),
 	}
 	res, err := NewSliceResolver(arg)
 	require.Nil(t, err)

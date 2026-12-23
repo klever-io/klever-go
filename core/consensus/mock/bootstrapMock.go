@@ -1,7 +1,7 @@
 package mock
 
 import (
-	"time"
+	"context"
 
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/data"
@@ -50,7 +50,7 @@ func (boot *BootstrapperMock) LoadStopNodeChannel(chanStopNodeProcess chan endPr
 }
 
 // StopSyncing -
-func (boot *BootstrapperMock) StopSyncing(_ time.Duration) error {
+func (boot *BootstrapperMock) StopSyncing(_ context.Context) error {
 	return nil
 }
 

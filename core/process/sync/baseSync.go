@@ -131,6 +131,8 @@ type baseBootstrap struct {
 	// spawnRequest starts a header burst; nil runs it in a new goroutine.
 	spawnRequest func(func())
 	cancelFunc   func()
+	// stopping is closed once the sync loop was told to stop, and nil before it starts
+	stopping <-chan struct{}
 	// syncStopped is closed once the sync loop has ended
 	syncStopped chan struct{}
 	hasStarted  bool
@@ -283,6 +285,8 @@ func (boot *baseBootstrap) waitForHeaderNonce() error {
 	select {
 	case <-boot.chRcvHdrNonce:
 		return nil
+	case <-boot.stopping:
+		return ErrSyncStopping
 	case <-time.After(boot.waitTime):
 		return process.ErrTimeIsOut
 	}
@@ -293,6 +297,8 @@ func (boot *baseBootstrap) waitForHeaderHash() error {
 	select {
 	case <-boot.chRcvHdrHash:
 		return nil
+	case <-boot.stopping:
+		return ErrSyncStopping
 	case <-time.After(boot.waitTime):
 		return process.ErrTimeIsOut
 	}
@@ -692,6 +698,10 @@ func (boot *baseBootstrap) importedNonce() uint64 {
 // doJobOnSyncBlockFail handles a failed sync attempt; slotIndex is the chronology slot the
 // failed ProcessBlock or CommitBlock ran against.
 func (boot *baseBootstrap) doJobOnSyncBlockFail(headerHandler data.HeaderHandler, err error, slotIndex int64) {
+	if boot.isNotCountedAsFailure(headerHandler, err) {
+		return
+	}
+
 	// The header is only early against the local chronology, so rolling back here would
 	// revert an honest block whenever the chronology steps back a slot (KLR-39), and it
 	// is not counted as a sync failure either. It stays queued however far ahead it is:
@@ -738,6 +748,29 @@ func (boot *baseBootstrap) doJobOnSyncBlockFail(headerHandler data.HeaderHandler
 			boot.removeHeadersHigherThanNonceFromPool(boot.getNonceForCurrentBlock())
 		}
 	}
+}
+
+// isNotCountedAsFailure returns true if a failed attempt says nothing against the committed blocks
+func (boot *baseBootstrap) isNotCountedAsFailure(headerHandler data.HeaderHandler, err error) bool {
+	return boot.isStopping() || boot.isImportWaitingForData(headerHandler, err)
+}
+
+// isStopping returns true once the sync loop was told to stop. An attempt that fails from then on
+// may have failed because of it, and a block rolled back now would not be committed again.
+func (boot *baseBootstrap) isStopping() bool {
+	select {
+	case <-boot.stopping:
+		return true
+	default:
+		return false
+	}
+}
+
+// isImportWaitingForData returns true if an import could not get the next header or its transactions.
+// The source it replays has one chain, so the committed blocks are not the reason and rolling them
+// back would not help. It happens at the end of every import, where it would remove the last block.
+func (boot *baseBootstrap) isImportWaitingForData(headerHandler data.HeaderHandler, err error) bool {
+	return boot.isInImportMode && (check.IfNil(headerHandler) || errors.Is(err, process.ErrTimeIsOut))
 }
 
 func rollBackErrorLogLevel(err error) logger.LogLevel {
@@ -791,6 +824,11 @@ func (boot *baseBootstrap) incrementSyncedWithErrorsForNonce(nonce uint64) uint3
 // handleDetectedFork resolves a detected fork; it returns false when the sync attempt ends here.
 func (boot *baseBootstrap) handleDetectedFork() (bool, error) {
 	if !boot.forkInfo.IsDetected {
+		return true, nil
+	}
+	// The fork detector forces this when no block was committed for some slots. An import commits
+	// blocks from long ago, so that is so whenever it waits for data, as at the end of its source.
+	if boot.isInImportMode && boot.isForcedRollBackOneBlock() {
 		return true, nil
 	}
 
@@ -1265,10 +1303,11 @@ func (boot *baseBootstrap) Close() error {
 	return nil
 }
 
-// StopSyncing stops the sync loop and waits, up to maxWait, until it has finished the block it is
-// working on. The databases may only be closed after that: a block committed while they close is in
-// the state but not in the block storage, and a node may be unable to start from such a database.
-func (boot *baseBootstrap) StopSyncing(maxWait time.Duration) error {
+// StopSyncing stops the sync loop and waits until it has finished the block it is working on, so
+// that no block is written after it returned nil. It returns ErrSyncNotStopped if ctx ends first.
+// The databases may only be closed after the loop ended: a block committed while they close is in the
+// state but not in the block storage, and a node may be unable to start from such a database.
+func (boot *baseBootstrap) StopSyncing(ctx context.Context) error {
 	if boot.syncStopped == nil {
 		return nil
 	}
@@ -1281,8 +1320,8 @@ func (boot *baseBootstrap) StopSyncing(maxWait time.Duration) error {
 	select {
 	case <-boot.syncStopped:
 		return nil
-	case <-time.After(maxWait):
-		return ErrSyncNotStopped
+	case <-ctx.Done():
+		return fmt.Errorf("%w: %w", ErrSyncNotStopped, ctx.Err())
 	}
 }
 

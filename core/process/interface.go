@@ -294,7 +294,7 @@ type Bootstrapper interface {
 	ReachedSyncUntil(header data.HeaderHandler) bool
 	LoadStopNodeChannel(chanStopNodeProcess chan endProcess.ArgEndProcess)
 	StartSyncingBlocks()
-	StopSyncing(maxWait time.Duration) error
+	StopSyncing(ctx context.Context) error
 	SetStatusHandler(handler core.AppStatusHandler) error
 	IsInterfaceNil() bool
 }
