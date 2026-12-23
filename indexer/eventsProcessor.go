@@ -19,7 +19,6 @@ type eventsProcessor struct {
 	*txDatabaseProcessor
 	indexer           Indexer
 	parser            *dataParser
-	kappsController   kapp.KAppController
 	accountsDB        dataState.AccountsAdapter
 	logsAndEventsProc LogsAndEventsHandler
 }
@@ -55,7 +54,6 @@ func NewEventsProcessor(arguments ArgEventsProcessor) (*eventsProcessor, error) 
 			hasher:      arguments.Hasher,
 			marshalizer: arguments.Marshalizer,
 		},
-		kappsController:   arguments.KAppController,
 		accountsDB:        arguments.AccountsDB,
 		logsAndEventsProc: logsAndEventsProc,
 	}
@@ -370,7 +368,7 @@ func (ep *eventsProcessor) buildAlteredAccountInfo(address string, blockTimestam
 		return nil, fmt.Errorf("account is not a UserAccountHandler")
 	}
 
-	return buildAccountInfo(ep.addressPubkeyConverter, ep.kappsController, userAccount, blockTimestamp)
+	return buildAccountInfo(ep.addressPubkeyConverter, userAccount, blockTimestamp)
 }
 
 func (ep *eventsProcessor) RevertIndexedBlock(header nodeData.HeaderHandler) {
@@ -405,7 +403,7 @@ func (ep *eventsProcessor) SaveAccounts(blockTimestamp int64, acc []dataState.Us
 	if UseEventQueue && len(acc) > 0 {
 		accountsMap := make(map[string]*data.AccountInfo, len(acc))
 		for _, userAccount := range acc {
-			info, err := buildAccountInfo(ep.addressPubkeyConverter, ep.kappsController, userAccount, blockTimestamp)
+			info, err := buildAccountInfo(ep.addressPubkeyConverter, userAccount, blockTimestamp)
 			if err != nil {
 				log.Warn("eventsProcessor.SaveAccounts", "error", err.Error())
 				continue

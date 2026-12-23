@@ -1678,7 +1678,7 @@ func (ei *elasticProcessor) loadAlteredAccount(
 	}
 
 	if acc == nil {
-		acc, err = buildAccountInfo(ei.addressPubkeyConverter, ei.kappsController, userAccount, blockTimestamp)
+		acc, err = buildAccountInfo(ei.addressPubkeyConverter, userAccount, blockTimestamp)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1888,7 +1888,7 @@ func (ei *elasticProcessor) saveAccounts(
 
 	accountsInfo := make(map[string]*data.AccountInfo, len(accountsSlice))
 	for _, userAccount := range accountsSlice {
-		acc, err := buildAccountInfo(ei.addressPubkeyConverter, ei.kappsController, userAccount.UserAccount, blockTimestamp)
+		acc, err := buildAccountInfo(ei.addressPubkeyConverter, userAccount.UserAccount, blockTimestamp)
 		if err != nil {
 			return err
 		}

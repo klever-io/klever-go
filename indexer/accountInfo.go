@@ -4,19 +4,16 @@ import (
 	"encoding/hex"
 
 	"github.com/klever-io/klever-go/core"
-	"github.com/klever-io/klever-go/core/kapp"
 	"github.com/klever-io/klever-go/core/process/kda/kdautils"
 	dataState "github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/indexer/data"
 	"github.com/klever-io/klever-go/kapps"
-	"github.com/klever-io/klever-go/tools/check"
 )
 
 // buildAccountInfo builds the AccountInfo payload shared by the elastic
 // indexer and the websocket dispatcher.
 func buildAccountInfo(
 	addressPubkeyConverter core.PubkeyConverter,
-	kappsController kapp.KAppController,
 	userAccount dataState.UserAccountHandler,
 	blockTimestamp int64,
 ) (*data.AccountInfo, error) {
@@ -33,7 +30,7 @@ func buildAccountInfo(
 		Balance:         userAccount.GetBalance(kdautils.KLVIdentifier, true),
 		FrozenBalance:   userKDA.FrozenBalance,
 		UnfrozenBalance: calculateUnfrozenBalance(userKDA.Buckets),
-		Allowance:       getAllowanceWithPendingRewards(kappsController, userAccount),
+		Allowance:       userAccount.GetAllowance(), // without pending rewards, which grow with no transaction to index them
 		Permissions:     convertPermissions(addressPubkeyConverter, userAccount.GetPermissions()),
 		Timestamp:       toMilliseconds(blockTimestamp),
 		UpdatedAt:       toMilliseconds(blockTimestamp),
@@ -76,28 +73,4 @@ func calculateUnfrozenBalance(buckets map[string]*kapps.UserBucket) int64 {
 		}
 	}
 	return unfrozenBalance
-}
-
-// getAllowanceWithPendingRewards returns the user allowance plus any V2
-// pending validator rewards. A nil controller or missing validators kapp
-// returns the raw allowance.
-func getAllowanceWithPendingRewards(
-	kappsController kapp.KAppController,
-	userAccount dataState.UserAccountHandler,
-) int64 {
-	allowance := userAccount.GetAllowance()
-	if check.IfNil(kappsController) {
-		return allowance
-	}
-
-	validatorsKApp := kappsController.GetValidatorsKApp()
-	if check.IfNil(validatorsKApp) {
-		return allowance
-	}
-
-	pendingRewards, err := validatorsKApp.GetPendingRewards(userAccount.AddressBytes())
-	if err == nil && pendingRewards > 0 {
-		allowance += pendingRewards
-	}
-	return allowance
 }
