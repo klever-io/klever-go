@@ -2688,6 +2688,43 @@ func TestCapProposalVotersIsStableWhenAmountsTie(t *testing.T) {
 
 // The epoch index is created by the first document written to it, so only a template that matches
 // its name keeps a validator name that looks like a date from setting the type of the field.
+// Each of the two accounts and four records it reads can fail
+func TestElasticProcessor_PrepareEpochInfoReturnsReadErrors(t *testing.T) {
+	t.Parallel()
+
+	const numReads = 6
+	errRead := errors.New("cannot read the state")
+	for failAt := 1; failAt <= numReads; failAt++ {
+		reads := 0
+		read := func() error {
+			reads++
+			if reads == failAt {
+				return errRead
+			}
+			return nil
+		}
+
+		args := createMockElasticProcessorArgs()
+		args.EnabledIndexes = map[string]struct{}{epochIndex: {}}
+		app := &mock.KAppAccountHandlerStub{
+			DataTrieTrackerCalled: func() state.DataTrieTracker {
+				return &mock.DataTrieTrackerStub{RetrieveValueCalled: func(_ []byte) ([]byte, error) {
+					return []byte("{}"), read()
+				}}
+			},
+		}
+		args.KappsDB = &mock.AccountsStub{LoadAccountCalled: func(_ []byte) (state.AccountHandler, error) {
+			return app, read()
+		}}
+		ep := newTestElasticSearchDatabase(&imock.DatabaseWriterStub{}, args)
+
+		epochInfo, err := ep.PrepareEpochInfo(7, nil)
+		require.ErrorIs(t, err, errRead, "read %d", failAt)
+		require.Nil(t, epochInfo)
+		require.Equal(t, failAt, reads)
+	}
+}
+
 func TestNewElasticProcessor_EpochTemplateDoesNotGuessDates(t *testing.T) {
 	t.Parallel()
 
