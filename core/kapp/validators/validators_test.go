@@ -1382,6 +1382,13 @@ func TestValidatorsKApp_PendingRewards_ErrorPaths(t *testing.T) {
 		total, err := v.GetPendingRewardsTotal()
 		require.NoError(t, err)
 		assert.Equal(t, int64(math.MaxInt64), total)
+
+		all, err := AllPendingRewards(data.NewCompletedTrieIteratorChannels(leaves...))
+		require.NoError(t, err)
+		assert.Equal(t, map[string]int64{
+			string(makeAddress("max")):  math.MaxInt64,
+			string(makeAddress("over")): math.MaxInt64,
+		}, all)
 	})
 
 	t.Run("GetPendingRewardsTotal: truncated leaves walk is not reported as a total", func(t *testing.T) {

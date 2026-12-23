@@ -13,7 +13,9 @@ import (
 
 	"github.com/elastic/go-elasticsearch/v8"
 	"github.com/elastic/go-elasticsearch/v8/esapi"
+	"github.com/klever-io/klever-go/common"
 	"github.com/klever-io/klever-go/common/mock"
+	"github.com/klever-io/klever-go/config"
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/core/kapp"
 	"github.com/klever-io/klever-go/core/kapp/validators"
@@ -31,7 +33,11 @@ import (
 func newTestAccountsDB(t *testing.T, accountFactory state.AccountFactory) (*state.AccountsDB, nodeData.Trie) {
 	t.Helper()
 
-	storageManager, err := trie.NewTrieStorageManagerWithoutPruning(mock.NewMemDbMock())
+	evictionWaitingList, err := mock.NewEvictionWaitingList(100, mock.NewMemDbMock(), &mock.ProtobufMarshalizerMock{})
+	require.NoError(t, err)
+	storageManager, err := trie.NewTrieStorageManager(mock.NewMemDbMock(), &mock.MarshalizerMock{}, &mock.HasherMock{},
+		config.DBConfig{FilePath: t.TempDir()}, evictionWaitingList,
+		config.TrieStorageManagerConfig{PruningBufferLen: 1000, SnapshotsBufferLen: 10, MaxSnapshots: 2})
 	require.NoError(t, err)
 	tr, err := trie.NewTrie(storageManager, &mock.MarshalizerMock{}, &mock.HasherMock{}, 5)
 	require.NoError(t, err)
@@ -47,6 +53,8 @@ type rewardsState struct {
 	kapps    *state.AccountsDB
 
 	accountsTrie nodeData.Trie
+	accountsRoot []byte
+	kappsRoot    []byte
 }
 
 func newRewardsState(t *testing.T) *rewardsState {
@@ -74,10 +82,22 @@ func (rs *rewardsState) commit(t *testing.T, allowances map[string]int64, pendin
 	}
 	require.NoError(t, rs.kapps.SaveAccount(validatorsKApp))
 
-	_, err = rs.accounts.Commit()
+	rs.accountsRoot = commitAndPrune(t, rs.accounts, rs.accountsRoot)
+	rs.kappsRoot = commitAndPrune(t, rs.kapps, rs.kappsRoot)
+}
+
+// commitAndPrune commits and prunes the previous root, as the next block does with pruning enabled.
+func commitAndPrune(t *testing.T, adb *state.AccountsDB, oldRoot []byte) []byte {
+	t.Helper()
+
+	newRoot, err := adb.Commit()
 	require.NoError(t, err)
-	_, err = rs.kapps.Commit()
-	require.NoError(t, err)
+	adb.CancelPrune(bytes.Clone(newRoot), nodeData.NewRoot)
+	if len(oldRoot) > 0 && !bytes.Equal(oldRoot, newRoot) {
+		adb.PruneTrie(bytes.Clone(oldRoot), nodeData.OldRoot)
+	}
+
+	return newRoot
 }
 
 func (rs *rewardsState) processor(dbWriter DatabaseClientHandler) *elasticProcessor {
@@ -119,10 +139,67 @@ func TestElasticProcessor_PrepareAccountsRewards(t *testing.T) {
 		require.Equal(t, []data.AccountRewards{{Address: "known", Allowance: 50, PendingRewards: 100}}, rewards)
 	})
 
-	t.Run("a state that is not committed is an error", func(t *testing.T) {
-		read, err := newRewardsState(t).processor(&imock.DatabaseWriterStub{}).PrepareAccountsRewards()
-		require.ErrorIs(t, err, state.ErrStateRootUnavailable)
-		require.Nil(t, read)
+	t.Run("an address that cannot be encoded is left out", func(t *testing.T) {
+		rs := newRewardsState(t)
+		rs.commit(t, map[string]int64{"known": 50}, map[string]uint64{"known": 100, "bad": 9})
+		ep := rs.processor(&imock.DatabaseWriterStub{})
+		ep.addressPubkeyConverter = &mock.PubkeyConverterStub{EncodeCalled: func(address []byte) string {
+			if string(address) == "bad" {
+				return ""
+			}
+			return string(address)
+		}}
+
+		read, err := ep.PrepareAccountsRewards()
+		require.NoError(t, err)
+		rewards, err := read()
+		require.ErrorIs(t, err, common.ErrInvalidAddressLength)
+		require.Equal(t, []data.AccountRewards{{Address: "known", Allowance: 50, PendingRewards: 100}}, rewards)
+	})
+
+	t.Run("the state is kept until the read, then pruned", func(t *testing.T) {
+		rs := newRewardsState(t)
+		rs.commit(t, map[string]int64{"known": 50, "other": 1}, map[string]uint64{"known": 100, "other": 1})
+		accountsRoot, kappsRoot := rs.accountsRoot, rs.kappsRoot
+		read, err := rs.processor(&imock.DatabaseWriterStub{}).PrepareAccountsRewards()
+		require.NoError(t, err)
+
+		change := func() {
+			rs.commit(t, map[string]int64{"known": 1, "other": 1}, map[string]uint64{"known": 200, "other": 2})
+		}
+		change()
+		require.True(t, rs.accounts.IsRootHashAvailable(accountsRoot))
+		require.True(t, rs.kapps.IsRootHashAvailable(kappsRoot))
+
+		_, err = read()
+		require.NoError(t, err)
+		rs.commit(t, map[string]int64{"known": 1}, map[string]uint64{"known": 300})
+		require.False(t, rs.accounts.IsRootHashAvailable(accountsRoot), "the accounts must be released")
+		require.False(t, rs.kapps.IsRootHashAvailable(kappsRoot), "the kapps must be released")
+	})
+
+	t.Run("a state that is not committed is an error and leaves nothing pinned", func(t *testing.T) {
+		rs := newRewardsState(t)
+		ep := rs.processor(&imock.DatabaseWriterStub{})
+		requireNotPrepared := func() {
+			read, err := ep.PrepareAccountsRewards()
+			require.ErrorIs(t, err, state.ErrStateRootUnavailable)
+			require.Nil(t, read)
+		}
+		requireNotPrepared()
+
+		addAllowance := func() {
+			account, err := rs.accounts.LoadAccount([]byte("known"))
+			require.NoError(t, err)
+			require.NoError(t, account.(state.UserAccountHandler).AddToAllowance(1))
+			require.NoError(t, rs.accounts.SaveAccount(account))
+			rs.accountsRoot = commitAndPrune(t, rs.accounts, rs.accountsRoot)
+		}
+		addAllowance()
+		accountsRoot := rs.accountsRoot
+		requireNotPrepared() // only the kapps are missing
+		addAllowance()
+		require.False(t, rs.accounts.IsRootHashAvailable(accountsRoot), "the accounts must be released")
 	})
 
 	t.Run("disabled index reads and writes nothing", func(t *testing.T) {
@@ -298,11 +375,11 @@ func TestAccountsRewardsIntegration(t *testing.T) {
 	send(func(buffSlice *data.BufferSlice) error {
 		return serializedDataForUpdateAccounts(map[string]*data.AccountInfo{
 			"old":    {Nonce: 5, Name: "x", Balance: 159, UpdatedAt: 2000},
-			"absent": {Nonce: 1, Balance: 7, UpdatedAt: 2000},
+			"absent": {Nonce: 1, Balance: 7, UpdatedAt: 2000, CodeHash: "c0de", CodeMetadata: "0500"},
 		}, buffSlice, index)
 	})
 	claimed := `{"address":"%s","nonce":%d,"name":"%s","rootHash":"","balance":%d,"frozenBalance":0,"unfrozenBalance":0,` +
-		`"allowance":0,"pendingRewards":0,"permissions":[],"timestamp":%d,"updatedAt":2000}`
-	requireDocument("old", fmt.Sprintf(claimed, "old", 5, "x", 159, 1000))
-	requireDocument("absent", fmt.Sprintf(claimed, "absent", 1, "", 7, 2000))
+		`"allowance":0,"pendingRewards":0,"permissions":[],"timestamp":%d,"updatedAt":2000%s}`
+	requireDocument("old", fmt.Sprintf(claimed, "old", 5, "x", 159, 1000, ""))
+	requireDocument("absent", fmt.Sprintf(claimed, "absent", 1, "", 7, 2000, `,"codeHash":"c0de","codeMetadata":"0500"`))
 }

@@ -19,11 +19,14 @@ func TestAccountsDB_PinCommittedStateOutlivesPruning(t *testing.T) {
 
 	address := make([]byte, 32)
 	address[0] = 1
+	other := make([]byte, 32)
+	other[0] = 2
 	// changes the account and prunes the root before the change, as a new block does
 	commit := func() []byte {
 		oldRoot, err := adb.RootHash()
 		require.NoError(t, err)
 		putBalance(t, adb, address, 10)
+		putBalance(t, adb, other, 1) // two accounts, so that the read has to load nodes from storage
 		newRoot, err := adb.Commit()
 		require.NoError(t, err)
 		adb.CancelPrune(newRoot, data.NewRoot)
@@ -55,10 +58,14 @@ func TestAccountsDB_PinCommittedStateOutlivesPruning(t *testing.T) {
 	require.False(t, adb.IsRootHashAvailable(pinnedRoot), "pruning must resume")
 
 	// a second Release must not undo another pin
-	other, err := adb.PinCommittedState()
+	secondRoot, err := adb.RootHash()
+	require.NoError(t, err)
+	second, err := adb.PinCommittedState()
 	require.NoError(t, err)
 	pinned.Release()
 	commit()
-	requireBalance(other, 40)
-	other.Release()
+	commit()
+	require.True(t, adb.IsRootHashAvailable(secondRoot))
+	requireBalance(second, 40)
+	second.Release()
 }

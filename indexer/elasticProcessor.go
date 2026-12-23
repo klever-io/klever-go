@@ -1923,9 +1923,14 @@ func (ei *elasticProcessor) readAccountsRewards(accounts, kappAccounts *state.Pi
 			errAccount = err
 			continue
 		}
+		encoded := ei.addressPubkeyConverter.Encode([]byte(address))
+		if len(encoded) == 0 { // Elasticsearch refuses an empty id, which would be retried for ever
+			errAccount = fmt.Errorf("%w: address %x", common.ErrInvalidAddressLength, address)
+			continue
+		}
 
 		rewards = append(rewards, data.AccountRewards{
-			Address:        ei.addressPubkeyConverter.Encode([]byte(address)),
+			Address:        encoded,
 			Allowance:      allowance,
 			PendingRewards: pending,
 		})

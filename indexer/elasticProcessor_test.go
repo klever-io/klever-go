@@ -1346,6 +1346,15 @@ func TestGetPendingRewards(t *testing.T) {
 		result := getPendingRewards(ep.kappsController, userAccount.AddressBytes())
 		require.Equal(t, int64(0), result)
 	})
+
+	t.Run("a negative value is not indexed", func(t *testing.T) {
+		t.Parallel()
+
+		kappController := &stub.KAppControllerStub{GetValidatorsKAppCalled: func() kapp.ValidatorsKapp {
+			return &mock.ValidatorsKAppStub{GetPendingRewardsCalled: func([]byte) (int64, error) { return -1, nil }}
+		}}
+		require.Zero(t, getPendingRewards(kappController, []byte("testaddress")))
+	})
 }
 
 func TestConvertPermissions(t *testing.T) {

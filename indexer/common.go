@@ -2476,11 +2476,16 @@ func serializedDataForUpdateAccounts(accounts map[string]*data.AccountInfo, buff
 			`ctx._source.pendingRewards = params.pendingRewards;`+
 			`ctx._source.permissions = params.permissions;`+
 			`ctx._source.updatedAt = params.updatedAt;`+
-			// a document created by serializeAccountsRewards has no timestamp yet
-			`if (ctx._source.timestamp == null) {ctx._source.timestamp = params.updatedAt}`+
+			// a document created by serializeAccountsRewards has only the reward fields: without
+			// a timestamp, also write what is otherwise only set when a document is created
+			`if (ctx._source.timestamp == null) {`+
+			`ctx._source.timestamp = params.updatedAt;`+
+			`if (params.codeHash != '') {ctx._source.codeHash = params.codeHash;}`+
+			`if (params.codeMetadata != '') {ctx._source.codeMetadata = params.codeMetadata;}`+
+			`}`+
 			`","lang": "painless","params":`+
-			`{"name": "%s", "nonce": %d, "rootHash": "%s", "balance": %d, "frozenBalance": %d, "unfrozenBalance": %d, "allowance": %d, "pendingRewards": %d, "permissions": %s, "updatedAt": %d}}}`,
-			converters.JsonEscape(acc.Name), acc.Nonce, acc.RootHash, acc.Balance, acc.FrozenBalance, acc.UnfrozenBalance, acc.Allowance, acc.PendingRewards, string(pData), acc.UpdatedAt))
+			`{"name": "%s", "nonce": %d, "rootHash": "%s", "balance": %d, "frozenBalance": %d, "unfrozenBalance": %d, "allowance": %d, "pendingRewards": %d, "permissions": %s, "updatedAt": %d, "codeHash": "%s", "codeMetadata": "%s"}}}`,
+			converters.JsonEscape(acc.Name), acc.Nonce, acc.RootHash, acc.Balance, acc.FrozenBalance, acc.UnfrozenBalance, acc.Allowance, acc.PendingRewards, string(pData), acc.UpdatedAt, acc.CodeHash, acc.CodeMetadata))
 
 		err = buffSlice.PutData(metaData, serializedData)
 		if err != nil {

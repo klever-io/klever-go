@@ -2732,6 +2732,7 @@ const docTemplatenode = `{
                     "type": "string"
                 },
                 "allowance": {
+                    "description": "stored in the account, PendingRewards not included",
                     "type": "integer"
                 },
                 "balance": {
@@ -2753,6 +2754,10 @@ const docTemplatenode = `{
                     "type": "string"
                 },
                 "nonce": {
+                    "type": "integer"
+                },
+                "pendingRewards": {
+                    "description": "not yet moved to Allowance; both are claimable",
                     "type": "integer"
                 },
                 "permissions": {
