@@ -1095,7 +1095,7 @@ func Test_serializedDataForUpdateAccounts(t *testing.T) {
 	})
 
 	t.Run("WritesAllowanceAndPendingRewardsTogether", func(t *testing.T) {
-		accounts := map[string]*data.AccountInfo{"addr": {Address: "addr", Allowance: 50, PendingRewards: 100}}
+		accounts := map[string]*data.AccountInfo{"addr": {Address: "addr", Allowance: 50, PendingRewards: 100, CodeHash: "c0de", CodeMetadata: "0500"}}
 
 		buffSlice := data.NewBufferSlice(data.DefaultMaxBulkSize)
 		require.NoError(t, serializedDataForUpdateAccounts(accounts, buffSlice, index))
@@ -1110,6 +1110,10 @@ func Test_serializedDataForUpdateAccounts(t *testing.T) {
 		require.Contains(t, doc.Script.Source, "ctx._source.allowance = params.allowance;")
 		require.Contains(t, doc.Script.Source, "ctx._source.pendingRewards = params.pendingRewards;")
 		require.Contains(t, doc.Script.Source, "if (ctx._source.timestamp == null) {ctx._source.timestamp = params.updatedAt;")
+		require.Contains(t, doc.Script.Source, "ctx._source.codeHash = params.codeHash;")
+		require.Contains(t, doc.Script.Source, "ctx._source.codeMetadata = params.codeMetadata;")
+		require.Equal(t, "c0de", doc.Script.Params.CodeHash)
+		require.Equal(t, "0500", doc.Script.Params.CodeMetadata)
 		require.Equal(t, int64(50), doc.Script.Params.Allowance)
 		require.Equal(t, int64(100), doc.Script.Params.PendingRewards)
 	})

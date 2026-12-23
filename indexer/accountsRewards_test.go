@@ -139,6 +139,19 @@ func TestElasticProcessor_PrepareAccountsRewards(t *testing.T) {
 		require.Equal(t, []data.AccountRewards{{Address: "known", Allowance: 50, PendingRewards: 100}}, rewards)
 	})
 
+	t.Run("a validators kapp that cannot be read is an error", func(t *testing.T) {
+		rs := newRewardsState(t)
+		rs.commit(t, map[string]int64{"known": 50}, nil)
+		ep := rs.processor(&imock.DatabaseWriterStub{})
+		ep.kappsDB = rs.accounts // a committed state without the validators kapp
+
+		read, err := ep.PrepareAccountsRewards()
+		require.NoError(t, err)
+		rewards, err := read()
+		require.ErrorIs(t, err, common.ErrAccNotFound)
+		require.Empty(t, rewards)
+	})
+
 	t.Run("an address that cannot be encoded is left out", func(t *testing.T) {
 		rs := newRewardsState(t)
 		rs.commit(t, map[string]int64{"known": 50}, map[string]uint64{"known": 100, "bad": 9})

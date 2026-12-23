@@ -10,7 +10,6 @@ import (
 
 // AccountsStub -
 type AccountsStub struct {
-	PinCommittedStateCalled   func() (*state.PinnedState, error)
 	AddJournalEntryCalled     func(je state.JournalAccountEntry)
 	GetExistingAccountCalled  func(addressContainer []byte) (state.AccountHandler, error)
 	LoadAccountCalled         func(container []byte) (state.AccountHandler, error)
@@ -227,8 +226,5 @@ func (as *AccountsStub) IsInterfaceNil() bool {
 
 // PinCommittedState -
 func (as *AccountsStub) PinCommittedState() (*state.PinnedState, error) {
-	if as.PinCommittedStateCalled != nil {
-		return as.PinCommittedStateCalled()
-	}
 	return nil, state.ErrStateRootUnavailable
 }

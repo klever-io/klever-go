@@ -69,3 +69,31 @@ func TestAccountsDB_PinCommittedStateOutlivesPruning(t *testing.T) {
 	requireBalance(second, 40)
 	second.Release()
 }
+
+func TestAccountsDB_PinCommittedStateFailsWithoutBlockingPruning(t *testing.T) {
+	t.Parallel()
+
+	db := mock.NewMemDbMock()
+	adb := newPruningProofAccountsDB(t, db, &mock.ProtobufMarshalizerMock{})
+	address := make([]byte, 32)
+	address[0] = 1
+	commit := func() []byte {
+		putBalance(t, adb, address, 10)
+		root, err := adb.Commit()
+		require.NoError(t, err)
+		adb.CancelPrune(root, data.NewRoot)
+		return root
+	}
+
+	missingRoot := commit()
+	node, err := db.Get(missingRoot)
+	require.NoError(t, err)
+	require.NoError(t, db.Remove(missingRoot))
+	_, err = adb.PinCommittedState()
+	require.ErrorIs(t, err, data.ErrHashNotFound)
+
+	require.NoError(t, db.Put(missingRoot, node))
+	commit()
+	adb.PruneTrie(missingRoot, data.OldRoot)
+	require.False(t, adb.IsRootHashAvailable(missingRoot), "a failed pin must not keep pruning buffered")
+}
