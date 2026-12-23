@@ -30,6 +30,9 @@ var _ process.PreProcessor = (*transactions)(nil)
 
 var log = logger.GetOrCreate("process/block/preprocess")
 
+// intervalToCheckTimeLeft is how often the wait for missing transactions asks whether to go on
+const intervalToCheckTimeLeft = 100 * time.Millisecond
+
 type transactions struct {
 	*basePreProcess
 	chRcvAllTxs          chan bool
@@ -132,13 +135,24 @@ func NewTransactionPreprocessor(
 	return &txs, nil
 }
 
-// waitForTxHashes waits for a call whether all the requested transactions appeared
-func (txs *transactions) waitForTxHashes(waitTime time.Duration) error {
-	select {
-	case <-txs.chRcvAllTxs:
-		return nil
-	case <-time.After(waitTime):
-		return process.ErrTimeIsOut
+// waitForTxHashes waits for a call whether all the requested transactions appeared. It asks for the
+// time left again while it waits, as that ends early when the node stops.
+func (txs *transactions) waitForTxHashes(haveTime func() time.Duration) error {
+	timeIsOut := time.After(haveTime())
+	ticker := time.NewTicker(intervalToCheckTimeLeft)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-txs.chRcvAllTxs:
+			return nil
+		case <-timeIsOut:
+			return process.ErrTimeIsOut
+		case <-ticker.C:
+			if haveTime() < 0 {
+				return process.ErrTimeIsOut
+			}
+		}
 	}
 }
 
@@ -146,7 +160,7 @@ func (txs *transactions) waitForTxHashes(waitTime time.Duration) error {
 func (txs *transactions) IsDataPrepared(requestedTxs int, haveTime func() time.Duration) error {
 	if requestedTxs > 0 {
 		log.Debug("requested missing txs", "num txs", requestedTxs)
-		err := txs.waitForTxHashes(haveTime())
+		err := txs.waitForTxHashes(haveTime)
 		txs.txsForCurrBlock.mutTxsForBlock.Lock()
 		missingTxs := txs.txsForCurrBlock.missingTxs
 		txs.txsForCurrBlock.missingTxs = 0

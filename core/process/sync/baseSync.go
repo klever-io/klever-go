@@ -37,6 +37,9 @@ var _ closing.Closer = (*baseBootstrap)(nil)
 // sleepTime defines the time in milliseconds between each iteration made in syncBlocks method
 const sleepTime = 5 * time.Millisecond
 
+// noTimeLeft tells the block processor not to start or wait any more
+const noTimeLeft = time.Duration(-1)
+
 // HdrInfo hold the data related to a header
 type HdrInfo struct {
 	Nonce uint64
@@ -940,6 +943,9 @@ func (boot *baseBootstrap) syncBlock() error {
 	startTime := time.Now()
 	waitTime := boot.slotManager.TimeDuration() * process.TimeDurationMultiplierForProcessBlockWhenSync
 	haveTime := func() time.Duration {
+		if boot.isStopping() {
+			return noTimeLeft
+		}
 		return waitTime - time.Since(startTime)
 	}
 

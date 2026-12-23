@@ -393,3 +393,22 @@ func TestSyncBlock_ImportWhoseBlockIsInvalidStillRollsBack(t *testing.T) {
 	require.ErrorIs(t, boot.syncBlock(), process.ErrBlockHashDoesNotMatch)
 	require.Equal(t, int32(1), removed.Load())
 }
+
+func TestSyncBlock_TheStopLeavesNoTimeForTheBlock(t *testing.T) {
+	t.Parallel()
+
+	sim, boot := newSyncSim(t)
+	stopping := make(chan struct{})
+	boot.stopping = stopping
+	blockProcessor, ok := boot.blockProcessor.(*consensusMock.BlockProcessorMock)
+	require.True(t, ok)
+	blockProcessor.ProcessBlockCalled = func(_ data.HeaderHandler, haveTime func() time.Duration) error {
+		require.Positive(t, haveTime())
+		close(stopping)
+		require.Negative(t, haveTime())
+		return process.ErrTimeIsOut
+	}
+
+	require.ErrorIs(t, boot.syncBlock(), process.ErrTimeIsOut)
+	require.Equal(t, uint64(5), sim.currentHeader().GetNonce(), "the head must stay")
+}
