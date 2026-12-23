@@ -163,10 +163,8 @@ func TestCheckAndCreateAliasedIndex(t *testing.T) {
 	t.Run("an unreachable cluster is an error", func(t *testing.T) {
 		t.Parallel()
 
-		server := httptest.NewServer(http.NotFoundHandler())
-		server.Close()
-
-		require.Error(t, newMappingClient(t, server.URL).CheckAndCreateAliasedIndex(logsIndex, "logs-000001", templates.LogsIndex))
+		// not the port of a closed server: a parallel case can start its server on it
+		require.Error(t, newMappingClient(t, "http://127.0.0.1:0").CheckAndCreateAliasedIndex(logsIndex, "logs-000001", templates.LogsIndex))
 	})
 }
 
