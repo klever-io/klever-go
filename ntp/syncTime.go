@@ -159,7 +159,7 @@ func (s *syncTime) getSleepTime() time.Duration {
 	return s.syncPeriod + time.Duration(offset)
 }
 
-// sync method does the time synchronization and sets the harmonic mean offset difference between local time
+// sync method does the time synchronization and sets the median offset difference between local time
 // and servers time which have been used in synchronization
 func (s *syncTime) sync() {
 	clockOffsets := make([]time.Duration, 0)
@@ -202,24 +202,24 @@ func (s *syncTime) sync() {
 	}
 
 	clockOffsetsWithoutEdges := s.getClockOffsetsWithoutEdges(clockOffsets)
-	clockOffsetHarmonicMean := s.getHarmonicMean(clockOffsetsWithoutEdges)
-	isOutOfBounds := tools.AbsDuration(clockOffsetHarmonicMean)-outOfBoundsDuration > 0
+	clockOffsetMedian := s.getMedian(clockOffsetsWithoutEdges)
+	isOutOfBounds := tools.AbsDuration(clockOffsetMedian)-outOfBoundsDuration > 0
 	if isOutOfBounds {
 		log.Error("ntp sync FAILED: offset out of bounds",
 			"ok", len(clockOffsets),
 			"failed", queryFailures,
 			"total", numTotalRequests,
-			"offset", clockOffsetHarmonicMean)
+			"offset", clockOffsetMedian)
 
 		return
 	}
-	s.recordSyncSuccess(clockOffsetHarmonicMean, time.Now())
+	s.recordSyncSuccess(clockOffsetMedian, time.Now())
 
 	log.Debug("ntp sync OK",
 		"ok", len(clockOffsets),
 		"failed", queryFailures,
 		"total", numTotalRequests,
-		"offset", clockOffsetHarmonicMean)
+		"offset", clockOffsetMedian)
 }
 
 func (s *syncTime) getClockOffsetsWithoutEdges(clockOffsets []time.Duration) []time.Duration {
@@ -234,27 +234,21 @@ func (s *syncTime) getClockOffsetsWithoutEdges(clockOffsets []time.Duration) []t
 	return clockOffsets[int(startIndex):int(endIndex)]
 }
 
-func (s *syncTime) getHarmonicMean(clockOffsets []time.Duration) time.Duration {
-	inverseClockOffsetSum := float64(0)
-	for index, clockOffset := range clockOffsets {
-		if clockOffset == 0 {
-			return time.Duration(0)
-		}
-
-		inverseClockOffsetSum += 1 / float64(clockOffset)
-
-		log.Trace("getHarmonicMean",
-			"index", index,
-			"clock offset", clockOffset,
-			"inverse clock offset sum", inverseClockOffsetSum)
-	}
-
-	if inverseClockOffsetSum == 0 {
+func (s *syncTime) getMedian(sortedClockOffsets []time.Duration) time.Duration {
+	numClockOffsets := len(sortedClockOffsets)
+	if numClockOffsets == 0 {
 		return time.Duration(0)
 	}
 
-	harmonicMean := float64(len(clockOffsets)) / inverseClockOffsetSum
-	return time.Duration(harmonicMean + 0.5)
+	middleIndex := numClockOffsets / 2
+	if numClockOffsets%2 == 1 {
+		return sortedClockOffsets[middleIndex]
+	}
+
+	lower := sortedClockOffsets[middleIndex-1]
+	upper := sortedClockOffsets[middleIndex]
+
+	return lower + (upper-lower)/2
 }
 
 // ClockOffset method gets the current time offset

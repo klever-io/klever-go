@@ -239,23 +239,83 @@ func TestGetClockOffsetsWithoutEdges(t *testing.T) {
 	assert.Equal(t, time.Duration(70), clockOffsetsWithoutEdges[4])
 }
 
-func TestGetHarmonicMean(t *testing.T) {
+func TestGetMedian(t *testing.T) {
 	t.Parallel()
 
 	st := ntp.NewSyncTime(config.NTPConfig{SyncPeriodSeconds: 1}, nil)
 
-	clockOffsets := make([]time.Duration, 0)
-	harmonicMean := st.GetHarmonicMean(clockOffsets)
-	assert.Equal(t, time.Duration(0), harmonicMean)
+	assert.Equal(t, time.Duration(0), st.GetMedian(nil))
+	assert.Equal(t, time.Duration(0), st.GetMedian([]time.Duration{}))
 
-	clockOffsets = []time.Duration{2, 0, 3}
-	harmonicMean = st.GetHarmonicMean(clockOffsets)
-	assert.Equal(t, time.Duration(0), harmonicMean)
+	testCases := []struct {
+		name         string
+		clockOffsets []time.Duration
+		expected     time.Duration
+	}{
+		{"single sample", []time.Duration{7}, 7},
+		{"odd count", []time.Duration{1, 4, 9}, 4},
+		{"even count", []time.Duration{1, 4, 8, 9}, 6},
+		{"all negative", []time.Duration{-9, -8, -4, -1}, -6},
+		{"one zero sample", []time.Duration{0, 2, 3}, 2},
+		{"same sign", []time.Duration{10 * time.Millisecond, 11 * time.Millisecond, 12 * time.Millisecond, 13 * time.Millisecond}, 11500 * time.Microsecond},
+		{"mixed sign", []time.Duration{-10 * time.Millisecond, -9 * time.Millisecond, 10 * time.Millisecond, 11 * time.Millisecond}, 500 * time.Microsecond},
+		{"nearly cancelling", []time.Duration{-9999999, 10 * time.Millisecond}, 0},
+	}
 
-	// harmonic mean for 4, 1, 4 is equal with: 3 / (1/4 + 1/1 + 1/4) = 3 / 1.5 = 2
-	clockOffsets = []time.Duration{4, 1, 4}
-	harmonicMean = st.GetHarmonicMean(clockOffsets)
-	assert.Equal(t, time.Duration(2), harmonicMean)
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			median := st.GetMedian(tc.clockOffsets)
+
+			assert.Equal(t, tc.expected, median)
+			assert.GreaterOrEqual(t, median, tc.clockOffsets[0])
+			assert.LessOrEqual(t, median, tc.clockOffsets[len(tc.clockOffsets)-1])
+		})
+	}
+}
+
+func TestSyncStoresSmallOffsetWhenSamplesHaveMixedSigns(t *testing.T) {
+	t.Parallel()
+
+	samples := []time.Duration{10 * time.Millisecond, -10 * time.Millisecond, 11 * time.Millisecond, -9 * time.Millisecond}
+	numQueries := 0
+	st := ntp.NewSyncTime(
+		config.NTPConfig{
+			SyncPeriodSeconds: 3600,
+			Hosts:             []string{"host1", "host2"},
+		},
+		func(options ntp.NTPOptions, hostIndex int) (*beevikNtp.Response, error) {
+			clockOffset := samples[numQueries%len(samples)]
+			numQueries++
+			return &beevikNtp.Response{ClockOffset: clockOffset}, nil
+		},
+	)
+
+	st.Sync()
+
+	assert.Equal(t, 500*time.Microsecond, st.ClockOffset())
+	assert.False(t, st.LastSyncTimestamp().IsZero())
+}
+
+func TestSyncOffsetIsNotMovedByOneSkewedHost(t *testing.T) {
+	t.Parallel()
+
+	st := ntp.NewSyncTime(
+		config.NTPConfig{
+			SyncPeriodSeconds: 3600,
+			Hosts:             []string{"host1", "host2", "host3", "host4"},
+		},
+		func(options ntp.NTPOptions, hostIndex int) (*beevikNtp.Response, error) {
+			if hostIndex == 0 {
+				return &beevikNtp.Response{ClockOffset: 900 * time.Millisecond}, nil
+			}
+
+			return &beevikNtp.Response{ClockOffset: time.Millisecond}, nil
+		},
+	)
+
+	st.Sync()
+
+	assert.Equal(t, time.Millisecond, st.ClockOffset())
 }
 
 func TestGetSleepTime(t *testing.T) {
@@ -355,7 +415,7 @@ func TestLastSyncTimestampStaysZeroWhenAllQueriesFail(t *testing.T) {
 func TestLastSyncTimestampStaysZeroOnOutOfBoundsRejection(t *testing.T) {
 	t.Parallel()
 
-	// All queries returned but the harmonic mean was rejected (> 1s). No
+	// All queries returned but the median was rejected (> 1s). No
 	// usable correction was produced, so the timestamp must not advance —
 	// otherwise the "sync stalled" alarm would silently clear on a rejected
 	// sync, hiding the broken state.

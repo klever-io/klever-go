@@ -34,9 +34,9 @@ func (s *syncTime) GetClockOffsetsWithoutEdges(clockOffsets []time.Duration) []t
 	return s.getClockOffsetsWithoutEdges(clockOffsets)
 }
 
-// GetHarmonicMean -
-func (s *syncTime) GetHarmonicMean(clockOffsets []time.Duration) time.Duration {
-	return s.getHarmonicMean(clockOffsets)
+// GetMedian -
+func (s *syncTime) GetMedian(clockOffsets []time.Duration) time.Duration {
+	return s.getMedian(clockOffsets)
 }
 
 // GetSleepTime -
