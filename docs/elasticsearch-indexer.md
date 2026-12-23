@@ -39,3 +39,5 @@ If the same block then stalls on other documents, a new error is logged for thos
 ## Temporary failures
 
 An unreachable cluster, a timeout, or a 429 or 5xx answer is retried in the same way, with a `could not index item (will retry)` warning each time. It does not set `klv_indexer_stalled`, and it needs no action on the node once Elasticsearch is back.
+
+A 403 is retried in the same way, but it usually needs a fix in Elasticsearch: the index is blocked for writes, or the node's user may not write to it. `klv_indexer_stalled` stays 0, so watch the queue length and the warnings.

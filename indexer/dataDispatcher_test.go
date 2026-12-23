@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/elastic/go-elasticsearch/v8"
+	"github.com/elastic/go-elasticsearch/v8/esapi"
 	logger "github.com/klever-io/klever-go-logger"
 	"github.com/klever-io/klever-go/common"
 	"github.com/klever-io/klever-go/common/mock"
@@ -47,6 +48,7 @@ type stallFixture struct {
 	t          *testing.T
 	dispatcher *dataDispatcher
 	client     *elasticClient
+	headers    bool // write the block's header instead of its transactions
 
 	mut    sync.Mutex
 	status int
@@ -104,9 +106,21 @@ func newStallFixture(t *testing.T, cacheSize int) *stallFixture {
 	return f
 }
 
-func (f *stallFixture) SaveHeader(nodeData.HeaderHandler, []byte, int, []string) error { return nil }
+func (f *stallFixture) SaveHeader(header nodeData.HeaderHandler, _ []byte, _ int, _ []string) error {
+	if !f.headers {
+		return nil
+	}
+	return f.client.DoRequest(&esapi.IndexRequest{
+		Index:      "stall-test",
+		DocumentID: fmt.Sprintf("header-%d", header.GetNonce()),
+		Body:       strings.NewReader(fmt.Sprintf("%d\n", header.GetNonce())),
+	})
+}
 
 func (f *stallFixture) SaveTransactions(header nodeData.HeaderHandler, _ *indexer.Pool, _ any) error {
+	if f.headers {
+		return nil
+	}
 	return f.client.DoBulkRequest(context.Background(), bytes.NewBufferString(fmt.Sprintf("%d\n", header.GetNonce())), "")
 }
 
@@ -252,6 +266,36 @@ func TestDataDispatcher_TemporaryFailureIsNotAStall(t *testing.T) {
 
 			f.answerWith(http.StatusOK, bulkAccepted)
 			f.waitFor("both blocks", func() bool { return len(f.written) == 2 })
+		})
+	}
+}
+
+func TestDataDispatcher_RefusedHeader(t *testing.T) {
+	const badField = `{"error":{"type":"document_parsing_exception","reason":"failed to parse"},"status":400}`
+
+	for _, status := range []int{http.StatusBadRequest, http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			f := newStallFixture(t, 5)
+			f.headers = true
+			f.answerWith(status, badField)
+			f.add(6, 7, 8)
+			f.waitFor("several retries", func() bool { return f.refused > 5 })
+
+			state := f.state()
+			require.Equal(t, []string{"6"}, state.written, "nothing after the refused header is written")
+			if status == http.StatusBadRequest {
+				require.Len(t, state.errors, 1)
+				require.Equal(t, "stall-test/header-7", state.errors[0]["documents"])
+				require.Contains(t, state.errors[0]["error"], "nonce 7")
+				f.waitFor("the stall metric", func() bool { return f.metrics[core.MetricIndexerStalled] == 1 })
+			} else {
+				require.Empty(t, state.errors)
+				require.Zero(t, state.metrics[core.MetricIndexerStalled])
+			}
+
+			f.answerWith(http.StatusOK, bulkAccepted)
+			f.waitFor("the queue to drain", func() bool { return len(f.written) == 3 })
+			require.Equal(t, []string{"6", "7", "8"}, f.state().written)
 		})
 	}
 }
