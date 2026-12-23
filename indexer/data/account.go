@@ -30,23 +30,13 @@ type AccountInfo struct {
 	Balance         int64         `json:"balance"`
 	FrozenBalance   int64         `json:"frozenBalance"`
 	UnfrozenBalance int64         `json:"unfrozenBalance"`
-	Allowance       int64         `json:"allowance"`      // stored in the account, PendingRewards not included
-	PendingRewards  int64         `json:"pendingRewards"` // not yet moved to Allowance; both are claimable
+	Allowance       int64         `json:"allowance"`
 	Permissions     []Permissions `json:"permissions"`
 	Timestamp       time.Duration `json:"timestamp" swaggertype:"integer" format:"int64"`
 	UpdatedAt       time.Duration `json:"updatedAt,omitempty" swaggertype:"integer" format:"int64"`
 	CodeHash        string        `json:"codeHash,omitempty"`
 	CodeMetadata    string        `json:"codeMetadata,omitempty"`
 	Foundation      bool          `json:"foundation,omitempty"`
-}
-
-// AccountRewards holds the reward fields of an account document, refreshed at every epoch
-// for all accounts with pending rewards. Allowance is written too because documents indexed
-// before PendingRewards existed hold the sum of both in it.
-type AccountRewards struct {
-	Address        string `json:"address,omitempty"`
-	Allowance      int64  `json:"allowance"`
-	PendingRewards int64  `json:"pendingRewards"`
 }
 
 // AccountBalanceHistory represents an entry in the user accounts balances history

@@ -44,17 +44,6 @@ A 403 is retried in the same way, but it usually needs a fix in Elasticsearch: t
 
 ## Claimable rewards
 
-An account document in the `accounts` index holds its claimable KLV rewards in two fields:
+`allowance` in the `accounts` index and in the websocket account events is the amount stored in the account. It does not include pending validator and delegation rewards, which grow every epoch without a transaction. For the current claimable total, call `/address/:address/allowance` on the node.
 
-- `allowance`: the amount stored in the account.
-- `pendingRewards`: the validator and delegation rewards not yet moved to the account. They grow at each epoch without a transaction.
-
-The total an account can claim is `allowance + pendingRewards`. The node gives the same total, read from its current state, at `/address/:addr/allowance`.
-
-`pendingRewards` is written with every account document. It is also refreshed for all accounts with pending rewards one block after each epoch start. The state is read in the background, so block commits don't wait for it. If the state cannot be read, the node logs an error and the values stay as they are until the next epoch.
-
-Documents indexed by an older version hold the total in `allowance` and have no `pendingRewards`. The first refresh after the upgrade corrects those with pending rewards; after it, a missing `pendingRewards` means 0. Upgrade all the nodes that write to the same Elasticsearch together: an older node writes the total to `allowance` again.
-
-The websocket account events carry the same two fields, with the same meaning.
-
-If state pruning is enabled for accounts or KApps, it pauses from the epoch change until the refresh has read the state. While Elasticsearch is unreachable the refresh waits in the queue, so the pause lasts as long. With the default `indexerCacheSize` this is harmless, because the node stops following the chain long before `pruningBufferLen` is reached. With a queue of tens of thousands of entries, a long outage can leave old state on disk that is never pruned.
+Nodes before this change added the pending rewards to `allowance`. Those documents keep the old value until the account is next indexed.

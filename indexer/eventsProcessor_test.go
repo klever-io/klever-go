@@ -17,7 +17,6 @@ import (
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/indexer/data"
 	"github.com/klever-io/klever-go/kapps"
-	"github.com/klever-io/klever-go/kvm/mock/stub"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -114,20 +113,6 @@ func createTestEventsProcessorWithIndexer(idx Indexer) *eventsProcessor {
 		ValidatorPubkeyConverter: mock.NewPubkeyConverterMock(32),
 		Indexer:                  idx,
 	})
-	return ep
-}
-
-func createTestEventsProcessorWithKApp(t *testing.T, ctrl kapp.KAppController) *eventsProcessor {
-	t.Helper()
-	ep, err := NewEventsProcessor(ArgEventsProcessor{
-		Marshalizer:              &mock.MarshalizerMock{},
-		Hasher:                   &mock.HasherMock{},
-		AddressPubkeyConverter:   mock.NewPubkeyConverterMock(32),
-		ValidatorPubkeyConverter: mock.NewPubkeyConverterMock(32),
-		Indexer:                  nil,
-		KAppController:           ctrl,
-	})
-	require.NoError(t, err)
 	return ep
 }
 
@@ -1215,41 +1200,6 @@ func TestEventsProcessor_SaveAccounts_WithPermissions(t *testing.T) {
 	}
 }
 
-func TestEventsProcessor_SaveAccounts_PendingRewardsAreNotInAllowance(t *testing.T) {
-	testQueue := saveAndRestoreEventQueue(t, true)
-
-	validatorsKapp := &mock.ValidatorsKAppStub{
-		GetPendingRewardsCalled: func(address []byte) (int64, error) {
-			return 100, nil
-		},
-	}
-
-	kappController := &stub.KAppControllerStub{
-		GetValidatorsKAppCalled: func() kapp.ValidatorsKapp {
-			return validatorsKapp
-		},
-	}
-
-	ep := createTestEventsProcessorWithKApp(t, kappController)
-	acc := createTestAccountStub()
-
-	ep.SaveAccounts(100, []state.UserAccountHandler{acc})
-
-	select {
-	case event := <-testQueue:
-		require.Equal(t, ACCOUNTS, event.EvType)
-		accountsMap, ok := event.Message.(map[string]*data.AccountInfo)
-		require.True(t, ok)
-		require.Len(t, accountsMap, 1)
-		for _, info := range accountsMap {
-			require.Equal(t, int64(50), info.Allowance)
-			require.Equal(t, int64(100), info.PendingRewards)
-		}
-	default:
-		t.Fatal("expected account event to be dispatched")
-	}
-}
-
 func TestEventsProcessor_RevertIndexedBlock(t *testing.T) {
 	t.Run("nil indexer does nothing", func(t *testing.T) {
 		ep := createTestEventsProcessor(t)
@@ -1363,102 +1313,6 @@ func TestTrySendEvent_QueueFull(t *testing.T) {
 
 	event := <-fullQueue
 	require.Equal(t, BLOCKS, event.EvType)
-}
-
-func TestEventsProcessor_GetPendingRewards(t *testing.T) {
-	t.Parallel()
-
-	t.Run("nil kappsController returns 0", func(t *testing.T) {
-		t.Parallel()
-
-		ep := createTestEventsProcessor(t)
-
-		userAccount := &mock.UserAccountHandlerStub{}
-
-		result := getPendingRewards(ep.kappsController, userAccount.AddressBytes())
-		require.Equal(t, int64(0), result)
-	})
-
-	t.Run("returns the pending rewards", func(t *testing.T) {
-		t.Parallel()
-
-		validatorsKapp := &mock.ValidatorsKAppStub{
-			GetPendingRewardsCalled: func(address []byte) (int64, error) {
-				return 500, nil
-			},
-		}
-
-		kappController := &stub.KAppControllerStub{
-			GetValidatorsKAppCalled: func() kapp.ValidatorsKapp {
-				return validatorsKapp
-			},
-		}
-
-		ep := createTestEventsProcessorWithKApp(t, kappController)
-
-		userAccount := &mock.UserAccountHandlerStub{
-			AddressBytesCalled: func() []byte {
-				return []byte("testaddress")
-			},
-		}
-
-		result := getPendingRewards(ep.kappsController, userAccount.AddressBytes())
-		require.Equal(t, int64(500), result)
-	})
-
-	t.Run("zero pending rewards returns 0", func(t *testing.T) {
-		t.Parallel()
-
-		validatorsKapp := &mock.ValidatorsKAppStub{
-			GetPendingRewardsCalled: func(address []byte) (int64, error) {
-				return 0, nil
-			},
-		}
-
-		kappController := &stub.KAppControllerStub{
-			GetValidatorsKAppCalled: func() kapp.ValidatorsKapp {
-				return validatorsKapp
-			},
-		}
-
-		ep := createTestEventsProcessorWithKApp(t, kappController)
-
-		userAccount := &mock.UserAccountHandlerStub{
-			AddressBytesCalled: func() []byte {
-				return []byte("testaddress")
-			},
-		}
-
-		result := getPendingRewards(ep.kappsController, userAccount.AddressBytes())
-		require.Equal(t, int64(0), result)
-	})
-
-	t.Run("error getting pending rewards returns 0", func(t *testing.T) {
-		t.Parallel()
-
-		validatorsKapp := &mock.ValidatorsKAppStub{
-			GetPendingRewardsCalled: func(address []byte) (int64, error) {
-				return 0, errors.New("some error")
-			},
-		}
-
-		kappController := &stub.KAppControllerStub{
-			GetValidatorsKAppCalled: func() kapp.ValidatorsKapp {
-				return validatorsKapp
-			},
-		}
-
-		ep := createTestEventsProcessorWithKApp(t, kappController)
-
-		userAccount := &mock.UserAccountHandlerStub{
-			AddressBytesCalled: func() []byte {
-				return []byte("testaddress")
-			},
-		}
-
-		result := getPendingRewards(ep.kappsController, userAccount.AddressBytes())
-		require.Equal(t, int64(0), result)
-	})
 }
 
 func TestEventsProcessor_DispatchAccountEventsFromAlteredAccounts_IncludesAllAddresses(t *testing.T) {

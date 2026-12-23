@@ -762,7 +762,6 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		AddressPubkeyConverter:   addressPubkeyConverter,
 		ValidatorPubkeyConverter: validatorPubkeyConverter,
 		Indexer:                  esIndexer,
-		KAppController:           stateComponents.KAppController,
 		AccountsDB:               stateComponents.AccountsAdapter,
 	})
 	if err != nil {

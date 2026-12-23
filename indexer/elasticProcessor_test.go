@@ -1243,118 +1243,33 @@ func TestCalculateUnfrozenBalance(t *testing.T) {
 	}
 }
 
-func TestGetPendingRewards(t *testing.T) {
+func TestElasticProcessor_AccountAllowanceExcludesPendingRewards(t *testing.T) {
 	t.Parallel()
 
-	t.Run("nil kappsController returns 0", func(t *testing.T) {
-		t.Parallel()
+	args := createMockElasticProcessorArgs()
+	args.AddressPubkeyConverter = mock.NewPubkeyConverterMock(32)
+	args.AccountsDB = &mock.AccountsStub{
+		LoadAccountCalled: func([]byte) (state.AccountHandler, error) {
+			return &mock.UserAccountHandlerStub{
+				GetAllowanceCalled: func() int64 { return 500 },
+				GetUserKDACalled: func([]byte, []byte, bool) (*kapps.UserKDA, error) {
+					return &kapps.UserKDA{}, nil
+				},
+			}, nil
+		},
+	}
+	ep := newTestElasticSearchDatabase(&imock.DatabaseWriterStub{}, args)
+	ep.kappsController = &stub.KAppControllerStub{
+		GetValidatorsKAppCalled: func() kapp.ValidatorsKapp {
+			return &mock.ValidatorsKAppStub{
+				GetPendingRewardsCalled: func([]byte) (int64, error) { return 250, nil },
+			}
+		},
+	}
 
-		args := createMockElasticProcessorArgs()
-		args.KAppController = nil
-		ep := newTestElasticSearchDatabase(&imock.DatabaseWriterStub{}, args)
-		ep.kappsController = nil
-
-		userAccount := &mock.UserAccountHandlerStub{}
-
-		result := getPendingRewards(ep.kappsController, userAccount.AddressBytes())
-		require.Equal(t, int64(0), result)
-	})
-
-	t.Run("returns the pending rewards", func(t *testing.T) {
-		t.Parallel()
-
-		validatorsKapp := &mock.ValidatorsKAppStub{
-			GetPendingRewardsCalled: func(address []byte) (int64, error) {
-				return 500, nil
-			},
-		}
-
-		kappController := &stub.KAppControllerStub{
-			GetValidatorsKAppCalled: func() kapp.ValidatorsKapp {
-				return validatorsKapp
-			},
-		}
-
-		args := createMockElasticProcessorArgs()
-		ep := newTestElasticSearchDatabase(&imock.DatabaseWriterStub{}, args)
-		ep.kappsController = kappController
-
-		userAccount := &mock.UserAccountHandlerStub{
-			AddressBytesCalled: func() []byte {
-				return []byte("testaddress")
-			},
-		}
-
-		result := getPendingRewards(ep.kappsController, userAccount.AddressBytes())
-		require.Equal(t, int64(500), result)
-	})
-
-	t.Run("zero pending rewards returns 0", func(t *testing.T) {
-		t.Parallel()
-
-		validatorsKapp := &mock.ValidatorsKAppStub{
-			GetPendingRewardsCalled: func(address []byte) (int64, error) {
-				return 0, nil
-			},
-		}
-
-		kappController := &stub.KAppControllerStub{
-			GetValidatorsKAppCalled: func() kapp.ValidatorsKapp {
-				return validatorsKapp
-			},
-		}
-
-		args := createMockElasticProcessorArgs()
-		ep := newTestElasticSearchDatabase(&imock.DatabaseWriterStub{}, args)
-		ep.kappsController = kappController
-
-		userAccount := &mock.UserAccountHandlerStub{
-			AddressBytesCalled: func() []byte {
-				return []byte("testaddress")
-			},
-		}
-
-		result := getPendingRewards(ep.kappsController, userAccount.AddressBytes())
-		require.Equal(t, int64(0), result)
-	})
-
-	t.Run("error getting pending rewards returns 0", func(t *testing.T) {
-		t.Parallel()
-
-		validatorsKapp := &mock.ValidatorsKAppStub{
-			GetPendingRewardsCalled: func(address []byte) (int64, error) {
-				return 0, errors.New("some error")
-			},
-		}
-
-		kappController := &stub.KAppControllerStub{
-			GetValidatorsKAppCalled: func() kapp.ValidatorsKapp {
-				return validatorsKapp
-			},
-		}
-
-		args := createMockElasticProcessorArgs()
-		ep := newTestElasticSearchDatabase(&imock.DatabaseWriterStub{}, args)
-		ep.kappsController = kappController
-
-		userAccount := &mock.UserAccountHandlerStub{
-			AddressBytesCalled: func() []byte {
-				return []byte("testaddress")
-			},
-		}
-
-		result := getPendingRewards(ep.kappsController, userAccount.AddressBytes())
-		require.Equal(t, int64(0), result)
-	})
-
-	t.Run("a negative value is not indexed", func(t *testing.T) {
-		t.Parallel()
-
-		kappController := &stub.KAppControllerStub{GetValidatorsKAppCalled: func() kapp.ValidatorsKapp {
-			return &mock.ValidatorsKAppStub{GetPendingRewardsCalled: func([]byte) (int64, error) { return -1, nil }}
-		}}
-		require.Zero(t, getPendingRewards(kappController, []byte("testaddress")))
-	})
+	acc, _, err := ep.loadAlteredAccount(hex.EncodeToString(make([]byte, 32)), 0, nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(500), acc.Allowance)
 }
 
 func TestConvertPermissions(t *testing.T) {
@@ -1606,14 +1521,13 @@ func TestBuildAccountInfo(t *testing.T) {
 
 		args := createMockElasticProcessorArgs()
 		ep := newTestElasticSearchDatabase(&imock.DatabaseWriterStub{}, args)
-		ep.kappsController = nil // nil so getPendingRewards returns 0
 
 		account := &data.Account{
 			UserAccount: userAccount,
 			IsSender:    true,
 		}
 
-		result, err := buildAccountInfo(ep.addressPubkeyConverter, ep.kappsController, account.UserAccount, 1234567890)
+		result, err := buildAccountInfo(ep.addressPubkeyConverter, account.UserAccount, 1234567890)
 
 		require.NoError(t, err)
 		require.NotNil(t, result)
@@ -1647,79 +1561,11 @@ func TestBuildAccountInfo(t *testing.T) {
 			IsSender:    true,
 		}
 
-		result, err := buildAccountInfo(ep.addressPubkeyConverter, ep.kappsController, account.UserAccount, 1234567890)
+		result, err := buildAccountInfo(ep.addressPubkeyConverter, account.UserAccount, 1234567890)
 
 		require.Error(t, err)
 		require.Nil(t, result)
 		require.Contains(t, err.Error(), "KDA not found")
-	})
-
-	t.Run("keeps pending rewards out of allowance", func(t *testing.T) {
-		t.Parallel()
-
-		userAccount := &mock.UserAccountHandlerStub{
-			AddressBytesCalled: func() []byte {
-				return []byte("testaddress12345678901234567890")
-			},
-			GetNonceCalled: func() uint64 {
-				return 1
-			},
-			GetNameCalled: func() []byte {
-				return nil
-			},
-			GetRootHashCalled: func() []byte {
-				return nil
-			},
-			GetBalanceCalled: func(assetID []byte, cdd bool) int64 {
-				return 1000
-			},
-			GetAllowanceCalled: func() int64 {
-				return 500
-			},
-			GetPermissionsCalled: func() []*state.Permission {
-				return nil
-			},
-			GetCodeHashCalled: func() []byte {
-				return nil
-			},
-			GetCodeMetadataCalled: func() []byte {
-				return nil
-			},
-			GetUserKDACalled: func(assetID []byte, nonce []byte, checkDirtData bool) (*kapps.UserKDA, error) {
-				return &kapps.UserKDA{
-					FrozenBalance: 0,
-					Buckets:       nil,
-				}, nil
-			},
-		}
-
-		validatorsKapp := &mock.ValidatorsKAppStub{
-			GetPendingRewardsCalled: func(address []byte) (int64, error) {
-				return 250, nil
-			},
-		}
-
-		kappController := &stub.KAppControllerStub{
-			GetValidatorsKAppCalled: func() kapp.ValidatorsKapp {
-				return validatorsKapp
-			},
-		}
-
-		args := createMockElasticProcessorArgs()
-		ep := newTestElasticSearchDatabase(&imock.DatabaseWriterStub{}, args)
-		ep.kappsController = kappController
-
-		account := &data.Account{
-			UserAccount: userAccount,
-			IsSender:    true,
-		}
-
-		result, err := buildAccountInfo(ep.addressPubkeyConverter, ep.kappsController, account.UserAccount, 1234567890)
-
-		require.NoError(t, err)
-		require.NotNil(t, result)
-		require.Equal(t, int64(500), result.Allowance)
-		require.Equal(t, int64(250), result.PendingRewards)
 	})
 }
 
@@ -1908,9 +1754,8 @@ func TestElasticProcessor_SaveAccountsHistoryKeepsTotalValueAcrossUnfreezeCooldo
 			}
 
 			ep := newTestElasticSearchDatabase(&imock.DatabaseWriterStub{}, createMockElasticProcessorArgs())
-			ep.kappsController = nil // nil so getPendingRewards returns 0
 
-			result, err := buildAccountInfo(ep.addressPubkeyConverter, ep.kappsController, userAccount, 1234567890)
+			result, err := buildAccountInfo(ep.addressPubkeyConverter, userAccount, 1234567890)
 
 			require.NoError(t, err)
 			require.Equal(t, stage.balance, result.Balance)

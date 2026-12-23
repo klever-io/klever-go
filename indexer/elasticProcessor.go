@@ -18,7 +18,6 @@ import (
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/core/kapp"
 	kdafeespool "github.com/klever-io/klever-go/core/kapp/kdaFeesPool"
-	"github.com/klever-io/klever-go/core/kapp/validators"
 	"github.com/klever-io/klever-go/core/process/kda/kdautils"
 	nodeData "github.com/klever-io/klever-go/data"
 	"github.com/klever-io/klever-go/data/indexer"
@@ -1679,7 +1678,7 @@ func (ei *elasticProcessor) loadAlteredAccount(
 	}
 
 	if acc == nil {
-		acc, err = buildAccountInfo(ei.addressPubkeyConverter, ei.kappsController, userAccount, blockTimestamp)
+		acc, err = buildAccountInfo(ei.addressPubkeyConverter, userAccount, blockTimestamp)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1868,112 +1867,6 @@ func (ei *elasticProcessor) SaveAccounts(
 	return ei.doBulkRequests(accountsIndex, buffSlice.Buffers())
 }
 
-// PrepareAccountsRewards pins the committed state and returns the function that reads from it
-// the rewards of every account that has pending ones, nil if there is nothing to index.
-// It must run on the commit goroutine, like PrepareBlockData, for the values to be those of
-// this block. The read grows with the number of accounts, so it is left to the worker, which
-// must call the function once: that also releases the state.
-func (ei *elasticProcessor) PrepareAccountsRewards() (func() ([]data.AccountRewards, error), error) {
-	if !ei.isIndexEnabled(accountsIndex) {
-		return nil, nil
-	}
-
-	accounts, err := ei.accountsDB.PinCommittedState()
-	if err != nil {
-		return nil, err
-	}
-	kappAccounts, err := ei.kappsDB.PinCommittedState()
-	if err != nil {
-		accounts.Release()
-		return nil, err
-	}
-
-	return func() ([]data.AccountRewards, error) {
-		defer accounts.Release()
-		defer kappAccounts.Release()
-
-		return ei.readAccountsRewards(accounts, kappAccounts)
-	}, nil
-}
-
-// readAccountsRewards leaves out the accounts it cannot read, and reports them in the error.
-func (ei *elasticProcessor) readAccountsRewards(accounts, kappAccounts *state.PinnedState) ([]data.AccountRewards, error) {
-	validatorsAccount, err := kappAccounts.GetAccount(kapps.ValidatorsKAppAddress)
-	if err != nil {
-		return nil, err
-	}
-	validatorsKApp, ok := validatorsAccount.(state.KAppAccountHandler)
-	if !ok {
-		return nil, common.ErrWrongTypeAssertion
-	}
-	leaves, err := kappAccounts.GetAllLeaves(validatorsKApp.GetRootHash(), context.Background())
-	if err != nil {
-		return nil, err
-	}
-	pendingRewards, err := validators.AllPendingRewards(leaves)
-	if err != nil {
-		return nil, err
-	}
-
-	rewards := make([]data.AccountRewards, 0, len(pendingRewards))
-	var errAccount error
-	for address, pending := range pendingRewards {
-		allowance, err := storedAllowance(accounts, []byte(address))
-		if err != nil {
-			errAccount = err
-			continue
-		}
-		encoded := ei.addressPubkeyConverter.Encode([]byte(address))
-		if len(encoded) == 0 { // Elasticsearch refuses an empty id, which would be retried for ever
-			errAccount = fmt.Errorf("%w: address %x", common.ErrInvalidAddressLength, address)
-			continue
-		}
-
-		rewards = append(rewards, data.AccountRewards{
-			Address:        encoded,
-			Allowance:      allowance,
-			PendingRewards: pending,
-		})
-	}
-	if errAccount != nil {
-		return rewards, fmt.Errorf("%d of %d accounts not read, last error: %w",
-			len(pendingRewards)-len(rewards), len(pendingRewards), errAccount)
-	}
-
-	return rewards, nil
-}
-
-// storedAllowance returns the allowance held in the account itself, 0 if it does not exist.
-func storedAllowance(accounts *state.PinnedState, address []byte) (int64, error) {
-	account, err := accounts.GetAccount(address)
-	if errors.Is(err, common.ErrAccNotFound) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	userAccount, ok := account.(state.UserAccountHandler)
-	if !ok {
-		return 0, common.ErrWrongTypeAssertion
-	}
-
-	return userAccount.GetAllowance(), nil
-}
-
-// SaveAccountsRewards writes the reward fields read through PrepareAccountsRewards.
-func (ei *elasticProcessor) SaveAccountsRewards(rewards []data.AccountRewards) error {
-	if !ei.isIndexEnabled(accountsIndex) {
-		return nil
-	}
-
-	buffSlice := data.NewBufferSlice(data.DefaultMaxBulkSize)
-	if err := serializeAccountsRewards(rewards, buffSlice, accountsIndex); err != nil {
-		return err
-	}
-
-	return ei.doBulkRequests(accountsIndex, buffSlice.Buffers())
-}
-
 // dispatchAccountEvents sends account events to the event queue if enabled.
 func dispatchAccountEvents(accountsMap map[string]*data.AccountInfo) {
 	if UseEventQueue && len(accountsMap) > 0 {
@@ -1995,7 +1888,7 @@ func (ei *elasticProcessor) saveAccounts(
 
 	accountsInfo := make(map[string]*data.AccountInfo, len(accountsSlice))
 	for _, userAccount := range accountsSlice {
-		acc, err := buildAccountInfo(ei.addressPubkeyConverter, ei.kappsController, userAccount.UserAccount, blockTimestamp)
+		acc, err := buildAccountInfo(ei.addressPubkeyConverter, userAccount.UserAccount, blockTimestamp)
 		if err != nil {
 			return err
 		}

@@ -174,8 +174,3 @@ func (k *KappsControllerMock) IsReadOnly() bool {
 func (k *KappsControllerMock) IsInterfaceNil() bool {
 	return false
 }
-
-// PinCommittedState -
-func (k KappsDBMock) PinCommittedState() (*state.PinnedState, error) {
-	return nil, state.ErrStateRootUnavailable
-}

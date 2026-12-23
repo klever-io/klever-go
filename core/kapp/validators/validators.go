@@ -1416,43 +1416,12 @@ func (v *validatorsKApp) GetPendingRewardsTotal() (int64, error) {
 		return 0, err
 	}
 
-	total := int64(0)
-	err = forEachPendingReward(leavesChannels, func(_ []byte, amount int64) {
-		if total > math.MaxInt64-amount {
-			log.Warn("GetPendingRewardsTotal: sum would overflow int64, skipping entry")
-			return
-		}
-		total += amount
-	})
-	if err != nil {
-		return 0, err
-	}
-
-	return total, nil
-}
-
-// AllPendingRewards returns the pending rewards found in leaves, the data trie of the
-// Validators KApp, keyed by raw address.
-func AllPendingRewards(leaves *data.TrieIteratorChannels) (map[string]int64, error) {
-	rewards := make(map[string]int64)
-	err := forEachPendingReward(leaves, func(address []byte, amount int64) {
-		rewards[string(address)] = amount
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return rewards, nil
-}
-
-// forEachPendingReward hands every PREW entry of a walk to handler. A walk that stops early
-// returns an error: a partial result must not be reported as a success.
-func forEachPendingReward(leaves *data.TrieIteratorChannels, handler func(address []byte, amount int64)) error {
 	prefix := []byte(PENDING_REWARDS + kapps.Sp)
+	total := int64(0)
 
-	return leaves.ForEach(func(leaf data.KeyValueHolder) error {
-		address, found := bytes.CutPrefix(leaf.Key(), prefix)
-		if !found {
+	// A truncated walk undercounts the total, which must not be reported as a success.
+	err = leavesChannels.ForEach(func(leaf data.KeyValueHolder) error {
+		if !bytes.HasPrefix(leaf.Key(), prefix) {
 			return nil
 		}
 
@@ -1462,16 +1431,25 @@ func forEachPendingReward(leaves *data.TrieIteratorChannels, handler func(addres
 			return nil
 		}
 
-		//nolint:gosec // G115: stored as uint64, read as int64 for API parity (see getPendingRewards)
+		//nolint:gosec // G115: stored as uint64, summed as int64 for API parity (see getPendingRewards)
 		amount := int64(binary.BigEndian.Uint64(value[:8]))
 		if amount < 0 {
-			log.Warn("forEachPendingReward: pending reward out of int64 range, skipping")
+			log.Warn("GetPendingRewardsTotal: pending reward out of int64 range, skipping")
 			return nil
 		}
-		handler(address, amount)
+		if total > math.MaxInt64-amount {
+			log.Warn("GetPendingRewardsTotal: sum would overflow int64, skipping entry")
+			return nil
+		}
+		total += amount
 
 		return nil
 	})
+	if err != nil {
+		return 0, err
+	}
+
+	return total, nil
 }
 
 func (v *validatorsKApp) PeerAccountToValidatorInfo(pubkey []byte, revoked bool, peerAcc state.PeerAccountHandler) *state.ValidatorInfo {

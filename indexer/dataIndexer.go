@@ -100,8 +100,7 @@ func (di *dataIndexer) RevertIndexedBlock(header nodeData.HeaderHandler) {
 	di.dispatcher.Add(wi)
 }
 
-// SaveEpochInfo will save all epoch info to elasticsearch, and refresh the rewards of every
-// account that has pending ones: they grow at each epoch without a transaction.
+// SaveEpochInfo will save all epoch info to elasticsearch
 func (di *dataIndexer) SaveEpochInfo(epoch uint32, validators []kapp.ValidatorAccountInfoHandler) {
 	wi := workItems.NewItemEpoch(
 		di.elasticProcessor,
@@ -109,15 +108,6 @@ func (di *dataIndexer) SaveEpochInfo(epoch uint32, validators []kapp.ValidatorAc
 		validators,
 	)
 	di.dispatcher.Add(wi)
-
-	readRewards, err := di.elasticProcessor.PrepareAccountsRewards()
-	if err != nil {
-		log.Error("dataIndexer.SaveEpochInfo: cannot refresh the pending rewards, they stay as they are until the next epoch",
-			"epoch", epoch, "error", err)
-	}
-	if readRewards != nil {
-		di.dispatcher.Add(workItems.NewItemAccountsRewards(di.elasticProcessor, readRewards))
-	}
 }
 
 // SaveAccounts will save the provided accounts

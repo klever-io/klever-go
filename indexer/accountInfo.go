@@ -4,19 +4,16 @@ import (
 	"encoding/hex"
 
 	"github.com/klever-io/klever-go/core"
-	"github.com/klever-io/klever-go/core/kapp"
 	"github.com/klever-io/klever-go/core/process/kda/kdautils"
 	dataState "github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/indexer/data"
 	"github.com/klever-io/klever-go/kapps"
-	"github.com/klever-io/klever-go/tools/check"
 )
 
 // buildAccountInfo builds the AccountInfo payload shared by the elastic
 // indexer and the websocket dispatcher.
 func buildAccountInfo(
 	addressPubkeyConverter core.PubkeyConverter,
-	kappsController kapp.KAppController,
 	userAccount dataState.UserAccountHandler,
 	blockTimestamp int64,
 ) (*data.AccountInfo, error) {
@@ -33,8 +30,7 @@ func buildAccountInfo(
 		Balance:         userAccount.GetBalance(kdautils.KLVIdentifier, true),
 		FrozenBalance:   userKDA.FrozenBalance,
 		UnfrozenBalance: calculateUnfrozenBalance(userKDA.Buckets),
-		Allowance:       userAccount.GetAllowance(),
-		PendingRewards:  getPendingRewards(kappsController, userAccount.AddressBytes()),
+		Allowance:       userAccount.GetAllowance(), // without pending rewards, which grow with no transaction to index them
 		Permissions:     convertPermissions(addressPubkeyConverter, userAccount.GetPermissions()),
 		Timestamp:       toMilliseconds(blockTimestamp),
 		UpdatedAt:       toMilliseconds(blockTimestamp),
@@ -77,24 +73,4 @@ func calculateUnfrozenBalance(buckets map[string]*kapps.UserBucket) int64 {
 		}
 	}
 	return unfrozenBalance
-}
-
-// getPendingRewards returns the V2 validator rewards that address has not claimed, which are
-// not part of its allowance. It returns 0 without a validators kapp or when the read fails.
-func getPendingRewards(kappsController kapp.KAppController, address []byte) int64 {
-	if check.IfNil(kappsController) {
-		return 0
-	}
-
-	validatorsKApp := kappsController.GetValidatorsKApp()
-	if check.IfNil(validatorsKApp) {
-		return 0
-	}
-
-	pendingRewards, err := validatorsKApp.GetPendingRewards(address)
-	if err != nil || pendingRewards < 0 {
-		return 0
-	}
-
-	return pendingRewards
 }

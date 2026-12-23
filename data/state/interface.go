@@ -145,7 +145,6 @@ type BasicAccountsAdapter interface {
 type AccountsAdapter interface {
 	BasicAccountsAdapter
 	GetNumCheckpoints() uint32
-	PinCommittedState() (*PinnedState, error)
 
 	RecreateTrie(rootHash []byte) error
 	IsRootHashAvailable(rootHash []byte) bool

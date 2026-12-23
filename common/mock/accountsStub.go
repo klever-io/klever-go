@@ -223,8 +223,3 @@ func (as *AccountsStub) GetNumCheckpoints() uint32 {
 func (as *AccountsStub) IsInterfaceNil() bool {
 	return as == nil
 }
-
-// PinCommittedState -
-func (as *AccountsStub) PinCommittedState() (*state.PinnedState, error) {
-	return nil, state.ErrStateRootUnavailable
-}
