@@ -5,7 +5,6 @@ import (
 	"sync"
 
 	"github.com/klever-io/klever-go/common"
-	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/crypto/hashing"
 	"github.com/klever-io/klever-go/data"
 	"github.com/klever-io/klever-go/tools/check"
@@ -23,7 +22,6 @@ func NewPeerAccountsDB(
 	hasher hashing.Hasher,
 	marshalizer marshal.Marshalizer,
 	accountFactory AccountFactory,
-	processingMode core.NodeProcessingMode,
 ) (*PeerAccountsDB, error) {
 	if check.IfNil(trie) {
 		return nil, common.ErrNilTrie
@@ -50,7 +48,6 @@ func NewPeerAccountsDB(
 			loadCodeMeasurements: &loadingMeasurements{
 				identifier: "load code",
 			},
-			processingMode: processingMode,
 		},
 	}, nil
 }

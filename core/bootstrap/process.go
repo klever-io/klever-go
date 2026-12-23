@@ -1035,7 +1035,7 @@ func (e *epochStartBootstrap) GetEpochValidatorsFromTrie(validatorsTrieRoot []by
 	peerFactory := factoryState.NewPeerAccountCreator()
 	merkleTriePeer := e.trieContainer.Get([]byte(factory.PeerAccountTrie))
 
-	peerAdapter, err := state.NewPeerAccountsDB(merkleTriePeer, e.hasher, e.marshalizer, peerFactory, core.Normal)
+	peerAdapter, err := state.NewPeerAccountsDB(merkleTriePeer, e.hasher, e.marshalizer, peerFactory)
 	if err != nil {
 		return nil, err
 	}

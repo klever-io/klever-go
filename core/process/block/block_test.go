@@ -5265,7 +5265,7 @@ func createPruningPeerAccountsDB(t *testing.T) *state.PeerAccountsDB {
 	require.NoError(t, err)
 	peerTrie, err := trie.NewTrie(trieStorage, marshalizer, hasher, 5)
 	require.NoError(t, err)
-	peerAccounts, err := state.NewPeerAccountsDB(peerTrie, hasher, marshalizer, factory.NewPeerAccountCreator(), core.Normal)
+	peerAccounts, err := state.NewPeerAccountsDB(peerTrie, hasher, marshalizer, factory.NewPeerAccountCreator())
 	require.NoError(t, err)
 
 	return peerAccounts

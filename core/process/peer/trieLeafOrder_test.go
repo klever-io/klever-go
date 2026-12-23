@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/klever-io/klever-go/common/mock"
-	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/core/process/peer"
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/data/state/factory"
@@ -29,7 +28,7 @@ func TestValidatorStatistics_GetValidatorInfoForRootHashFollowsTrieLeafOrder(t *
 	require.Nil(t, err)
 	tr, err := trie.NewTrie(storageManager, arguments.Marshalizer, &mock.HasherMock{}, 5)
 	require.Nil(t, err)
-	peerAdapter, err := state.NewPeerAccountsDB(tr, &mock.HasherMock{}, arguments.Marshalizer, factory.NewPeerAccountCreator(), core.Normal)
+	peerAdapter, err := state.NewPeerAccountsDB(tr, &mock.HasherMock{}, arguments.Marshalizer, factory.NewPeerAccountCreator())
 	require.Nil(t, err)
 
 	rnd := rand.New(rand.NewSource(1))

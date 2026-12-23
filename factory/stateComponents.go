@@ -77,7 +77,7 @@ func (scf *stateComponentsFactory) Create(forkController core.ForkController) (*
 
 	peerFactory := factoryState.NewPeerAccountCreator()
 	merkleTrie = scf.tries.TriesContainer.Get([]byte(factory.PeerAccountTrie))
-	peerAdapter, err := state.NewPeerAccountsDB(merkleTrie, scf.core.Hasher, scf.core.InternalMarshalizer, peerFactory, scf.processingMode)
+	peerAdapter, err := state.NewPeerAccountsDB(merkleTrie, scf.core.Hasher, scf.core.InternalMarshalizer, peerFactory)
 	if err != nil {
 		return nil, err
 	}

@@ -1771,7 +1771,7 @@ func TestAccountsAdapters_CheckpointsLeaveTheMainDatabaseUnchanged(t *testing.T)
 			return state.NewAccountsDB(ts, &mock.HasherMock{}, &mock.MarshalizerMock{}, &mock.AccountsFactoryStub{}, core.ImportDb)
 		},
 		"validators": func(ts data.Trie) (state.AccountsAdapter, error) {
-			return state.NewPeerAccountsDB(ts, &mock.HasherMock{}, &mock.MarshalizerMock{}, &mock.AccountsFactoryStub{}, core.ImportDb)
+			return state.NewPeerAccountsDB(ts, &mock.HasherMock{}, &mock.MarshalizerMock{}, &mock.AccountsFactoryStub{})
 		},
 		"kapps": func(ts data.Trie) (state.AccountsAdapter, error) {
 			return state.NewKAppAccountsDB(ts, &mock.HasherMock{}, &mock.MarshalizerMock{}, &mock.AccountsFactoryStub{}, core.ImportDb)

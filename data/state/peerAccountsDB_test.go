@@ -6,7 +6,6 @@ import (
 
 	"github.com/klever-io/klever-go/common"
 	"github.com/klever-io/klever-go/common/mock"
-	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/data"
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/tools/check"
@@ -39,7 +38,6 @@ func peerCheckpointCalls() []peerCheckpointCall {
 func newPeerAccountsDBOnStorageManager(
 	t *testing.T,
 	storageManager *mock.StorageManagerStub,
-	processingMode core.NodeProcessingMode,
 ) *state.PeerAccountsDB {
 	t.Helper()
 
@@ -52,7 +50,6 @@ func newPeerAccountsDBOnStorageManager(
 		&mock.HasherMock{},
 		&mock.MarshalizerMock{},
 		&mock.AccountsFactoryStub{},
-		processingMode,
 	)
 	require.NoError(t, err)
 
@@ -67,7 +64,6 @@ func TestNewPeerAccountsDB_WithNilTrieShouldErr(t *testing.T) {
 		&mock.HasherMock{},
 		&mock.MarshalizerMock{},
 		&mock.AccountsFactoryStub{},
-		core.Normal,
 	)
 
 	assert.True(t, check.IfNil(adb))
@@ -82,7 +78,6 @@ func TestNewPeerAccountsDB_WithNilHasherShouldErr(t *testing.T) {
 		nil,
 		&mock.MarshalizerMock{},
 		&mock.AccountsFactoryStub{},
-		core.Normal,
 	)
 
 	assert.True(t, check.IfNil(adb))
@@ -97,7 +92,6 @@ func TestNewPeerAccountsDB_WithNilMarshalizerShouldErr(t *testing.T) {
 		&mock.HasherMock{},
 		nil,
 		&mock.AccountsFactoryStub{},
-		core.Normal,
 	)
 
 	assert.True(t, check.IfNil(adb))
@@ -112,7 +106,6 @@ func TestNewPeerAccountsDB_WithNilAddressFactoryShouldErr(t *testing.T) {
 		&mock.HasherMock{},
 		&mock.MarshalizerMock{},
 		nil,
-		core.Normal,
 	)
 
 	assert.True(t, check.IfNil(adb))
@@ -123,19 +116,10 @@ func TestNewPeerAccountsDB_OkValsShouldWork(t *testing.T) {
 	t.Parallel()
 
 	adb, err := state.NewPeerAccountsDB(
-		&mock.TrieStub{
-			GetStorageManagerCalled: func() data.StorageManager {
-				return &mock.StorageManagerStub{
-					DatabaseCalled: func() data.DBWriteCacher {
-						return mock.NewMemDbMock()
-					},
-				}
-			},
-		},
+		&mock.TrieStub{},
 		&mock.HasherMock{},
 		&mock.MarshalizerMock{},
 		&mock.AccountsFactoryStub{},
-		core.Normal,
 	)
 
 	assert.Nil(t, err)
@@ -154,9 +138,6 @@ func TestPeerAccountsDB_SnapshotState(t *testing.T) {
 		&mock.TrieStub{
 			GetStorageManagerCalled: func() data.StorageManager {
 				return &mock.StorageManagerStub{
-					DatabaseCalled: func() data.DBWriteCacher {
-						return mock.NewMemDbMock()
-					},
 					EnterPruningBufferingModeCalled: func() {
 						enterCalled = true
 					},
@@ -173,7 +154,6 @@ func TestPeerAccountsDB_SnapshotState(t *testing.T) {
 		&mock.HasherMock{},
 		&mock.MarshalizerMock{},
 		&mock.AccountsFactoryStub{},
-		core.Normal,
 	)
 
 	adb.SnapshotState(rootHash, nil)
@@ -195,9 +175,6 @@ func TestPeerAccountsDB_SetStateCheckpoint(t *testing.T) {
 		&mock.TrieStub{
 			GetStorageManagerCalled: func() data.StorageManager {
 				return &mock.StorageManagerStub{
-					DatabaseCalled: func() data.DBWriteCacher {
-						return mock.NewMemDbMock()
-					},
 					EnterPruningBufferingModeCalled: func() {
 						enterCalled = true
 					},
@@ -214,7 +191,6 @@ func TestPeerAccountsDB_SetStateCheckpoint(t *testing.T) {
 		&mock.HasherMock{},
 		&mock.MarshalizerMock{},
 		&mock.AccountsFactoryStub{},
-		core.Normal,
 	)
 
 	adb.SetStateCheckpoint(rootHash, nil)
@@ -235,13 +211,6 @@ func TestPeerAccountsDB_RecreateAllTries(t *testing.T) {
 
 		adb, _ := state.NewPeerAccountsDB(
 			&mock.TrieStub{
-				GetStorageManagerCalled: func() data.StorageManager {
-					return &mock.StorageManagerStub{
-						DatabaseCalled: func() data.DBWriteCacher {
-							return mock.NewMemDbMock()
-						},
-					}
-				},
 				RecreateCalled: func(root []byte) (data.Trie, error) {
 					assert.Equal(t, rootHash, root)
 					return recreatedTrie, nil
@@ -250,7 +219,6 @@ func TestPeerAccountsDB_RecreateAllTries(t *testing.T) {
 			&mock.HasherMock{},
 			&mock.MarshalizerMock{},
 			&mock.AccountsFactoryStub{},
-			core.Normal,
 		)
 
 		tries, err := adb.RecreateAllTries(rootHash, nil)
@@ -268,13 +236,6 @@ func TestPeerAccountsDB_RecreateAllTries(t *testing.T) {
 
 		adb, _ := state.NewPeerAccountsDB(
 			&mock.TrieStub{
-				GetStorageManagerCalled: func() data.StorageManager {
-					return &mock.StorageManagerStub{
-						DatabaseCalled: func() data.DBWriteCacher {
-							return mock.NewMemDbMock()
-						},
-					}
-				},
 				RecreateCalled: func(root []byte) (data.Trie, error) {
 					return nil, expectedErr
 				},
@@ -282,7 +243,6 @@ func TestPeerAccountsDB_RecreateAllTries(t *testing.T) {
 			&mock.HasherMock{},
 			&mock.MarshalizerMock{},
 			&mock.AccountsFactoryStub{},
-			core.Normal,
 		)
 
 		tries, err := adb.RecreateAllTries(rootHash, nil)
@@ -298,12 +258,8 @@ func TestPeerAccountsDB_QueuesTheCheckpointInsidePruningBufferingMode(t *testing
 		t.Run(checkpoint.name, func(t *testing.T) {
 			t.Parallel()
 
-			db := mock.NewMemDbMock()
 			events := make([]string, 0)
 			storageManager := &mock.StorageManagerStub{
-				DatabaseCalled: func() data.DBWriteCacher {
-					return db
-				},
 				EnterPruningBufferingModeCalled: func() {
 					events = append(events, "enter")
 				},
@@ -317,7 +273,7 @@ func TestPeerAccountsDB_QueuesTheCheckpointInsidePruningBufferingMode(t *testing
 					events = append(events, "queue")
 				},
 			}
-			adb := newPeerAccountsDBOnStorageManager(t, storageManager, core.Normal)
+			adb := newPeerAccountsDBOnStorageManager(t, storageManager)
 
 			checkpoint.call(adb, []byte("root-hash"))
 

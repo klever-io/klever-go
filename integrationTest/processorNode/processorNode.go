@@ -1417,7 +1417,7 @@ func (n *ProcessorNode) initAccountDBsWithoutPruningStorer() error {
 	peerFactory := stateFactory.NewPeerAccountCreator()
 	n.TrieContainer.Put([]byte(trieFactory.PeerAccountTrie), peerAccountTrie)
 	n.TrieStorageManagers[trieFactory.PeerAccountTrie] = peerStorageManager
-	n.PeersAdapter, err = state.NewPeerAccountsDB(peerAccountTrie, n.Hasher, n.InternalMarshalizer, peerFactory, core.Normal)
+	n.PeersAdapter, err = state.NewPeerAccountsDB(peerAccountTrie, n.Hasher, n.InternalMarshalizer, peerFactory)
 	if err != nil {
 		return err
 	}
