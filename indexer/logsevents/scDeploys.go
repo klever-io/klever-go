@@ -46,11 +46,11 @@ func (sdp *scDeploysProcessor) processEvent(args *argsProcessEvent) argOutputPro
 	}
 
 	scAddress := sdp.pubKeyConverter.Encode(topics[0])
-	args.scDeploys[scAddress] = &data.ScDeployInfo{
+	args.scDeploys[scAddress] = append(args.scDeploys[scAddress], &data.ScDeployInfo{
 		TxHash:    args.txHashHexEncoded,
 		Creator:   sdp.pubKeyConverter.Encode(topics[1]),
 		Timestamp: uint64(args.timestamp), // #nosec G115
-	}
+	})
 
 	return argOutputProcessEvent{
 		processed: true,

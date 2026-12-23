@@ -110,7 +110,7 @@ func (ei *elasticProcessor) prepareAndIndexLogs(logsAndEvents []*nodeData.LogDat
 	return SerializeLogs(logsDB, buffSlice, logsIndex)
 }
 
-func (ei *elasticProcessor) indexScDeploys(deployData map[string]*data.ScDeployInfo, buffSlice *data.BufferSlice) error {
+func (ei *elasticProcessor) indexScDeploys(deployData map[string][]*data.ScDeployInfo, buffSlice *data.BufferSlice) error {
 	if !ei.isIndexEnabled(scDeploysIndex) {
 		return nil
 	}

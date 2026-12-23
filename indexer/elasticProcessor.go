@@ -619,7 +619,7 @@ func (ei *elasticProcessor) SaveTransactions(
 	ld := ei.logsAndEventsProc.ExtractDataFromLogs(pool, block.Txs, headerTimestamp)
 	buffers := data.NewBufferSlice(data.DefaultMaxBulkSize)
 
-	if err := ei.indexBlockArtifacts(buffers, headerTimestamp, block, ld, pool); err != nil {
+	if err := ei.indexBlockArtifacts(buffers, header, block, ld, pool); err != nil {
 		return err
 	}
 
@@ -689,12 +689,13 @@ func (ei *elasticProcessor) resolvePreparedBlockData(
 // linear; on the first error the pipeline stops and the error is returned.
 func (ei *elasticProcessor) indexBlockArtifacts(
 	buffers *data.BufferSlice,
-	headerTimestamp int64,
+	header nodeData.HeaderHandler,
 	block *data.PreparedBlockData,
 	ld *data.PreparedLogsResults,
 	pool *indexer.Pool,
 ) error {
 	ad := block.Altered
+	headerTimestamp := header.GetTimestamp()
 	steps := []func() error{
 		func() error { return ei.indexTransactions(block.Txs, buffers) },
 		func() error { return ei.indexKDAPools(ad.KDAPool.GetAll(), buffers) },
@@ -706,7 +707,7 @@ func (ei *elasticProcessor) indexBlockArtifacts(
 		func() error { return ei.indexAlteredAccounts(headerTimestamp, block, buffers) },
 		func() error { return ei.prepareAndIndexLogs(pool.Logs, block.TxsMap, headerTimestamp, buffers) },
 		func() error { return ei.indexScDeploys(ld.ScDeploys, buffers) },
-		func() error { return ei.indexAlteredSmartContracts(ld.AlteredSCs, buffers) },
+		func() error { return ei.indexAlteredSmartContracts(header, ld.AlteredSCs, buffers) },
 	}
 	for _, step := range steps {
 		if err := step(); err != nil {
@@ -1546,7 +1547,11 @@ func (ei *elasticProcessor) SaveAssets(assetsSlice []*data.Asset) error {
 	return ei.doBulkRequests(assetsIndex, buffSlice.Buffers())
 }
 
-func (ei *elasticProcessor) indexAlteredSmartContracts(alteredSCsHandler data.AlteredSmartContractsHandler, buffSlice *data.BufferSlice) error {
+func (ei *elasticProcessor) indexAlteredSmartContracts(
+	header nodeData.HeaderHandler,
+	alteredSCsHandler data.AlteredSmartContractsHandler,
+	buffSlice *data.BufferSlice,
+) error {
 	if !ei.isIndexEnabled(scDeploysIndex) {
 		return nil
 	}
@@ -1554,8 +1559,16 @@ func (ei *elasticProcessor) indexAlteredSmartContracts(alteredSCsHandler data.Al
 	if alteredSCsHandler != nil {
 		alteredSCs = alteredSCsHandler.GetAll()
 	}
+	if len(alteredSCs) == 0 {
+		return nil
+	}
 
-	return SerializeAlteredSmartContracts(alteredSCs, buffSlice, scDeploysIndex)
+	blockHash, err := tools.CalculateHash(ei.marshalizer, ei.hasher, header.GetBlockHeader())
+	if err != nil {
+		return err
+	}
+
+	return SerializeAlteredSmartContracts(alteredSCs, hex.EncodeToString(blockHash), buffSlice, scDeploysIndex)
 }
 
 // indexAlteredAccounts serializes the account documents resolved on the commit goroutine

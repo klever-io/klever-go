@@ -926,11 +926,15 @@ func SerializeLogs(logs []*data.Logs, buffSlice *data.BufferSlice, index string)
 }
 
 // SerializeSCDeploys will serialize the provided smart contract deploys in a way that Elasticsearch expects a bulk request
-func SerializeSCDeploys(deploys map[string]*data.ScDeployInfo, buffSlice *data.BufferSlice, index string) error {
-	for scAddr, deployInfo := range deploys {
+func SerializeSCDeploys(deploys map[string][]*data.ScDeployInfo, buffSlice *data.BufferSlice, index string) error {
+	for scAddr, contractDeploys := range deploys {
+		if len(contractDeploys) == 0 {
+			continue
+		}
+
 		meta := []byte(fmt.Sprintf(`{ "update" : { "_index":"%s", "_id" : "%s" } }%s`, index, converters.JsonEscape(scAddr), "\n"))
 
-		serializedData, err := serializeDeploy(deployInfo)
+		serializedData, err := serializeDeploys(contractDeploys)
 		if err != nil {
 			return err
 		}
@@ -944,8 +948,9 @@ func SerializeSCDeploys(deploys map[string]*data.ScDeployInfo, buffSlice *data.B
 	return nil
 }
 
-// SerializeAlteredSmartContracts will serialize the provided altered smart contracts in a way that Elasticsearch expects a bulk request
-func SerializeAlteredSmartContracts(alteredSCs map[string][]*data.AlteredSmartContract, buffSlice *data.BufferSlice, index string) error {
+// SerializeAlteredSmartContracts will serialize the provided altered smart contracts in a way that Elasticsearch expects a bulk request.
+// The count is skipped when blockHash is the last block counted for the contract, so a block can be sent again.
+func SerializeAlteredSmartContracts(alteredSCs map[string][]*data.AlteredSmartContract, blockHash string, buffSlice *data.BufferSlice, index string) error {
 	if len(alteredSCs) == 0 {
 		return nil
 	}
@@ -960,19 +965,24 @@ func SerializeAlteredSmartContracts(alteredSCs map[string][]*data.AlteredSmartCo
 		meta := []byte(fmt.Sprintf(`{ "update" : { "_index":"%s", "_id" : "%s" } }%s`, index, converters.JsonEscape(scAddress), "\n"))
 
 		codeToExecute := `
-			if (!ctx._source.containsKey('totalTransactions')) {
-				ctx._source.totalTransactions = params.count;
+			if (ctx._source.lastCountedBlock == params.block) {
+				ctx.op = 'none';
 			} else {
-				ctx._source.totalTransactions += params.count;
+				if (ctx._source.totalTransactions == null) {
+					ctx._source.totalTransactions = params.count;
+				} else {
+					ctx._source.totalTransactions += params.count;
+				}
+				ctx._source.lastCountedBlock = params.block;
 			}
 		`
 
 		serializedData := []byte(fmt.Sprintf(`{"script": {`+
 			`"source": "%s",`+
 			`"lang": "painless",`+
-			`"params": {"count": %d}},`+
-			`"upsert": {"totalTransactions": %d}}`,
-			converters.FormatPainlessSource(codeToExecute), txCount, txCount))
+			`"params": {"count": %d, "block": "%s"}},`+
+			`"upsert": {"totalTransactions": %d, "lastCountedBlock": "%s"}}`,
+			converters.FormatPainlessSource(codeToExecute), txCount, blockHash, txCount, blockHash))
 
 		err := buffSlice.PutData(meta, serializedData)
 		if err != nil {
@@ -983,37 +993,71 @@ func SerializeAlteredSmartContracts(alteredSCs map[string][]*data.AlteredSmartCo
 	return nil
 }
 
-func serializeDeploy(deployInfo *data.ScDeployInfo) ([]byte, error) {
-	deployInfo.Upgrades = make([]*data.Upgrade, 0)
-	deployInfo.TotalTransactions = uint64(0)
-	serializedData, errPrepareD := json.Marshal(deployInfo)
-	if errPrepareD != nil {
-		return nil, errPrepareD
+// serializeDeploys creates the contract's document from its first event or, when the document
+// exists, adds the events to its upgrades. A transaction the document already lists only has its
+// timestamp refreshed, so a block can be sent again and a replacement block corrects the time.
+func serializeDeploys(deploys []*data.ScDeployInfo) ([]byte, error) {
+	document := &data.ScDeployInfo{
+		TxHash:    deploys[0].TxHash,
+		Creator:   deploys[0].Creator,
+		Timestamp: deploys[0].Timestamp,
+		Upgrades:  make([]*data.Upgrade, 0),
+	}
+	events := make([]*data.Upgrade, 0, len(deploys))
+	listed := make(map[string]struct{}, len(deploys))
+	for i, deploy := range deploys {
+		// one transaction can deploy a contract and upgrade it, or upgrade it twice
+		if _, ok := listed[deploy.TxHash]; ok {
+			continue
+		}
+		listed[deploy.TxHash] = struct{}{}
+
+		event := &data.Upgrade{TxHash: deploy.TxHash, Upgrader: deploy.Creator, Timestamp: deploy.Timestamp}
+		events = append(events, event)
+		if i > 0 {
+			document.Upgrades = append(document.Upgrades, event)
+		}
 	}
 
-	upgradeData := &data.Upgrade{
-		TxHash:    deployInfo.TxHash,
-		Upgrader:  deployInfo.Creator,
-		Timestamp: deployInfo.Timestamp,
+	documentSerialized, err := json.Marshal(document)
+	if err != nil {
+		return nil, err
 	}
-	upgradeSerialized, errPrepareU := json.Marshal(upgradeData)
-	if errPrepareU != nil {
-		return nil, errPrepareU
+	eventsSerialized, err := json.Marshal(events)
+	if err != nil {
+		return nil, err
 	}
 
 	codeToExecute := `
-		if (!ctx._source.containsKey('upgrades')) {
-			ctx._source.upgrades = [params.elem];
-		} else {
-			ctx._source.upgrades.add(params.elem);
+		boolean changed = false;
+		if (ctx._source.upgrades == null) {
+			ctx._source.upgrades = [];
+		}
+		Map listed = new HashMap();
+		listed.put(ctx._source.deployTxHash, ctx._source);
+		for (def upgrade : ctx._source.upgrades) {
+			listed.put(upgrade.upgradeTxHash, upgrade);
+		}
+		for (def event : params.events) {
+			def known = listed.get(event.upgradeTxHash);
+			if (known == null) {
+				ctx._source.upgrades.add(event);
+				changed = true;
+			} else if (known.timestamp != event.timestamp) {
+				known.timestamp = event.timestamp;
+				changed = true;
+			}
+		}
+		if (!changed) {
+			ctx.op = 'none';
 		}
 `
 	serializedDataStr := fmt.Sprintf(`{"script": {`+
 		`"source": "%s",`+
 		`"lang": "painless",`+
-		`"params": {"elem": %s}},`+
+		`"params": {"events": %s}},`+
 		`"upsert": %s}`,
-		converters.FormatPainlessSource(codeToExecute), string(upgradeSerialized), string(serializedData))
+		converters.FormatPainlessSource(codeToExecute), string(eventsSerialized), string(documentSerialized))
 
 	return []byte(serializedDataStr), nil
 }
