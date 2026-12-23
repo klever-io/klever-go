@@ -2054,8 +2054,9 @@ func (ei *elasticProcessor) SavePeersAccounts(validators []kapp.ValidatorAccount
 }
 
 // PrepareEpochInfo builds the epoch document. It reads the supply and staked totals from the live
-// state, so it must run while that is still the state of the block that started the epoch. It returns
-// nil when the epoch index is not enabled.
+// state, so it must run before another block changes them. The caller does that when it commits the
+// block after the epoch start block, which applies the validators of the new epoch. It returns nil
+// when the epoch index is not enabled.
 func (ei *elasticProcessor) PrepareEpochInfo(epoch uint32, validators []kapp.ValidatorAccountInfoHandler) (*data.EpochInfo, error) {
 	if !ei.isIndexEnabled(epochIndex) {
 		return nil, nil
