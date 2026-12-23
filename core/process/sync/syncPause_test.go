@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -180,10 +181,11 @@ func TestStopSyncing_GivesUpOnABlockThatDoesNotFinish(t *testing.T) {
 
 	boot, _ := newBootForPause(true, 6, nil)
 	started := make(chan struct{})
+	var startOnce sync.Once
 	release := make(chan struct{})
 	defer close(release)
 	boot.syncStarter = syncStarterFunc(func() error {
-		close(started)
+		startOnce.Do(func() { close(started) })
 		<-release
 		return nil
 	})
@@ -268,12 +270,13 @@ func TestSyncBlock_LiveNodeAtTheFailureLimitRollsBack(t *testing.T) {
 // waitingBootstrapper waits for a header the way MetaBootstrap does when the pool lacks it
 type waitingBootstrapper struct {
 	*simBlockBootstrapper
-	boot    *baseBootstrap
-	waiting chan struct{}
+	boot     *baseBootstrap
+	waiting  chan struct{}
+	waitOnce sync.Once
 }
 
 func (wb *waitingBootstrapper) getHeaderWithNonceRequestingIfMissing(_ uint64) (data.HeaderHandler, error) {
-	close(wb.waiting)
+	wb.waitOnce.Do(func() { close(wb.waiting) })
 	return nil, wb.boot.waitForHeaderNonce()
 }
 
@@ -315,6 +318,15 @@ func TestSyncBlock_AFailureAfterTheStopDoesNotRollBack(t *testing.T) {
 	requireNothingRolledBack(t, sim, removed)
 }
 
+// failingBootstrapper fails to look a header up without waiting for it
+type failingBootstrapper struct {
+	*simBlockBootstrapper
+}
+
+func (fb *failingBootstrapper) getHeaderWithNonceRequestingIfMissing(_ uint64) (data.HeaderHandler, error) {
+	return nil, process.ErrMissingHeader
+}
+
 // At the end of its source an import waits for a block that does not come. The last block must stay.
 func TestSyncBlock_ImportWaitingForDataDoesNotRollBack(t *testing.T) {
 	t.Parallel()
@@ -326,6 +338,17 @@ func TestSyncBlock_ImportWaitingForDataDoesNotRollBack(t *testing.T) {
 		boot.isInImportMode = true
 
 		require.ErrorIs(t, boot.syncBlock(), process.ErrTimeIsOut)
+		requireNothingRolledBack(t, sim, removed)
+	})
+
+	t.Run("for a header whose look-up fails without a timeout", func(t *testing.T) {
+		t.Parallel()
+
+		sim, boot, removed := newSimAtFailureLimit(t)
+		boot.isInImportMode = true
+		boot.blockBootstrapper = &failingBootstrapper{&simBlockBootstrapper{sim: sim}}
+
+		require.ErrorIs(t, boot.syncBlock(), process.ErrMissingHeader)
 		requireNothingRolledBack(t, sim, removed)
 	})
 
@@ -369,4 +392,23 @@ func TestSyncBlock_ImportWhoseBlockIsInvalidStillRollsBack(t *testing.T) {
 
 	require.ErrorIs(t, boot.syncBlock(), process.ErrBlockHashDoesNotMatch)
 	require.Equal(t, int32(1), removed.Load())
+}
+
+func TestSyncBlock_TheStopLeavesNoTimeForTheBlock(t *testing.T) {
+	t.Parallel()
+
+	sim, boot := newSyncSim(t)
+	stopping := make(chan struct{})
+	boot.stopping = stopping
+	blockProcessor, ok := boot.blockProcessor.(*consensusMock.BlockProcessorMock)
+	require.True(t, ok)
+	blockProcessor.ProcessBlockCalled = func(_ data.HeaderHandler, haveTime func() time.Duration) error {
+		require.Positive(t, haveTime())
+		close(stopping)
+		require.Negative(t, haveTime())
+		return process.ErrTimeIsOut
+	}
+
+	require.ErrorIs(t, boot.syncBlock(), process.ErrTimeIsOut)
+	require.Equal(t, uint64(5), sim.currentHeader().GetNonce(), "the head must stay")
 }

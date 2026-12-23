@@ -3,17 +3,23 @@ package storageResolversContainers_test
 import (
 	"errors"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/klever-io/klever-go/common"
 	"github.com/klever-io/klever-go/common/mock"
+	"github.com/klever-io/klever-go/core"
+	"github.com/klever-io/klever-go/data/block"
 	"github.com/klever-io/klever-go/data/endProcess"
 	"github.com/klever-io/klever-go/data/retriever"
 	"github.com/klever-io/klever-go/data/retriever/factory/storageResolversContainers"
 	"github.com/klever-io/klever-go/network/p2p"
 	"github.com/klever-io/klever-go/storage"
 	"github.com/klever-io/klever-go/tools/check"
+	"github.com/klever-io/klever-go/tools/typeConverters/uint64ByteSlice"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 var errExpected = errors.New("expected error")
@@ -133,6 +139,109 @@ func TestMetaResolversContainerFactory_CreateShouldWork(t *testing.T) {
 
 	assert.NotNil(t, container)
 	assert.Nil(t, err)
+}
+
+// recordingStorer answers from values and records the keys it was asked for
+type recordingStorer struct {
+	*mock.StorerStub
+	mut    sync.Mutex
+	values map[string][]byte
+	asked  map[string]bool
+}
+
+func newRecordingStorer(values map[string][]byte) *recordingStorer {
+	rs := &recordingStorer{values: values, asked: make(map[string]bool)}
+	rs.StorerStub = &mock.StorerStub{GetCalled: rs.get, SearchFirstCalled: rs.get}
+
+	return rs
+}
+
+func (rs *recordingStorer) get(key []byte) ([]byte, error) {
+	rs.mut.Lock()
+	defer rs.mut.Unlock()
+
+	rs.asked[string(key)] = true
+	value, ok := rs.values[string(key)]
+	if !ok {
+		return nil, storage.ErrKeyNotFound
+	}
+
+	return value, nil
+}
+
+func (rs *recordingStorer) wasAsked(key []byte) bool {
+	rs.mut.Lock()
+	defer rs.mut.Unlock()
+
+	return rs.asked[string(key)]
+}
+
+// The header resolver has to read ahead from the transaction storage, and the transaction resolver
+// has to ask it why a transaction is missing. Errors in either are not reported, so this checks
+// which storages are read.
+func TestMetaResolversContainerFactory_CreateConnectsTheResolvers(t *testing.T) {
+	t.Parallel()
+
+	const (
+		requestedNonce = uint64(7)
+		laterNonce     = requestedNonce + 1000
+	)
+	converter := uint64ByteSlice.NewBigEndianConverter()
+	marshalizer := &mock.MarshalizerMock{}
+	hash, nextHash, txHash := []byte("hash"), []byte("next hash"), []byte("tx hash")
+	nextHeader, err := marshalizer.Marshal(&block.Block{
+		Header:   &block.BlockHeader{Nonce: requestedNonce + 1},
+		TxHashes: [][]byte{txHash},
+	})
+	require.NoError(t, err)
+
+	nonces := newRecordingStorer(map[string][]byte{
+		string(converter.ToByteSlice(requestedNonce)):     hash,
+		string(converter.ToByteSlice(requestedNonce + 1)): nextHash,
+	})
+	headers := newRecordingStorer(map[string][]byte{string(hash): []byte("header"), string(nextHash): nextHeader})
+	txs := newRecordingStorer(nil)
+
+	messenger := mock.NewTopicMessageHandlerStub()
+	messenger.SendToConnectedPeerCalled = func(string, []byte, core.PeerID) error { return nil }
+
+	args := getArgumentsMeta()
+	args.Messenger = messenger
+	args.Uint64ByteSliceConverter = converter
+	args.Marshalizer = marshalizer
+	args.Store = &mock.ChainStorerMock{
+		GetStorerCalled: func(unitType retriever.UnitType) storage.Storer {
+			switch unitType {
+			case retriever.HdrNonceHashDataUnit:
+				return nonces
+			case retriever.BlockUnit:
+				return headers
+			case retriever.TransactionUnit:
+				return txs
+			default:
+				return &mock.StorerStub{}
+			}
+		},
+	}
+	rcf, err := storageResolversContainers.NewMetaResolversContainerFactory(args)
+	require.NoError(t, err)
+	container, err := rcf.Create()
+	require.NoError(t, err)
+
+	resolver, err := container.Get(common.BlocksTopic)
+	require.NoError(t, err)
+	headerResolver, ok := resolver.(retriever.HeaderResolver)
+	require.True(t, ok)
+	require.NoError(t, headerResolver.RequestDataFromNonce(requestedNonce, 0))
+	require.Eventually(t, func() bool { return txs.wasAsked(txHash) }, 5*time.Second, time.Millisecond,
+		"the transactions of the next block must be read ahead")
+
+	txResolver, err := container.Get(common.TransactionTopic)
+	require.NoError(t, err)
+	require.False(t, nonces.wasAsked(converter.ToByteSlice(laterNonce)))
+	require.ErrorIs(t, txResolver.RequestDataFromHash([]byte("missing"), 0), storage.ErrKeyNotFound)
+	require.True(t, nonces.wasAsked(converter.ToByteSlice(laterNonce)),
+		"it must look for later blocks to tell an incomplete source from its end")
 }
 
 func getArgumentsMeta() storageResolversContainers.FactoryArgs {

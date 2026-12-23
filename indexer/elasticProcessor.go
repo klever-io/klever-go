@@ -2053,20 +2053,24 @@ func (ei *elasticProcessor) SavePeersAccounts(validators []kapp.ValidatorAccount
 	return nil
 }
 
-func (ei *elasticProcessor) SaveEpochInfo(epoch uint32, validators []kapp.ValidatorAccountInfoHandler) error {
+// PrepareEpochInfo builds the epoch document. It reads the supply and staked totals from the live
+// state, so it must run before another block changes them. The caller does that when it commits the
+// block after the epoch start block, which applies the validators of the new epoch. It returns nil
+// when the epoch index is not enabled.
+func (ei *elasticProcessor) PrepareEpochInfo(epoch uint32, validators []kapp.ValidatorAccountInfoHandler) (*data.EpochInfo, error) {
 	if !ei.isIndexEnabled(epochIndex) {
-		return nil
+		return nil, nil
 	}
 
 	validatorsInfo := ei.buildEpochValidatorsInfo(validators)
 
 	kdaKapp, err := ei.loadKAppHandler(kapps.KDAKAppAddress)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	stakingKapp, err := ei.loadKAppHandler(kapps.StakingKAppAddress)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	klvKey := kdautils.ToKDAKey([]byte(kdautils.KLVIdentifier), nil)
@@ -2074,31 +2078,29 @@ func (ei *elasticProcessor) SaveEpochInfo(epoch uint32, validators []kapp.Valida
 
 	klvKDA, err := ei.readEpochKDAData(kdaKapp, klvKey)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	klvStaking, err := ei.readEpochStakingData(stakingKapp, klvKey)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	kfiKDA, err := ei.readEpochKDAData(kdaKapp, kfiKey)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	kfiStaking, err := ei.readEpochStakingData(stakingKapp, kfiKey)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	epochInfo := &data.EpochInfo{
+	return &data.EpochInfo{
 		Epoch:                epoch,
 		Validators:           validatorsInfo,
 		KFICirculatingSupply: kfiKDA.CirculatingSupply,
 		KLVCirculatingSupply: klvKDA.CirculatingSupply,
 		KFITotalStaked:       kfiStaking.TotalStaked,
 		KLVTotalStaked:       klvStaking.TotalStaked,
-	}
-
-	return ei.indexEpochInfo(epoch, epochInfo)
+	}, nil
 }
 
 // buildEpochValidatorsInfo maps validator account handlers into the indexer's ValidatorInfo docs.
@@ -2175,8 +2177,8 @@ func (ei *elasticProcessor) readEpochStakingData(app state.KAppAccountHandler, k
 	return staking, nil
 }
 
-// indexEpochInfo marshals the epoch document and writes it to the epoch index.
-func (ei *elasticProcessor) indexEpochInfo(epoch uint32, epochInfo *data.EpochInfo) error {
+// SaveEpochInfo marshals the epoch document and writes it to the epoch index.
+func (ei *elasticProcessor) SaveEpochInfo(epochInfo *data.EpochInfo) error {
 	marshalizedEpochInfo, err := json.Marshal(epochInfo)
 	if err != nil {
 		log.Debug("indexer: marshal", "error", "could not marshal epoch info")
@@ -2191,7 +2193,7 @@ func (ei *elasticProcessor) indexEpochInfo(epoch uint32, epochInfo *data.EpochIn
 
 	req := &esapi.IndexRequest{
 		Index:      epochIndex,
-		DocumentID: fmt.Sprint(epoch),
+		DocumentID: fmt.Sprint(epochInfo.Epoch),
 		Body:       bytes.NewReader(buff.Bytes()),
 		Refresh:    ei.indexRefresh(),
 	}

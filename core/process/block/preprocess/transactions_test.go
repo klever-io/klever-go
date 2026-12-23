@@ -616,6 +616,30 @@ func TestTransactions_IsDataPrepared_NumMissingTxsGreaterThanZeroTxNotReceivedSh
 	assert.Equal(t, process.ErrTimeIsOut, err)
 }
 
+// A node that stops tells the block processor that no time is left
+func TestTransactions_IsDataPrepared_EndsWhenTheTimeLeftRunsOutEarly(t *testing.T) {
+	t.Parallel()
+
+	txs := createGoodPreprocessor(initDataPool())
+	asked := 0
+	haveTimeUntilStop := func() time.Duration {
+		asked++
+		if asked == 1 {
+			return time.Hour
+		}
+		return -1
+	}
+
+	errPrepared := make(chan error, 1)
+	go func() { errPrepared <- txs.IsDataPrepared(2, haveTimeUntilStop) }()
+	select {
+	case err := <-errPrepared:
+		assert.Equal(t, process.ErrTimeIsOut, err)
+	case <-time.After(10 * time.Second):
+		assert.Fail(t, "the wait did not end")
+	}
+}
+
 func TestTransactions_IsDataPrepared_NumMissingTxsGreaterThanZeroShouldWork(t *testing.T) {
 	t.Parallel()
 

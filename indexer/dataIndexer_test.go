@@ -11,6 +11,7 @@ import (
 	"github.com/elastic/go-elasticsearch/v8"
 	"github.com/klever-io/klever-go/common"
 	"github.com/klever-io/klever-go/common/mock"
+	"github.com/klever-io/klever-go/core/kapp"
 	"github.com/klever-io/klever-go/crypto/hashing/sha256"
 	"github.com/klever-io/klever-go/data"
 	dataBlock "github.com/klever-io/klever-go/data/block"
@@ -163,6 +164,46 @@ func TestDataIndexer_SaveBlockQueuesPreparedBlockData(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The worker may save the epoch document blocks later, so the values have to be taken before that.
+func TestDataIndexer_SaveEpochInfoTakesTheValuesAtOnce(t *testing.T) {
+	const epoch = uint32(7)
+	supply := int64(100)
+	var saved *idata.EpochInfo
+	var queued []workItems.WorkItemHandler
+	var errPrepare error
+
+	arguments := NewDataIndexerArguments()
+	arguments.ElasticProcessor = &imock.ElasticProcessorStub{
+		PrepareEpochInfoCalled: func(epoch uint32, _ []kapp.ValidatorAccountInfoHandler) (*idata.EpochInfo, error) {
+			if errPrepare != nil || supply == 0 {
+				return nil, errPrepare
+			}
+			return &idata.EpochInfo{Epoch: epoch, KLVCirculatingSupply: supply}, nil
+		},
+		SaveEpochInfoCalled: func(epochInfo *idata.EpochInfo) error {
+			saved = epochInfo
+			return nil
+		},
+	}
+	arguments.DataDispatcher = &imock.DispatcherMock{
+		AddCalled: func(item workItems.WorkItemHandler) { queued = append(queued, item) },
+	}
+	di, err := NewDataIndexer(arguments)
+	require.NoError(t, err)
+
+	di.SaveEpochInfo(epoch, nil)
+	supply = 200 // a later block
+	require.Len(t, queued, 1)
+	require.NoError(t, queued[0].Save())
+	require.Equal(t, &idata.EpochInfo{Epoch: epoch, KLVCirculatingSupply: 100}, saved)
+
+	supply = 0 // the index is not enabled
+	di.SaveEpochInfo(epoch, nil)
+	errPrepare = errors.New("cannot read the state")
+	di.SaveEpochInfo(epoch, nil)
+	require.Len(t, queued, 1, "there is nothing to save")
 }
 
 // SaveBlock preps on the commit goroutine, ahead of the work item's nil guards, so with a

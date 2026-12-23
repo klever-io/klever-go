@@ -124,14 +124,20 @@ func (di *dataIndexer) RevertIndexedBlock(header nodeData.HeaderHandler) {
 	di.dispatcher.Add(wi)
 }
 
-// SaveEpochInfo will save all epoch info to elasticsearch
+// SaveEpochInfo will save all epoch info to elasticsearch. The document is built here and not on the
+// worker for the same reason as the account documents in SaveBlock.
 func (di *dataIndexer) SaveEpochInfo(epoch uint32, validators []kapp.ValidatorAccountInfoHandler) {
-	wi := workItems.NewItemEpoch(
-		di.elasticProcessor,
-		epoch,
-		validators,
-	)
-	di.dispatcher.Add(wi)
+	epochInfo, err := di.elasticProcessor.PrepareEpochInfo(epoch, validators)
+	if err != nil {
+		log.Error("dataIndexer.SaveEpochInfo: cannot build the epoch document, it is not indexed",
+			"epoch", epoch, "error", err)
+		return
+	}
+	if epochInfo == nil {
+		return
+	}
+
+	di.dispatcher.Add(workItems.NewItemEpoch(di.elasticProcessor, epochInfo))
 }
 
 // SaveAccounts will save the provided accounts
