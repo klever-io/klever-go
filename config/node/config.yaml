@@ -8,7 +8,7 @@ p2p:
     enabled: true
     #available options:
     #  `continuous` connects to the first seednode of initialPeerList that answers and goes back to the
-    #              seednodes only when the node falls below thresholdMinConnectedPeers
+    #              seednodes only when the node falls below thresholdMinConnectedPeers or has no peers
     #  `optimized` keeps up to maxSeeders seednodes of initialPeerList connected and protected from
     #              connection trimming, topping them up every 5 minutes (every refreshIntervalInSec
     #              while connected to none). Requires sharding type `NilListSharder`, and refuses to
