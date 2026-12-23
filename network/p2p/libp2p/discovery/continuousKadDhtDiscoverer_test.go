@@ -160,9 +160,15 @@ func TestContinuousKadDhtDiscoverer_BootstrapCalledTwiceShouldErr(t *testing.T) 
 
 //------- redial seeders while there are no peers
 
+type recordedDial struct {
+	address          string
+	timeout          time.Duration // 0 = the dial has no deadline
+	skipsDialBackoff bool
+}
+
 // bootstrapAndRecordDials bootstraps a discoverer on a host with the given connected peers. The first
 // dial succeeds, so the bootstrapping loop starts; the following ones, made by the loop, fail.
-func bootstrapAndRecordDials(t *testing.T, connectedPeers []peer.ID, initialPeersList []string) <-chan string {
+func bootstrapAndRecordDials(t *testing.T, connectedPeers []peer.ID, initialPeersList []string) <-chan recordedDial {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
@@ -170,14 +176,19 @@ func bootstrapAndRecordDials(t *testing.T, connectedPeers []peer.ID, initialPeer
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = peerStore.Close() })
 
-	dials := make(chan string, 100)
+	dials := make(chan recordedDial, 100)
 	numDials := int32(0)
 	arg := createTestArgument()
 	arg.Context = ctx
 	arg.InitialPeersList = initialPeersList
 	arg.Host = &mock.ConnectableHostStub{
-		ConnectToPeerCalled: func(_ context.Context, address string) error {
-			dials <- address
+		ConnectToPeerCalled: func(ctx context.Context, address string) error {
+			dial := recordedDial{address: address}
+			if deadline, ok := ctx.Deadline(); ok {
+				dial.timeout = time.Until(deadline)
+			}
+			dial.skipsDialBackoff, _ = network.GetForceDirectDial(ctx)
+			dials <- dial
 			if atomic.AddInt32(&numDials, 1) == 1 {
 				return nil
 			}
@@ -211,10 +222,16 @@ func TestContinuousKadDhtDiscoverer_NoPeersShouldRedialSeedersInTurn(t *testing.
 	dials := bootstrapAndRecordDials(t, nil, []string{"peer1", "peer2"})
 
 	// the first dial is the initial connection
-	for _, expected := range []string{"peer1", "peer1", "peer2", "peer1"} {
+	for i, expected := range []string{"peer1", "peer1", "peer2", "peer1"} {
 		select {
-		case address := <-dials:
-			assert.Equal(t, expected, address)
+		case dial := <-dials:
+			assert.Equal(t, expected, dial.address)
+			if i == 0 {
+				continue
+			}
+			assert.True(t, dial.skipsDialBackoff, "a redial should skip libp2p's dial backoff")
+			assert.Positive(t, dial.timeout, "a redial should have a deadline")
+			assert.LessOrEqual(t, dial.timeout, time.Second, "a redial should end within PeersRefreshInterval")
 		case <-time.After(timeoutWaitResponses):
 			require.Fail(t, "timeout")
 		}

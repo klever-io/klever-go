@@ -39,8 +39,8 @@ func TestContinuousDiscoverer_NodeWithoutPeersReconnectsAtThresholdZero(t *testi
 
 	require.NoError(t, seeder.Close())
 	require.Eventually(t, func() bool { return len(node.ConnectedPeers()) == 0 }, 5*time.Second, 50*time.Millisecond)
-	// long enough for a few dials to fail, so the reconnection also has to get past libp2p's dial backoff
-	time.Sleep(4 * time.Second)
+	// long enough for a redial to fail while the seeder is down
+	time.Sleep(2 * time.Second)
 
 	seederArgs.P2pConfig.Node.Port = seederPort
 	restartedSeeder, err := libp2p.NewNetworkMessenger(seederArgs)
