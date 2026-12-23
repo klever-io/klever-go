@@ -114,7 +114,7 @@ func TestConsensus_RevertBlockAndTransactions(t *testing.T) {
 	nodes, wallets, err := initTest(t, numOfNodes)
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 	require.Nil(t, err)

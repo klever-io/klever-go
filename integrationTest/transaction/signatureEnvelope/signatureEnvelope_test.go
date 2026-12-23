@@ -27,7 +27,7 @@ func TestTransaction_TransferSignedThroughTheEnvelope(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 	require.True(t, nodes[0].ForkController.PQSignaturesV1(), "the integration config must enable PQSignaturesV1")

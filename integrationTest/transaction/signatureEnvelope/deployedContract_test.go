@@ -143,6 +143,16 @@ func TestPQKeys_ADeployedContractKeepsOrDropsAStoredKey(t *testing.T) {
 	nodes = proposeOneBlock(t, nodes, c, dropped)
 	require.Equal(t, transaction.Transaction_SUCCESS, committedTx(t, nodes[0], droppedHash).Result)
 	requireState([]byte{1}, nil, nil, walletView, contractView)
+
+	// slot 6 starts epoch 1 and takes no transactions
+	nodes = proposeOneBlock(t, nodes, c)
+
+	// listed again after the drop: only an ed25519 signer, as a contract can't add a post-quantum key
+	relist := ownerPermission(1, walletSigner(wallet), &transaction.AccKey{Address: key.id, Weight: 1}, contractSigner)
+	relisted, relistedHash := updaterCall(t, nodes[0], caller, contract, wallet, relist)
+	nodes = proposeOneBlock(t, nodes, c, relisted)
+	require.Equal(t, transaction.Transaction_SUCCESS, committedTx(t, nodes[0], relistedHash).Result)
+	requireState([]byte{1}, nil, nil, walletView, signerView{key.id, 1, keyid.Ed25519}, contractView)
 }
 
 func committedTx(t *testing.T, node *processorNode.ProcessorNode, hash []byte) *transaction.Transaction {

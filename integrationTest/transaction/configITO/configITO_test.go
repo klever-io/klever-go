@@ -28,7 +28,7 @@ func TestTransaction_CreateConfigITO_ShouldWork(t *testing.T) {
 
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 
@@ -137,7 +137,7 @@ func TestTransaction_CreateConfigITO_ShouldError(t *testing.T) {
 
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 

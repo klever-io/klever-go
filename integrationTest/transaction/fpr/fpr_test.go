@@ -31,7 +31,7 @@ func TestTransaction_TransactionFPR(t *testing.T) {
 
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 

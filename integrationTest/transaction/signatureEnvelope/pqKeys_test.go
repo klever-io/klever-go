@@ -21,7 +21,6 @@ import (
 	"github.com/klever-io/klever-go/kapps"
 	"github.com/klever-io/klever-go/network/api/models"
 	"github.com/klever-io/klever-go/tools"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -200,8 +199,7 @@ func closeAtEnd(t *testing.T, nodes []*processorNode.ProcessorNode) {
 	t.Helper()
 	t.Cleanup(func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
-			assert.NoError(t, n.VMContainer.Close())
+			n.Close()
 		}
 	})
 }

@@ -29,7 +29,7 @@ func TestTransaction_TriggerITO_ShouldError(t *testing.T) {
 
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 
@@ -414,7 +414,7 @@ func TestTransaction_TriggerITO_ShouldWork(t *testing.T) {
 
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 

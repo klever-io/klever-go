@@ -429,6 +429,15 @@ func (n *ProcessorNode) createPidInfo(p core.PeerID) core.QueryP2PPeerInfo {
 // 	return chr, nil
 // }
 
+// Close closes the node's messenger and its VM
+func (n *ProcessorNode) Close() error {
+	err := n.Messenger.Close()
+	if n.VMContainer == nil {
+		return err
+	}
+	return errors.Join(err, n.VMContainer.Close())
+}
+
 // IsInterfaceNil returns true if there is no value under the interface
 func (n *ProcessorNode) IsInterfaceNil() bool {
 	return n == nil
@@ -1014,6 +1023,16 @@ func (n *ProcessorNode) initBlockProcessor() error {
 		return err
 	}
 
+	kdaTransferParser, err := parsers.NewKDATransferParser(n.InternalMarshalizer)
+	if err != nil {
+		return err
+	}
+
+	counter, err := counters.NewUsageCounter(kdaTransferParser, n.ForkController)
+	if err != nil {
+		return err
+	}
+
 	argsHook := hooks.ArgBlockChainHook{
 		AccountsCacher:     n.AccountsCacher,
 		KAppController:     n.KappController,
@@ -1032,7 +1051,7 @@ func (n *ProcessorNode) initBlockProcessor() error {
 		ForkController:     n.ForkController,
 		NilCompiledSCStore: true,
 		GasSchedule:        gasScheduleNotifier,
-		Counter:            counters.NewDisabledCounter(),
+		Counter:            counter,
 	}
 
 	n.BlockChainHook, err = hooks.NewBlockChainHookImpl(argsHook)
@@ -1040,7 +1059,7 @@ func (n *ProcessorNode) initBlockProcessor() error {
 		return err
 	}
 
-	scProcessor, err := n.createSCProcessor(builtInFuncFactory, gasScheduleNotifier, wasmVMChangeLocker, txFeeHandler)
+	scProcessor, err := n.createSCProcessor(builtInFuncFactory, kdaTransferParser, gasScheduleNotifier, wasmVMChangeLocker, txFeeHandler)
 	if err != nil {
 		return err
 	}
@@ -1172,15 +1191,11 @@ func (n *ProcessorNode) initBlockProcessor() error {
 // createSCProcessor creates the smart contract processor and its VM as the node does
 func (n *ProcessorNode) createSCProcessor(
 	builtInFuncFactory vmcommon.BuiltInFunctionFactory,
+	kdaTransferParser vmcommon.KDATransferParser,
 	gasSchedule core.GasScheduleNotifier,
 	wasmVMChangeLocker common.Locker,
 	txFeeHandler process.TransactionFeeHandler,
 ) (process.SmartContractProcessor, error) {
-	kdaTransferParser, err := parsers.NewKDATransferParser(n.InternalMarshalizer)
-	if err != nil {
-		return nil, err
-	}
-
 	vmFactory, err := chain.NewVMContainerFactory(chain.ArgVMContainerFactory{
 		BlockChainHook:     n.BlockChainHook,
 		BuiltInFunctions:   builtInFuncFactory.BuiltInFunctionContainer(),
