@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	logger "github.com/klever-io/klever-go-logger"
 	"github.com/klever-io/klever-go/common"
@@ -335,4 +337,21 @@ func TestFlushIndexerAfterImport_ASignalEndsTheWaitWithAnError(t *testing.T) {
 	err := flushIndexerAfterImport(logger.GetOrCreate("test"), flusher, true,
 		endProcess.ArgEndProcess{Reason: core.ImportComplete}, sigs)
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+type syncStopperStub func(maxWait time.Duration) error
+
+func (s syncStopperStub) StopSyncing(maxWait time.Duration) error { return s(maxWait) }
+
+func TestImportSyncCloser(t *testing.T) {
+	t.Parallel()
+
+	errStop := errors.New("still syncing")
+	stopper := syncStopperStub(func(maxWait time.Duration) error {
+		require.Less(t, maxWait, maxTimeToClose, "the databases still have to close after the wait")
+		return errStop
+	})
+
+	require.Nil(t, importSyncCloser(stopper, false))
+	require.ErrorIs(t, importSyncCloser(stopper, true).Close(), errStop)
 }

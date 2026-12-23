@@ -1040,13 +1040,7 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		// KLC-3001: stop the warm-up worker before the stores and tries it reads are closed. A nil
 		// warmer (warm-up off) is a nil closer, which closeAllComponents skips.
 		processComponents.CompiledCodeWarmer,
-	}
-
-	if importDBConfigs.IsImportDBMode {
-		// an import commits blocks without a pause, so one is nearly always under way
-		backgroundClosers = append(backgroundClosers, closerFunc(func() error {
-			return currentNode.StopSyncing(maxTimeToStopSyncing)
-		}))
+		importSyncCloser(currentNode, importDBConfigs.IsImportDBMode),
 	}
 
 	log.Trace("creating klever node facade")
@@ -1132,6 +1126,23 @@ type closerFunc func() error
 // Close calls the function
 func (cf closerFunc) Close() error {
 	return cf()
+}
+
+type syncStopper interface {
+	StopSyncing(maxWait time.Duration) error
+}
+
+// importSyncCloser returns a closer that waits for the block an import is working on. An import
+// commits blocks without a pause, so one is nearly always under way. Outside import mode it returns
+// nil, which closeAllComponents skips.
+func importSyncCloser(stopper syncStopper, isInImportMode bool) io.Closer {
+	if !isInImportMode {
+		return nil
+	}
+
+	return closerFunc(func() error {
+		return stopper.StopSyncing(maxTimeToStopSyncing)
+	})
 }
 
 type indexerFlusher interface {
