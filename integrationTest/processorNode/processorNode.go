@@ -293,6 +293,7 @@ type ProcessorNode struct {
 	EpochStartTrigger             process.EpochStartTriggerHandler
 	BlocksBlackListHandler        process.TimeCacher
 	BlockChainHook                process.BlockChainHookHandler
+	VMContainer                   process.VirtualMachinesContainer
 	WorkingDir                    string
 	LogProcessor                  process.TransactionLogProcessor
 	OnRequestTransactionsHandler  func(hashes [][]byte)
@@ -1201,13 +1202,13 @@ func (n *ProcessorNode) createSCProcessor(
 		return nil, err
 	}
 
-	vmContainer, err := vmFactory.Create()
+	n.VMContainer, err = vmFactory.Create()
 	if err != nil {
 		return nil, err
 	}
 
 	return smartContract.NewSmartContractProcessor(smartContract.ArgsNewSmartContractProcessor{
-		VmContainer:        vmContainer,
+		VmContainer:        n.VMContainer,
 		ArgsParser:         smartContract.NewArgumentParser(),
 		Hasher:             n.Hasher,
 		Marshalizer:        n.InternalMarshalizer,
