@@ -40,7 +40,7 @@ func TestTransaction_KDAFeePoolFlow_ShouldWork(t *testing.T) {
 
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 
@@ -219,7 +219,7 @@ func TestTransaction_CreateKDAPool_EmptyAsset(t *testing.T) {
 
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 
@@ -284,7 +284,7 @@ func TestTransaction_CreateKDAPool_WrongAsset(t *testing.T) {
 
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 
@@ -349,7 +349,7 @@ func TestTransaction_CreateKDAPool_InvalidRatio(t *testing.T) {
 
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 
@@ -442,7 +442,7 @@ func TestTransaction_DepositKDAFeePool_ZeroDepositAmount(t *testing.T) {
 
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 
@@ -561,7 +561,7 @@ func TestTransaction_DepositKDAFeePool_WrongDepositAmount(t *testing.T) {
 
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 
@@ -690,7 +690,7 @@ func TestTransaction_WithdrawKdaPool_InvalidAmount(t *testing.T) {
 
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 
@@ -841,7 +841,7 @@ func TestTransaction_KDAFeeFailedTxKeepsKAppShareInKDA(t *testing.T) {
 
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 

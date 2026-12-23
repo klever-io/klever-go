@@ -30,7 +30,7 @@ func TestEpochStart_WithheldEpochStartSlotIsRetriedOnTheNextSlot(t *testing.T) {
 	require.NoError(t, err)
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 	time.Sleep(300 * time.Millisecond)

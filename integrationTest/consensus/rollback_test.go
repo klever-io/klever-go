@@ -71,7 +71,7 @@ func TestConsensus_LateRevertedHeaderDoesNotBlockReplacement(t *testing.T) {
 	require.NoError(t, err)
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 

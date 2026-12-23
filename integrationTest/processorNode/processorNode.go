@@ -33,11 +33,13 @@ import (
 	"github.com/klever-io/klever-go/core/process/block/postprocess"
 	"github.com/klever-io/klever-go/core/process/block/preprocess"
 	"github.com/klever-io/klever-go/core/process/economics"
+	"github.com/klever-io/klever-go/core/process/factory/chain"
 	"github.com/klever-io/klever-go/core/process/factory/interceptorscontainer"
 	"github.com/klever-io/klever-go/core/process/headerCheck"
 	"github.com/klever-io/klever-go/core/process/interceptors"
 	"github.com/klever-io/klever-go/core/process/peer"
 	"github.com/klever-io/klever-go/core/process/rating"
+	"github.com/klever-io/klever-go/core/process/smartContract"
 	"github.com/klever-io/klever-go/core/process/smartContract/builtInFunctions"
 	"github.com/klever-io/klever-go/core/process/smartContract/hooks"
 	"github.com/klever-io/klever-go/core/process/smartContract/hooks/counters"
@@ -90,11 +92,14 @@ import (
 	"github.com/klever-io/klever-go/storage/memorydb"
 	"github.com/klever-io/klever-go/storage/storageUnit"
 	"github.com/klever-io/klever-go/storage/timecache"
+	"github.com/klever-io/klever-go/storage/txcache"
 	"github.com/klever-io/klever-go/tools"
 	"github.com/klever-io/klever-go/tools/check"
 	"github.com/klever-io/klever-go/tools/debug"
 	"github.com/klever-io/klever-go/tools/marshal"
 	"github.com/klever-io/klever-go/tools/typeConverters"
+	"github.com/klever-io/klever-go/vmcommon"
+	"github.com/klever-io/klever-go/vmcommon/parsers"
 )
 
 // SendTransactionsPipe is the pipe used for sending new transactions
@@ -288,6 +293,7 @@ type ProcessorNode struct {
 	EpochStartTrigger             process.EpochStartTriggerHandler
 	BlocksBlackListHandler        process.TimeCacher
 	BlockChainHook                process.BlockChainHookHandler
+	VMContainer                   process.VirtualMachinesContainer
 	WorkingDir                    string
 	LogProcessor                  process.TransactionLogProcessor
 	OnRequestTransactionsHandler  func(hashes [][]byte)
@@ -422,6 +428,15 @@ func (n *ProcessorNode) createPidInfo(p core.PeerID) core.QueryP2PPeerInfo {
 
 // 	return chr, nil
 // }
+
+// Close closes the node's messenger and its VM
+func (n *ProcessorNode) Close() error {
+	err := n.Messenger.Close()
+	if n.VMContainer == nil {
+		return err
+	}
+	return errors.Join(err, n.VMContainer.Close())
+}
 
 // IsInterfaceNil returns true if there is no value under the interface
 func (n *ProcessorNode) IsInterfaceNil() bool {
@@ -976,6 +991,79 @@ func (n *ProcessorNode) initBlockProcessor() error {
 		return err
 	}
 
+	wasmVMChangeLocker := &syncGo.RWMutex{}
+	argsGasScheduleNotifier := notifier.ArgsNewGasScheduleNotifier{
+		GasScheduleConfig:  n.MainConfig.GasScheduleConfig,
+		EpochNotifier:      n.EpochNotifier,
+		WasmVMChangeLocker: wasmVMChangeLocker,
+	}
+	gasScheduleNotifier, err := notifier.NewGasScheduleNotifier(argsGasScheduleNotifier)
+	if err != nil {
+		return err
+	}
+
+	argsBuiltIn := builtInFunctions.ArgsCreateBuiltInFunctionContainer{
+		GasSchedule:     gasScheduleNotifier,
+		MapDNSAddresses: make(map[string]struct{}),
+		Marshalizer:     n.InternalMarshalizer,
+		AccountsCacher:  n.AccountsCacher,
+		KAppController:  n.KappController,
+		EpochNotifier:   n.EpochNotifier,
+		ForkController:  n.ForkController,
+	}
+
+	builtInFuncFactory, err := builtInFunctions.CreateBuiltInFunctionsFactory(argsBuiltIn)
+	if err != nil {
+		return err
+	}
+
+	cacherCfg := storageFactory.GetCacherFromConfig(n.MainConfig.SmartContractDataPool)
+	smartContractsCache, err := storageUnit.NewCache(cacherCfg)
+	if err != nil {
+		return err
+	}
+
+	kdaTransferParser, err := parsers.NewKDATransferParser(n.InternalMarshalizer)
+	if err != nil {
+		return err
+	}
+
+	counter, err := counters.NewUsageCounter(kdaTransferParser, n.ForkController)
+	if err != nil {
+		return err
+	}
+
+	argsHook := hooks.ArgBlockChainHook{
+		AccountsCacher:     n.AccountsCacher,
+		KAppController:     n.KappController,
+		PubkeyConv:         n.AddressPubkeyConverter,
+		StorageService:     n.Store,
+		BlockChain:         n.Blkc,
+		Marshalizer:        n.InternalMarshalizer,
+		Uint64Converter:    n.Uint64ByteSliceConverter,
+		BuiltInFunctions:   builtInFuncFactory.BuiltInFunctionContainer(),
+		DataPool:           n.DataPool,
+		ConfigSCStorage:    n.MainConfig.Storages.SmartContractsStorage,
+		CompiledSCPool:     smartContractsCache,
+		WorkingDir:         n.WorkingDir,
+		EpochNotifier:      n.EpochNotifier,
+		EnableEpochs:       n.MainConfig.EnableEpochs,
+		ForkController:     n.ForkController,
+		NilCompiledSCStore: true,
+		GasSchedule:        gasScheduleNotifier,
+		Counter:            counter,
+	}
+
+	n.BlockChainHook, err = hooks.NewBlockChainHookImpl(argsHook)
+	if err != nil {
+		return err
+	}
+
+	scProcessor, err := n.createSCProcessor(builtInFuncFactory, kdaTransferParser, gasScheduleNotifier, wasmVMChangeLocker, txFeeHandler)
+	if err != nil {
+		return err
+	}
+
 	argsNewTxProcessor := procTx.ArgsNewTxProcessor{
 		Cfg:            n.MainConfig,
 		KAppController: n.KappController,
@@ -990,7 +1078,7 @@ func (n *ProcessorNode) initBlockProcessor() error {
 		RatingsData:    n.RatingsData,
 		AccountsCacher: n.AccountsCacher,
 		ForkController: n.ForkController,
-		ScProcessor:    &mock.SCProcessorMock{},
+		ScProcessor:    scProcessor,
 	}
 	n.TxProcessor, err = procTx.NewTxProcessor(argsNewTxProcessor)
 	if err != nil {
@@ -1026,65 +1114,8 @@ func (n *ProcessorNode) initBlockProcessor() error {
 		n.EconomicsData,
 		n.LogProcessor,
 		n.ForkController,
-		&mock.SCProcessorMock{},
+		scProcessor,
 	)
-	if err != nil {
-		return err
-	}
-
-	argsGasScheduleNotifier := notifier.ArgsNewGasScheduleNotifier{
-		GasScheduleConfig:  n.MainConfig.GasScheduleConfig,
-		EpochNotifier:      n.EpochNotifier,
-		WasmVMChangeLocker: &syncGo.RWMutex{},
-	}
-	gasScheduleNotifier, err := notifier.NewGasScheduleNotifier(argsGasScheduleNotifier)
-	if err != nil {
-		return err
-	}
-
-	argsBuiltIn := builtInFunctions.ArgsCreateBuiltInFunctionContainer{
-		GasSchedule:     gasScheduleNotifier,
-		MapDNSAddresses: make(map[string]struct{}),
-		Marshalizer:     n.InternalMarshalizer,
-		AccountsCacher:  n.AccountsCacher,
-		KAppController:  n.KappController,
-		EpochNotifier:   n.EpochNotifier,
-		ForkController:  n.ForkController,
-	}
-
-	builtInFuncFactory, err := builtInFunctions.CreateBuiltInFunctionsFactory(argsBuiltIn)
-	if err != nil {
-		return err
-	}
-
-	cacherCfg := storageFactory.GetCacherFromConfig(n.MainConfig.SmartContractDataPool)
-	smartContractsCache, err := storageUnit.NewCache(cacherCfg)
-	if err != nil {
-		return err
-	}
-
-	argsHook := hooks.ArgBlockChainHook{
-		AccountsCacher:     n.AccountsCacher,
-		KAppController:     n.KappController,
-		PubkeyConv:         n.AddressPubkeyConverter,
-		StorageService:     n.Store,
-		BlockChain:         n.Blkc,
-		Marshalizer:        n.InternalMarshalizer,
-		Uint64Converter:    n.Uint64ByteSliceConverter,
-		BuiltInFunctions:   builtInFuncFactory.BuiltInFunctionContainer(),
-		DataPool:           n.DataPool,
-		ConfigSCStorage:    n.MainConfig.Storages.SmartContractsStorage,
-		CompiledSCPool:     smartContractsCache,
-		WorkingDir:         n.WorkingDir,
-		EpochNotifier:      n.EpochNotifier,
-		EnableEpochs:       n.MainConfig.EnableEpochs,
-		ForkController:     n.ForkController,
-		NilCompiledSCStore: true,
-		GasSchedule:        gasScheduleNotifier,
-		Counter:            counters.NewDisabledCounter(),
-	}
-
-	n.BlockChainHook, err = hooks.NewBlockChainHookImpl(argsHook)
 	if err != nil {
 		return err
 	}
@@ -1155,6 +1186,60 @@ func (n *ProcessorNode) initBlockProcessor() error {
 	}
 
 	return nil
+}
+
+// createSCProcessor creates the smart contract processor and its VM as the node does
+func (n *ProcessorNode) createSCProcessor(
+	builtInFuncFactory vmcommon.BuiltInFunctionFactory,
+	kdaTransferParser vmcommon.KDATransferParser,
+	gasSchedule core.GasScheduleNotifier,
+	wasmVMChangeLocker common.Locker,
+	txFeeHandler process.TransactionFeeHandler,
+) (process.SmartContractProcessor, error) {
+	vmFactory, err := chain.NewVMContainerFactory(chain.ArgVMContainerFactory{
+		BlockChainHook:     n.BlockChainHook,
+		BuiltInFunctions:   builtInFuncFactory.BuiltInFunctionContainer(),
+		Config:             n.MainConfig.VirtualMachine.Execution,
+		EpochNotifier:      n.EpochNotifier,
+		ForkController:     n.ForkController,
+		WasmVMChangeLocker: wasmVMChangeLocker,
+		KDATransferParser:  kdaTransferParser,
+		Hasher:             n.Hasher,
+		GasSchedule:        gasSchedule,
+		EnableEpochs:       n.MainConfig.EnableEpochs,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	err = builtInFuncFactory.SetPayableHandler(vmFactory.BlockChainHookImpl())
+	if err != nil {
+		return nil, err
+	}
+
+	n.VMContainer, err = vmFactory.Create()
+	if err != nil {
+		return nil, err
+	}
+
+	return smartContract.NewSmartContractProcessor(smartContract.ArgsNewSmartContractProcessor{
+		VmContainer:        n.VMContainer,
+		ArgsParser:         smartContract.NewArgumentParser(),
+		Hasher:             n.Hasher,
+		Marshalizer:        n.InternalMarshalizer,
+		BlockChainHook:     vmFactory.BlockChainHookImpl(),
+		BuiltInFunctions:   builtInFuncFactory.BuiltInFunctionContainer(),
+		PubkeyConv:         n.AddressPubkeyConverter,
+		TxFeeHandler:       txFeeHandler,
+		EconomicsFee:       n.EconomicsData,
+		GasSchedule:        gasSchedule,
+		TxLogsProcessor:    n.LogProcessor,
+		ForkController:     n.ForkController,
+		VMOutputCacher:     txcache.NewDisabledCache(),
+		AccountsCacher:     n.AccountsCacher,
+		WasmVMChangeLocker: wasmVMChangeLocker,
+		AllowDeploy:        true,
+	})
 }
 
 func (n *ProcessorNode) OnRequestTransaction(hashes [][]byte) {

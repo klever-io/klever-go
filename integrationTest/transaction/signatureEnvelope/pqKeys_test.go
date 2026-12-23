@@ -199,7 +199,7 @@ func closeAtEnd(t *testing.T, nodes []*processorNode.ProcessorNode) {
 	t.Helper()
 	t.Cleanup(func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	})
 }

@@ -33,7 +33,7 @@ func TestTransaction_SplitRoyalties_Fungible_TransferPercentage_ShouldWork(t *te
 
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 
@@ -169,7 +169,7 @@ func TestTransaction_SplitRoyalties_Fungible_TransferFixed_ShouldWork(t *testing
 
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 
@@ -294,7 +294,7 @@ func TestTransaction_SplitRoyalties_Fungible_TransferFixedAndPercentage_ShouldWo
 
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 
@@ -436,7 +436,7 @@ func TestTransaction_SplitRoyalties_NFT_TransferFixed_ShouldWork(t *testing.T) {
 
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 
@@ -587,7 +587,7 @@ func TestTransaction_SplitRoyalties_NFT_MarketPercentage_ShouldWork(t *testing.T
 
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 
@@ -807,7 +807,7 @@ func TestTransaction_SplitRoyalties_NFT_MarketFixed_ShouldWork(t *testing.T) {
 
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 
@@ -1027,7 +1027,7 @@ func TestTransaction_SplitRoyalties_NFT_MarketFixedAndPercentage_ShouldWork(t *t
 
 	defer func() {
 		for _, n := range nodes {
-			n.Messenger.Close()
+			n.Close()
 		}
 	}()
 
