@@ -148,7 +148,18 @@ jobs:
       # header while epoch start processing writes to it.
       - name: Run the fork activation test with the race detector
         if: matrix.name == 'kvm-integration'
-        run: go test -race -count=1 -run '^TestEnvelope_ActivatesAtTheForkEpoch$' ./integrationTest/transaction/signatureEnvelope
+        env:
+          TEST: TestEnvelope_ActivatesAtTheForkEpoch
+        run: |
+          status=0
+          output=$(go test -race -count=1 -v -run "^$TEST\$" ./integrationTest/transaction/signatureEnvelope 2>&1) || status=$?
+          echo "$output"
+          # go test also succeeds when no test has that name
+          if [ "$status" -eq 0 ] && ! grep -qF -- "--- PASS: $TEST" <<<"$output"; then
+            echo "::error::$TEST did not run"
+            status=1
+          fi
+          exit "$status"
 
   fuzz:
     name: fuzz (${{ matrix.target }})
