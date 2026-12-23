@@ -138,7 +138,8 @@ func NewTransactionPreprocessor(
 // waitForTxHashes waits for a call whether all the requested transactions appeared. It asks for the
 // time left again while it waits, as that ends early when the node stops.
 func (txs *transactions) waitForTxHashes(haveTime func() time.Duration) error {
-	timeIsOut := time.After(haveTime())
+	timer := time.NewTimer(haveTime())
+	defer timer.Stop()
 	ticker := time.NewTicker(intervalToCheckTimeLeft)
 	defer ticker.Stop()
 
@@ -146,7 +147,7 @@ func (txs *transactions) waitForTxHashes(haveTime func() time.Duration) error {
 		select {
 		case <-txs.chRcvAllTxs:
 			return nil
-		case <-timeIsOut:
+		case <-timer.C:
 			return process.ErrTimeIsOut
 		case <-ticker.C:
 			if haveTime() < 0 {

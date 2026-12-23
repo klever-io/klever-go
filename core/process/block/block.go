@@ -117,6 +117,16 @@ func NewMetaProcessor(arguments ArgMetaProcessor) (*metaProcessor, error) {
 	return &mp, nil
 }
 
+// revertLogLevel returns the level to log a reverted block at. Running out of time says nothing
+// against the block: its transactions did not arrive, or the node is stopping.
+func revertLogLevel(err error) logger.LogLevel {
+	if errors.Is(err, process.ErrTimeIsOut) {
+		return logger.LogWarning
+	}
+
+	return logger.LogError
+}
+
 // ProcessBlock processes a block. It returns nil if all ok or the specific error
 func (mp *metaProcessor) ProcessBlock(
 	headerHandler data.HeaderHandler,
@@ -158,7 +168,7 @@ func (mp *metaProcessor) ProcessBlock(
 
 	defer func() {
 		if err != nil {
-			log.Error("ProcessBlock revert: ", "error", err.Error())
+			log.Log(revertLogLevel(err), "ProcessBlock revert: ", "error", err.Error())
 			mp.RevertStateToSnapshot(header)
 		}
 	}()
