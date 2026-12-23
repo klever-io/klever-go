@@ -47,7 +47,8 @@ enableEpochs:
   # Must be after fixAuditChangesV6.
   fixAuditChangesV7: 0
   # Post-quantum signatures V1 (v1.8.0): the field-9 signature envelope and
-  # non-ed25519 permission keys. Must be after fixAuditChangesV7.
+  # ML-DSA-44 permission keys. Must be after fixAuditChangesV7. Any other signature
+  # algorithm needs its own epoch (crypto/signing/pqsig).
   pqSignaturesV1: 0
 gasSchedule:
   gasScheduleByEpochs:

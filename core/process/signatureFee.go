@@ -5,6 +5,7 @@ import (
 
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/crypto/signing/keyid"
+	"github.com/klever-io/klever-go/crypto/signing/pqsig"
 	"github.com/klever-io/klever-go/data/state"
 )
 
@@ -63,7 +64,7 @@ func PQSignerCount(permission *state.Permission) int {
 }
 
 // envelopeCandidates returns the signers an envelope can name, and how many of them are not
-// ed25519
+// ed25519. It needs no fork: a permission only holds algorithms enabled when it was written.
 func envelopeCandidates(signers []*state.Key) ([]*state.Key, int) {
 	candidates := make([]*state.Key, 0, len(signers))
 	pq := 0
@@ -72,7 +73,8 @@ func envelopeCandidates(signers []*state.Key) ([]*state.Key, int) {
 			continue
 		}
 		alg := keyid.Algorithm(signer.Algorithm)
-		if !EnvelopeAlgorithmEnabled(alg) || listedEarlier(signers[:i], alg, signer.Address) {
+		known := alg == keyid.Ed25519 || pqsig.Supported(alg)
+		if !known || listedEarlier(signers[:i], alg, signer.Address) {
 			continue
 		}
 		candidates = append(candidates, signer)

@@ -90,7 +90,7 @@ func verifyVector(t *testing.T, row signatureVector) (weight int64, err error) {
 		id = make([]byte, keyid.Size) // a key of the wrong size has no id: store it under any
 	}
 	_, weight, err = process.VerifyPermissionEnvelope(nil, nil, storedKeys{}.store(id, publicKey),
-		mldsaPermission(1, mldsaSigner(id)), []*transaction.TxSignature{mldsaEntry(id, unhex(t, row.Signature))}, unhex(t, row.Message))
+		mldsaPermission(1, mldsaSigner(id)), []*transaction.TxSignature{mldsaEntry(id, unhex(t, row.Signature))}, unhex(t, row.Message), forksOn)
 	return weight, err
 }
 
@@ -166,14 +166,14 @@ func TestVerifyPermissionEnvelope_MLDSA44StoredKey(t *testing.T) {
 	for name, keys := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			_, _, err := process.VerifyPermissionEnvelope(nil, nil, keys, permission, entries, txHash)
+			_, _, err := process.VerifyPermissionEnvelope(nil, nil, keys, permission, entries, txHash, forksOn)
 			assert.Equal(t, common.ErrInvalidSignature, err)
 		})
 	}
 
 	t.Run("the stored key", func(t *testing.T) {
 		t.Parallel()
-		signedBy, weight, err := process.VerifyPermissionEnvelope(nil, nil, storedKeys{}.store(key.id, key.public), permission, entries, txHash)
+		signedBy, weight, err := process.VerifyPermissionEnvelope(nil, nil, storedKeys{}.store(key.id, key.public), permission, entries, txHash, forksOn)
 		require.NoError(t, err)
 		assert.Equal(t, int64(1), weight)
 		assert.Equal(t, [][]byte{key.id, []byte("1"), []byte("1")}, signedBy, "key id, weight, algorithm")
@@ -183,14 +183,14 @@ func TestVerifyPermissionEnvelope_MLDSA44StoredKey(t *testing.T) {
 	t.Run("another key stored for the id, signing with it", func(t *testing.T) {
 		t.Parallel()
 		signedByOther := []*transaction.TxSignature{mldsaEntry(key.id, other.sign(t, txHash))}
-		_, _, err := process.VerifyPermissionEnvelope(nil, nil, storedKeys{}.store(key.id, other.public), permission, signedByOther, txHash)
+		_, _, err := process.VerifyPermissionEnvelope(nil, nil, storedKeys{}.store(key.id, other.public), permission, signedByOther, txHash, forksOn)
 		assert.Equal(t, common.ErrInvalidSignature, err)
 	})
 
 	t.Run("an ed25519 entry for the ML-DSA signer", func(t *testing.T) {
 		t.Parallel()
 		wrong := []*transaction.TxSignature{{KeyId: key.id, Signature: make([]byte, 64)}}
-		_, _, err := process.VerifyPermissionEnvelope(nil, nil, storedKeys{}.store(key.id, key.public), permission, wrong, txHash)
+		_, _, err := process.VerifyPermissionEnvelope(nil, nil, storedKeys{}.store(key.id, key.public), permission, wrong, txHash, forksOn)
 		assert.Equal(t, common.ErrInvalidSignature, err, "a signer is found by key id and algorithm")
 	})
 }
@@ -217,17 +217,17 @@ func TestVerifyPermissionEnvelope_Hybrid(t *testing.T) {
 		{KeyId: edAddress, Signature: edSignature},
 	}
 
-	_, weight, err := process.VerifyPermissionEnvelope(keyGen, edSigner, keys, permission, both, txHash)
+	_, weight, err := process.VerifyPermissionEnvelope(keyGen, edSigner, keys, permission, both, txHash, forksOn)
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), weight)
 	require.NoError(t, process.CheckPermissionThreshold(permission, weight))
 
-	_, weight, err = process.VerifyPermissionEnvelope(keyGen, edSigner, keys, permission, both[1:], txHash)
+	_, weight, err = process.VerifyPermissionEnvelope(keyGen, edSigner, keys, permission, both[1:], txHash, forksOn)
 	require.NoError(t, err)
 	assert.ErrorIs(t, process.CheckPermissionThreshold(permission, weight), common.ErrSignatureThreshold,
 		"the ed25519 key alone no longer moves funds")
 
-	_, weight, err = process.VerifyPermissionEnvelope(keyGen, edSigner, keys, permission, both[:1], txHash)
+	_, weight, err = process.VerifyPermissionEnvelope(keyGen, edSigner, keys, permission, both[:1], txHash, forksOn)
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), weight)
 	assert.ErrorIs(t, process.CheckPermissionThreshold(permission, weight), common.ErrSignatureThreshold,
@@ -245,8 +245,8 @@ func TestCheckSignatureEnvelope_TenMLDSA44Signatures(t *testing.T) {
 		id[0] = i
 		envelope = append(envelope, mldsaEntry(id, make([]byte, mldsa44.SignatureSize)))
 	}
-	require.NoError(t, process.CheckSignatureEnvelope(envelope))
+	require.NoError(t, process.CheckSignatureEnvelope(envelope, forksOn))
 
 	envelope[9].Signature = envelope[9].Signature[1:]
-	assert.ErrorIs(t, process.CheckSignatureEnvelope(envelope), common.ErrInvalidSignatureLength)
+	assert.ErrorIs(t, process.CheckSignatureEnvelope(envelope, forksOn), common.ErrInvalidSignatureLength)
 }

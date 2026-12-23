@@ -51,7 +51,7 @@ func FuzzCheckSignatureEnvelope(f *testing.F) {
 				"an envelope passes after the fork, without legacy signatures, and only then: %v", err)
 		}
 
-		if process.CheckSignatureEnvelope(tx.Signatures) != nil {
+		if process.CheckSignatureEnvelope(tx.Signatures, forksOn) != nil {
 			return
 		}
 		require.NotEmpty(t, tx.Signatures)
@@ -59,7 +59,7 @@ func FuzzCheckSignatureEnvelope(f *testing.F) {
 		seen := make(map[string]bool, len(tx.Signatures))
 		for _, entry := range tx.Signatures {
 			require.NotNil(t, entry)
-			require.True(t, process.EnvelopeAlgorithmEnabled(keyid.Algorithm(entry.Algorithm)))
+			require.Contains(t, process.EnabledEnvelopeAlgorithms(true), keyid.Algorithm(entry.Algorithm))
 			require.Len(t, entry.KeyId, keyid.Size)
 			require.Len(t, entry.Signature, fuzzSignatureSizes[entry.Algorithm], "the algorithm's exact signature size")
 			require.Empty(t, entry.PublicKey)
@@ -122,7 +122,7 @@ func FuzzVerifyPermissionEnvelope(f *testing.F) {
 			entries[i].valid = entries[i].valid && entries[i].key.isStoredIn(stored)
 		}
 
-		signedBy, weight, err := process.VerifyPermissionEnvelope(keyGen, singleSigner, stored, permission, envelope, fuzzTxHash)
+		signedBy, weight, err := process.VerifyPermissionEnvelope(keyGen, singleSigner, stored, permission, envelope, fuzzTxHash, forksOn)
 		accepted := err == nil && process.CheckPermissionThreshold(permission, weight) == nil
 
 		require.Equal(t, referenceAccepts(permission, entries), accepted,

@@ -1350,7 +1350,7 @@ func permissionSigner(nodeHelper NodeHelper, s models.SignerTXRequest) (*AccKey,
 	if !pqsig.Supported(keyAlgorithm) {
 		return nil, errors.New("invalid signer algorithm")
 	}
-	if !nodeHelper.GetForkController().PQSignaturesV1() {
+	if !pqsig.Enabled(keyAlgorithm, nodeHelper.GetForkController()) {
 		return nil, errors.New("signer algorithm not enabled yet")
 	}
 	if s.Address != "" {

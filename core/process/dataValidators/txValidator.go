@@ -313,7 +313,7 @@ func (txv *txValidator) verifySignatures(
 	}
 
 	if len(envelope) > 0 {
-		_, signWeight, err := process.VerifyPermissionEnvelope(txv.keyGen, txv.singleSigner, account, permission, envelope, txHash)
+		_, signWeight, err := process.VerifyPermissionEnvelope(txv.keyGen, txv.singleSigner, account, permission, envelope, txHash, txv.kAppController.GetForkController())
 		return signWeight, err
 	}
 
