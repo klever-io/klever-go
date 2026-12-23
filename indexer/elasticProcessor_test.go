@@ -1814,6 +1814,14 @@ func TestElasticProcessor_SaveEpochInfo(t *testing.T) {
 		return newTestElasticSearchDatabase(dbWriter, args)
 	}
 
+	save := func(ep *elasticProcessor) error {
+		epochInfo, err := ep.PrepareEpochInfo(7, nil)
+		if err != nil {
+			return err
+		}
+		return ep.SaveEpochInfo(epochInfo)
+	}
+
 	t.Run("indexes per-asset supply and staking figures", func(t *testing.T) {
 		t.Parallel()
 		var captured *esapi.IndexRequest
@@ -1822,7 +1830,7 @@ func TestElasticProcessor_SaveEpochInfo(t *testing.T) {
 			kfiKey: mustMarshal(t, &kapps.StakingData{TotalStaked: 800}),
 		}, &captured, false)
 
-		require.NoError(t, ep.SaveEpochInfo(7, nil))
+		require.NoError(t, save(ep))
 		require.NotNil(t, captured)
 		require.Equal(t, epochIndex, captured.Index)
 		require.Equal(t, "7", captured.DocumentID)
@@ -1845,8 +1853,19 @@ func TestElasticProcessor_SaveEpochInfo(t *testing.T) {
 			klvKey: mustMarshal(t, &kapps.StakingData{TotalStaked: 5_000}),
 		}, &captured, false)
 
-		require.ErrorIs(t, ep.SaveEpochInfo(7, nil), common.ErrEmptyString)
+		require.ErrorIs(t, save(ep), common.ErrEmptyString)
 		require.Nil(t, captured)
+	})
+
+	t.Run("disabled index prepares nothing", func(t *testing.T) {
+		t.Parallel()
+		var captured *esapi.IndexRequest
+		ep := newEpochProcessor(t, nil, &captured, false)
+		ep.enabledIndexes = map[string]struct{}{}
+
+		epochInfo, err := ep.PrepareEpochInfo(7, nil)
+		require.NoError(t, err)
+		require.Nil(t, epochInfo)
 	})
 
 	t.Run("import-db mode sets refresh false on epoch index", func(t *testing.T) {
@@ -1857,7 +1876,7 @@ func TestElasticProcessor_SaveEpochInfo(t *testing.T) {
 			kfiKey: mustMarshal(t, &kapps.StakingData{TotalStaked: 800}),
 		}, &captured, true)
 
-		require.NoError(t, ep.SaveEpochInfo(7, nil))
+		require.NoError(t, save(ep))
 		require.NotNil(t, captured)
 		require.Equal(t, epochIndex, captured.Index)
 		require.Equal(t, "false", captured.Refresh)

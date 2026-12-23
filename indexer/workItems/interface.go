@@ -27,7 +27,7 @@ type removeIndexer interface {
 }
 
 type saveEpochInfo interface {
-	SaveEpochInfo(epoch uint32, validators []kapp.ValidatorAccountInfoHandler) error
+	SaveEpochInfo(epochInfo *data.EpochInfo) error
 }
 
 type saveProposalsInfo interface {

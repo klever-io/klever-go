@@ -33,7 +33,8 @@ type ElasticProcessor interface {
 	RevertAccountBalances(blockTimestamp int64) error
 	SaveTransactions(header nodeData.HeaderHandler, pool *indexer.Pool, prepared any) error
 	PrepareBlockData(header nodeData.HeaderHandler, pool *indexer.Pool, prepared any) (*data.PreparedBlockData, error)
-	SaveEpochInfo(epoch uint32, validators []kapp.ValidatorAccountInfoHandler) error
+	PrepareEpochInfo(epoch uint32, validators []kapp.ValidatorAccountInfoHandler) (*data.EpochInfo, error)
+	SaveEpochInfo(epochInfo *data.EpochInfo) error
 	UpdateProposalsAndParameters(proposalIDs []string) error
 	SaveAssets(assets []*data.Asset) error
 	SaveNativeAssets() error

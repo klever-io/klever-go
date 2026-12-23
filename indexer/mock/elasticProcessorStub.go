@@ -15,7 +15,8 @@ type ElasticProcessorStub struct {
 	SaveAssetsCalled                   func(assetsSlice []*data.Asset) error
 	SaveNativeAssetsCalled             func() error
 	DefersNativeAssetsCalled           func() bool
-	SaveEpochInfoCalled                func(epoch uint32, validatorsPubkeys []kapp.ValidatorAccountInfoHandler) error
+	PrepareEpochInfoCalled             func(epoch uint32, validators []kapp.ValidatorAccountInfoHandler) (*data.EpochInfo, error)
+	SaveEpochInfoCalled                func(epochInfo *data.EpochInfo) error
 	RemoveHeaderCalled                 func(header nodeData.HeaderHandler) error
 	RemoveTransactionsCalled           func(header nodeData.HeaderHandler) error
 	RemoveAccountsHistoryCalled        func(blockTimestamp int64) error
@@ -71,10 +72,18 @@ func (eim *ElasticProcessorStub) DefersNativeAssets() bool {
 	return false
 }
 
+// PrepareEpochInfo -
+func (eim *ElasticProcessorStub) PrepareEpochInfo(epoch uint32, validators []kapp.ValidatorAccountInfoHandler) (*data.EpochInfo, error) {
+	if eim.PrepareEpochInfoCalled != nil {
+		return eim.PrepareEpochInfoCalled(epoch, validators)
+	}
+	return &data.EpochInfo{Epoch: epoch}, nil
+}
+
 // SaveEpochInfo -
-func (eim *ElasticProcessorStub) SaveEpochInfo(epoch uint32, validatorsPubkeys []kapp.ValidatorAccountInfoHandler) error {
+func (eim *ElasticProcessorStub) SaveEpochInfo(epochInfo *data.EpochInfo) error {
 	if eim.SaveEpochInfoCalled != nil {
-		return eim.SaveEpochInfoCalled(epoch, validatorsPubkeys)
+		return eim.SaveEpochInfoCalled(epochInfo)
 	}
 	return nil
 }
