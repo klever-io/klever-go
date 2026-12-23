@@ -218,11 +218,12 @@ func (ckdd *ContinuousKadDhtDiscoverer) redialSeeder(ctx context.Context, index 
 			"seeder", seeder,
 			"error", err.Error(),
 		)
-		return (index + 1) % len(ckdd.initialPeersList)
+	} else {
+		log.Debug("no connected peers, connected to seeder", "address", seeder)
 	}
 
-	log.Debug("no connected peers, connected to seeder", "address", seeder)
-	return index
+	// move on after a success too: the seeder may drop the connection right after accepting it
+	return (index + 1) % len(ckdd.initialPeersList)
 }
 
 func (ckdd *ContinuousKadDhtDiscoverer) connectToOnePeerFromInitialPeersList(

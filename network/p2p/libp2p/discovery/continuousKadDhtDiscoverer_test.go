@@ -167,8 +167,13 @@ type recordedDial struct {
 }
 
 // bootstrapAndRecordDials bootstraps a discoverer on a host with the given connected peers. The first
-// dial succeeds, so the bootstrapping loop starts; the following ones, made by the loop, fail.
-func bootstrapAndRecordDials(t *testing.T, connectedPeers []peer.ID, initialPeersList []string) <-chan recordedDial {
+// dial succeeds, so the bootstrapping loop starts; the following ones, made by the loop, return redialErr.
+func bootstrapAndRecordDials(
+	t *testing.T,
+	connectedPeers []peer.ID,
+	initialPeersList []string,
+	redialErr error,
+) <-chan recordedDial {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
@@ -192,7 +197,7 @@ func bootstrapAndRecordDials(t *testing.T, connectedPeers []peer.ID, initialPeer
 			if atomic.AddInt32(&numDials, 1) == 1 {
 				return nil
 			}
-			return errors.New("did not connect")
+			return redialErr
 		},
 		NetworkCalled: func() network.Network {
 			return &mock.NetworkStub{
@@ -219,7 +224,7 @@ func bootstrapAndRecordDials(t *testing.T, connectedPeers []peer.ID, initialPeer
 func TestContinuousKadDhtDiscoverer_NoPeersShouldRedialSeedersInTurn(t *testing.T) {
 	t.Parallel()
 
-	dials := bootstrapAndRecordDials(t, nil, []string{"peer1", "peer2"})
+	dials := bootstrapAndRecordDials(t, nil, []string{"peer1", "peer2"}, errors.New("did not connect"))
 
 	// the first dial is the initial connection
 	for i, expected := range []string{"peer1", "peer1", "peer2", "peer1"} {
@@ -238,10 +243,27 @@ func TestContinuousKadDhtDiscoverer_NoPeersShouldRedialSeedersInTurn(t *testing.
 	}
 }
 
+func TestContinuousKadDhtDiscoverer_NoPeersAfterSuccessfulRedialShouldTryNextSeeder(t *testing.T) {
+	t.Parallel()
+
+	// every dial succeeds, but the node still has no peers: the seeder dropped the connection
+	dials := bootstrapAndRecordDials(t, nil, []string{"peer1", "peer2"}, nil)
+
+	// the first dial is the initial connection
+	for _, expected := range []string{"peer1", "peer1", "peer2", "peer1"} {
+		select {
+		case dial := <-dials:
+			assert.Equal(t, expected, dial.address)
+		case <-time.After(timeoutWaitResponses):
+			require.Fail(t, "timeout")
+		}
+	}
+}
+
 func TestContinuousKadDhtDiscoverer_WithPeersShouldNotRedialSeeders(t *testing.T) {
 	t.Parallel()
 
-	dials := bootstrapAndRecordDials(t, []peer.ID{"connected"}, []string{"peer1", "peer2"})
+	dials := bootstrapAndRecordDials(t, []peer.ID{"connected"}, []string{"peer1", "peer2"}, nil)
 
 	time.Sleep(2500 * time.Millisecond)
 	assert.Len(t, dials, 1, "only the initial connection should have been dialed")
@@ -250,7 +272,7 @@ func TestContinuousKadDhtDiscoverer_WithPeersShouldNotRedialSeeders(t *testing.T
 func TestContinuousKadDhtDiscoverer_NoPeersAndNoSeedersShouldNotDial(t *testing.T) {
 	t.Parallel()
 
-	dials := bootstrapAndRecordDials(t, nil, nil)
+	dials := bootstrapAndRecordDials(t, nil, nil, nil)
 
 	time.Sleep(2500 * time.Millisecond)
 	assert.Empty(t, dials)
