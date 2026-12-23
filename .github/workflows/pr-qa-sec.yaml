@@ -144,6 +144,12 @@ jobs:
           fi
           make tests-race RACE_PKGS="${packages//$'\n'/ }"
 
+      # KLC-3245: -short skips this test above. It fails if the integration harness reads a pooled
+      # header while epoch start processing writes to it.
+      - name: Run the fork activation test with the race detector
+        if: matrix.name == 'kvm-integration'
+        run: go test -race -count=1 -run '^TestEnvelope_ActivatesAtTheForkEpoch$' ./integrationTest/transaction/signatureEnvelope
+
   fuzz:
     name: fuzz (${{ matrix.target }})
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
