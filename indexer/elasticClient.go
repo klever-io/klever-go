@@ -437,7 +437,7 @@ func (ec *elasticClient) DoRequest(req *esapi.IndexRequest) error {
 
 	defer closeResponseBody(res, "elasticClient.DoRequest")
 
-	return nil
+	return indexResponseError(res, req.Index, req.DocumentID)
 }
 
 // DoBulkRequest will do a bulk of request to elastic server

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -58,6 +59,60 @@ func TestDoBulkRemoveByTimestamp_StatusCode(t *testing.T) {
 		err = ec.DoBulkRemoveByTimestamp(accountsKDAHistoryIndex, 12345)
 		srv.Close()
 		require.Equal(t, tc.wantErr, err != nil, "status %d: %v", tc.status, err)
+	}
+}
+
+func TestDoRequest_StatusCode(t *testing.T) {
+	t.Parallel()
+
+	const badField = `{"error":{"type":"document_parsing_exception","reason":"failed to parse field [nonce]",` +
+		`"caused_by":{"type":"illegal_argument_exception","reason":"bad value"}},"status":400}`
+
+	for name, tc := range map[string]struct {
+		status   int
+		body     string
+		wantErr  bool
+		rejected []RejectedDocument
+	}{
+		"created":     {status: http.StatusCreated, body: `{"result":"created"}`},
+		"overwritten": {status: http.StatusOK, body: `{"result":"updated"}`},
+		"refused for its content": {status: http.StatusBadRequest, body: badField, wantErr: true, rejected: []RejectedDocument{{
+			Index: blockIndex, ID: "hash",
+			Reason: "document_parsing_exception: failed to parse field [nonce] (illegal_argument_exception: bad value)",
+		}}},
+		"refused without a readable reason": {status: http.StatusBadRequest, body: `not json`, wantErr: true, rejected: []RejectedDocument{{
+			Index: blockIndex, ID: "hash", Reason: "not json",
+		}}},
+		"not allowed":         {status: http.StatusForbidden, body: `{"error":{"type":"cluster_block_exception"},"status":403}`, wantErr: true},
+		"overloaded":          {status: http.StatusTooManyRequests, body: `{"error":{"type":"es_rejected_execution_exception"},"status":429}`, wantErr: true},
+		"cluster unavailable": {status: http.StatusServiceUnavailable, body: `{}`, wantErr: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Elastic-Product", "Elasticsearch")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			// no retries inside the client: the dispatcher is what retries a block
+			ec, err := NewElasticClient(elasticsearch.Config{Addresses: []string{srv.URL}, DisableRetry: true})
+			require.NoError(t, err)
+
+			err = ec.DoRequest(&esapi.IndexRequest{Index: blockIndex, DocumentID: "hash", Body: strings.NewReader(`{}`)})
+			require.Equal(t, tc.wantErr, err != nil, "%v", err)
+
+			var rejected *ErrDocumentsRejected
+			require.Equal(t, tc.rejected != nil, errors.As(err, &rejected), "%v", err)
+			if rejected != nil {
+				require.Equal(t, tc.rejected, rejected.Documents)
+			}
+			if tc.wantErr {
+				require.Contains(t, err.Error(), tc.body)
+			}
+		})
 	}
 }
 

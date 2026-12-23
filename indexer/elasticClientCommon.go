@@ -3,6 +3,7 @@ package indexer
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -100,6 +101,34 @@ func elasticBulkRequestResponseHandler(res *esapi.Response) error {
 	}
 
 	return extractErrorFromBulkBodyResponseBytes(bodyBytes)
+}
+
+// indexResponseError returns an error when Elasticsearch did not store the document. A 400 is about
+// its content, so it is an ErrDocumentsRejected, as in a bulk response.
+func indexResponseError(res *esapi.Response, index string, id string) error {
+	if !res.IsError() {
+		return nil
+	}
+
+	body, readErr := io.ReadAll(res.Body)
+	details := fmt.Sprintf("could not index %s/%s: [%s] %s", index, id, res.Status(), body)
+	if readErr != nil {
+		details += fmt.Sprintf(" (response cut off: %s)", readErr)
+	}
+	if res.StatusCode != http.StatusBadRequest {
+		return errors.New(details)
+	}
+
+	reason := string(body)
+	var item Item
+	if err := json.Unmarshal(body, &item); err == nil && item.Error.Type != "" {
+		reason = item.reason()
+	}
+
+	return &ErrDocumentsRejected{
+		Documents: []RejectedDocument{{Index: index, ID: id, Reason: reason}},
+		Details:   details,
+	}
 }
 
 func extractErrorFromBulkBodyResponseBytes(bodyBytes []byte) error {
