@@ -16,6 +16,7 @@ import (
 	"github.com/klever-io/klever-go/crypto/signing/mldsa44"
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/data/transaction"
+	"github.com/klever-io/klever-go/kapps"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
@@ -70,44 +71,63 @@ func FuzzCheckSignatureEnvelope(f *testing.F) {
 }
 
 // FuzzVerifyPermissionEnvelope builds a permission and an envelope from the fuzzer's bytes, out of a
-// fixed pool of real ed25519 and ML-DSA-44 keys, with valid, corrupted, truncated, mislabelled and
-// unknown-algorithm signatures, and compares the verifier with a reference written from the rules:
+// fixed pool of real ed25519 and ML-DSA-44 keys, with valid, corrupted, resized, mislabelled,
+// unknown-algorithm and other keys' signatures, signers listed twice and stored public keys that are
+// not the signer's, and compares the verifier with a reference written from the rules:
 //   - an envelope is accepted only when every entry is a valid signature of a distinct signer of the
-//     permission, under the algorithm it was registered with, the weights reach the threshold, and
-//     no signer is surplus (the others alone still reach it), with wrapping int64 sums;
+//     permission, under the algorithm it was registered with and by the key its key id names, the
+//     weights reach the threshold, and no signer is surplus (the others alone still reach it), with
+//     wrapping int64 sums. A signer listed twice counts once, with its first weight;
 //   - an accepted envelope reports each entry's signer and weight, in order, and their total;
 //   - the fee charged for the permission (process.PQSignerCount) covers every post-quantum signature
 //     an accepted envelope makes the node verify.
 func FuzzVerifyPermissionEnvelope(f *testing.F) {
 	pool := newFuzzKeyPool(f)
 
-	// threshold, then pairs of (signer key, weight), then one byte per envelope entry
-	f.Add(int64(1), []byte{0, 1}, []byte{0})                                    // one ed25519 signer
-	f.Add(int64(2), []byte{0, 1, 3, 1}, []byte{0, 3})                           // hybrid, threshold 2
-	f.Add(int64(2), []byte{0, 1, 3, 1}, []byte{3})                              // ML-DSA alone, below the threshold
-	f.Add(int64(2), []byte{0, 1, 3, 1, 4, 1}, []byte{0, 3, 4})                  // a surplus signer
-	f.Add(int64(2), []byte{3, 1, 4, 1, 5, 1}, []byte{3, 4})                     // two of three ML-DSA
-	f.Add(int64(1), []byte{3, 1}, []byte{3, 3})                                 // the same signer twice
-	f.Add(int64(1), []byte{3, 1}, []byte{3 + 4*fuzzKeyCount})                   // a corrupted signature
-	f.Add(int64(1), []byte{3, 1}, []byte{3 + 6*fuzzKeyCount})                   // labelled with the other algorithm
-	f.Add(int64(1), []byte{0 | 0x40, 1}, []byte{0})                             // registered under the other algorithm
-	f.Add(int64(1), []byte{3, 1}, []byte{3 + 7*fuzzKeyCount})                   // an algorithm not enabled
-	f.Add(int64(1), []byte{0, 1}, []byte{6})                                    // a key outside the permission
-	f.Add(int64(math.MinInt64), []byte{0 | 0x80, 1, 3 | 0x80, 2}, []byte{0, 3}) // weights that wrap
-	f.Add(int64(0), []byte{0, 0x80, 3, 0x7f}, []byte{0, 3})                     // a zero threshold, a negative weight
+	// threshold, then pairs of (signer key, weight), then one byte per envelope entry, then the position and
+	// the mask of the entries that use them
+	f.Add(int64(1), []byte{0, 1}, []byte{0}, uint16(0), []byte{})                                                  // one ed25519 signer
+	f.Add(int64(2), []byte{0, 1, 3, 1}, []byte{0, 3}, uint16(0), []byte{})                                         // hybrid, threshold 2
+	f.Add(int64(2), []byte{0, 1, 3, 1}, []byte{3}, uint16(0), []byte{})                                            // ML-DSA alone, below the threshold
+	f.Add(int64(2), []byte{0, 1, 3, 1, 4, 1}, []byte{0, 3, 4}, uint16(0), []byte{})                                // a surplus signer
+	f.Add(int64(2), []byte{3, 1, 4, 1, 5, 1}, []byte{3, 4}, uint16(0), []byte{})                                   // two of three ML-DSA
+	f.Add(int64(1), []byte{3, 1}, []byte{3, 3}, uint16(0), []byte{})                                               // the same signer twice
+	f.Add(int64(1), []byte{3, 1}, []byte{3 + 4*fuzzKeyCount}, uint16(0), []byte{})                                 // a corrupted signature
+	f.Add(int64(1), []byte{3, 1}, []byte{3 + 6*fuzzKeyCount}, uint16(0), []byte{})                                 // labelled with the other algorithm
+	f.Add(int64(1), []byte{0 | 0x40, 1}, []byte{0}, uint16(0), []byte{})                                           // registered under the other algorithm
+	f.Add(int64(1), []byte{3, 1}, []byte{3 + 7*fuzzKeyCount}, uint16(0), []byte{})                                 // an algorithm not enabled
+	f.Add(int64(1), []byte{0, 1}, []byte{6}, uint16(0), []byte{})                                                  // a key outside the permission
+	f.Add(int64(math.MinInt64), []byte{0 | 0x80, 1, 3 | 0x80, 2}, []byte{0, 3}, uint16(0), []byte{})               // weights that wrap
+	f.Add(int64(0), []byte{0, 0x80, 3, 0x7f}, []byte{0, 3}, uint16(0), []byte{})                                   // a zero threshold, a negative weight
+	f.Add(int64(1), []byte{3, 1}, []byte{3 + 2*fuzzKeyCount}, uint16(0), []byte{0x01})                             // a masked first byte
+	f.Add(int64(1), []byte{3, 1}, []byte{3 + 2*fuzzKeyCount}, uint16(mldsa44.SignatureSize-1), []byte{0x80, 0xff}) // a mask over both ends
+	f.Add(int64(1), []byte{0, 1}, []byte{0 + 2*fuzzKeyCount}, uint16(32), []byte{0xff, 0xff})                      // a masked ed25519 signature
+	f.Add(int64(1), []byte{3, 1}, []byte{3 + 2*fuzzKeyCount}, uint16(9), []byte{0, 0})                             // a mask that changes nothing
+	f.Add(int64(1), []byte{3, 1}, []byte{3 + 3*fuzzKeyCount}, uint16(0), []byte{})                                 // an empty signature
+	f.Add(int64(1), []byte{3, 1}, []byte{3 + 3*fuzzKeyCount}, uint16(mldsa44.SignatureSize+1), []byte{})           // one byte too long
+	f.Add(int64(1), []byte{0, 1}, []byte{0 + 3*fuzzKeyCount}, uint16(mldsa44.SignatureSize), []byte{})             // ed25519 with ML-DSA's size
+	f.Add(int64(1), []byte{3, 1}, []byte{3 + 1*fuzzKeyCount}, uint16(0), []byte{})                                 // another key's signature
+	f.Add(int64(1), []byte{3 | 0x20, 1}, []byte{3 + 1*fuzzKeyCount}, uint16(0), []byte{})                          // the same, with that key stored for the signer
+	f.Add(int64(1), []byte{3 | 0x20, 1}, []byte{3}, uint16(0), []byte{})                                           // the signer's signature, with another key stored
+	f.Add(int64(3), []byte{0, 1, 0, 2}, []byte{0}, uint16(0), []byte{})                                            // listed twice, enough only if both count
+	f.Add(int64(1), []byte{3, 1, 3, 5}, []byte{3}, uint16(0), []byte{})                                            // listed twice, the first is enough
 
 	keyGen := signing.NewKeyGenerator(ed25519.NewEd25519())
 	singleSigner := &singlesig.Ed25519Signer{}
 
-	f.Fuzz(func(t *testing.T, threshold int64, signerSpec []byte, envelopeSpec []byte) {
-		permission := pool.permission(threshold, signerSpec)
-		envelope, entries := pool.envelope(envelopeSpec)
+	f.Fuzz(func(t *testing.T, threshold int64, signerSpec []byte, envelopeSpec []byte, position uint16, mask []byte) {
+		permission, stored := pool.permission(threshold, signerSpec)
+		envelope, entries := pool.envelope(envelopeSpec, int(position), mask)
+		for i := range entries {
+			entries[i].valid = entries[i].valid && entries[i].key.isStoredIn(stored)
+		}
 
-		signedBy, weight, err := process.VerifyPermissionEnvelope(keyGen, singleSigner, pool.stored, permission, envelope, fuzzTxHash)
+		signedBy, weight, err := process.VerifyPermissionEnvelope(keyGen, singleSigner, stored, permission, envelope, fuzzTxHash)
 		accepted := err == nil && process.CheckPermissionThreshold(permission, weight) == nil
 
 		require.Equal(t, referenceAccepts(permission, entries), accepted,
-			"threshold %d, signers %x, envelope %x: verifier error %v", threshold, signerSpec, envelopeSpec, err)
+			"threshold %d, signers %x, envelope %x, position %d, mask %x: verifier error %v",
+			threshold, signerSpec, envelopeSpec, position, mask, err)
 		if !accepted {
 			return
 		}
@@ -148,17 +168,23 @@ var fuzzTxHash = bytes.Repeat([]byte{0x42}, 32)
 type fuzzKey struct {
 	algorithm transaction.SignatureAlgorithm
 	id        []byte
+	public    []byte // what the account stores for the key; empty for ed25519
 	signature []byte
 }
 
+// isStoredIn tells whether the account's stored public key, if the key needs one, is the key's own
+func (k fuzzKey) isStoredIn(stored storedKeys) bool {
+	return k.algorithm == transaction.SignatureAlgorithm_SigEd25519 ||
+		bytes.Equal(k.public, stored[string(kapps.PermissionKeyStorageKey(k.id))])
+}
+
 type fuzzKeyPool struct {
-	keys   []fuzzKey
-	stored storedKeys
+	keys []fuzzKey
 }
 
 func newFuzzKeyPool(tb testing.TB) *fuzzKeyPool {
 	tb.Helper()
-	pool := &fuzzKeyPool{stored: storedKeys{}}
+	pool := &fuzzKeyPool{}
 	keyGen := signing.NewKeyGenerator(ed25519.NewEd25519())
 	signer := &singlesig.Ed25519Signer{}
 
@@ -179,8 +205,7 @@ func newFuzzKeyPool(tb testing.TB) *fuzzKeyPool {
 		require.NoError(tb, err)
 		signature, err := private.Sign(nil, fuzzTxHash, &mldsa.Options{Context: mldsa44.Context})
 		require.NoError(tb, err)
-		pool.stored.store(id, public)
-		pool.keys = append(pool.keys, fuzzKey{algorithm: transaction.SignatureAlgorithm_SigMLDSA44, id: id, signature: signature})
+		pool.keys = append(pool.keys, fuzzKey{algorithm: transaction.SignatureAlgorithm_SigMLDSA44, id: id, public: public, signature: signature})
 	}
 
 	for seed := byte(1); seed <= 3; seed++ {
@@ -195,20 +220,21 @@ func newFuzzKeyPool(tb testing.TB) *fuzzKeyPool {
 	return pool
 }
 
-// permission lists the pool keys the spec names, each once, with its weight. The last key is never
-// listed. A key byte with bit 0x80 set gets the weight math.MaxInt64 - w, which for a negative w
-// wraps to near math.MinInt64, so sums wrap; one with bit 0x40 set lists the key under the other
-// enabled algorithm than its own.
-func (p *fuzzKeyPool) permission(threshold int64, spec []byte) *state.Permission {
+// permission lists the pool keys the spec names, with their weights, and returns it with the public
+// keys the account stores. The last key is never listed. A key byte with bit 0x80 set gets the
+// weight math.MaxInt64 - w, which for a negative w wraps to near math.MinInt64, so sums wrap; one
+// with bit 0x40 set lists the key under the other enabled algorithm than its own; one with bit 0x20
+// set stores the public key of another ML-DSA-44 key for an ML-DSA-44 signer.
+func (p *fuzzKeyPool) permission(threshold int64, spec []byte) (*state.Permission, storedKeys) {
 	permission := &state.Permission{Threshold: threshold}
-	listed := make(map[int]bool)
-	for i := 0; i+1 < len(spec) && len(permission.Signers) < core.MaxPermissionSigners; i += 2 {
-		index := int(spec[i]&0x3f) % (fuzzKeyCount - 1)
-		if listed[index] {
-			continue
+	stored := storedKeys{}
+	for _, key := range p.keys {
+		if len(key.public) > 0 {
+			stored.store(key.id, key.public)
 		}
-		listed[index] = true
-
+	}
+	for i := 0; i+1 < len(spec) && len(permission.Signers) < core.MaxPermissionSigners; i += 2 {
+		index := int(spec[i]&0x1f) % (fuzzKeyCount - 1)
 		weight := int64(int8(spec[i+1]))
 		if spec[i]&0x80 != 0 {
 			weight = math.MaxInt64 - weight
@@ -218,12 +244,26 @@ func (p *fuzzKeyPool) permission(threshold int64, spec []byte) *state.Permission
 		if spec[i]&0x40 != 0 {
 			algorithm = otherAlgorithm(algorithm)
 		}
+		if spec[i]&0x20 != 0 && len(key.public) > 0 {
+			stored.store(key.id, p.nextKey(index).public)
+		}
 		permission.Signers = append(permission.Signers, &state.Key{
 			Address: key.id, Weight: weight, Algorithm: uint32(algorithm), // #nosec G115 -- small enum
 		})
 	}
 
-	return permission
+	return permission, stored
+}
+
+// nextKey is the pool's next key of the same algorithm as the one at index, around the end
+func (p *fuzzKeyPool) nextKey(index int) fuzzKey {
+	for i := 1; i < len(p.keys); i++ {
+		key := p.keys[(index+i)%len(p.keys)]
+		if key.algorithm == p.keys[index].algorithm {
+			return key
+		}
+	}
+	panic("the pool has one key of that algorithm")
 }
 
 // otherAlgorithm is the enabled algorithm that is not the given one
@@ -252,17 +292,32 @@ type fuzzEntry struct {
 }
 
 // envelope builds one entry for each spec byte: the low part picks the key, the high part what is
-// done to its signature
-func (p *fuzzKeyPool) envelope(spec []byte) ([]*transaction.TxSignature, []fuzzEntry) {
+// done to its signature. position is where the mask is applied, around the signature's end, or the
+// length a signature is cut or padded to.
+func (p *fuzzKeyPool) envelope(spec []byte, position int, mask []byte) ([]*transaction.TxSignature, []fuzzEntry) {
 	envelope := make([]*transaction.TxSignature, 0, len(spec))
 	entries := make([]fuzzEntry, 0, len(spec))
 	for _, b := range spec {
-		key := p.keys[int(b)%fuzzKeyCount]
+		index := int(b) % fuzzKeyCount
+		key := p.keys[index]
 		signature := bytes.Clone(key.signature)
 		entry := &transaction.TxSignature{Algorithm: key.algorithm, KeyId: bytes.Clone(key.id), Signature: signature}
 		info := fuzzEntry{key: key, valid: true, wellFormed: true}
 
 		switch int(b) / fuzzKeyCount % 8 {
+		case 1: // another key's signature, of the same algorithm
+			entry.Signature = bytes.Clone(p.nextKey(index).signature)
+			info.valid = false
+		case 2: // the fuzzer's mask over the signature
+			for i := range mask {
+				signature[(position+i)%len(signature)] ^= mask[i]
+			}
+			info.valid = bytes.Equal(signature, key.signature)
+		case 3: // the fuzzer's length
+			entry.Signature = make([]byte, position)
+			copy(entry.Signature, signature)
+			info.wellFormed = position == len(signature)
+			info.valid = info.wellFormed
 		case 4: // a corrupted signature
 			signature[len(signature)/2] ^= 0x01
 			info.valid = false

@@ -9,7 +9,6 @@ import (
 	"sort"
 	"strings"
 	syncGo "sync"
-	"sync/atomic"
 	"time"
 
 	indexerFactory "github.com/klever-io/klever-go/indexer/factory"
@@ -175,7 +174,6 @@ type ProcessorNode struct {
 
 	// Test components
 	TxSentCounter           uint32
-	CounterHdrRecv          int32
 	NodeAccount             *NodeAccount
 	Node                    *node.Node
 	Ctx                     context.Context
@@ -434,7 +432,6 @@ func (n *ProcessorNode) IsInterfaceNil() bool {
 
 func (n *ProcessorNode) initDataPools() error {
 	n.DataPool = mock.NewPoolsHolderMock()
-	n.addHandlersForCounters()
 
 	cacherCfg := storageUnit.CacheConfig{Capacity: 10000, Type: storageUnit.LRUCache, Shards: 1}
 	whiteListCache, err := storageUnit.NewCache(cacherCfg)
@@ -1600,17 +1597,6 @@ func GetConnectableAddress(mes p2p.Messenger) string {
 		return addr
 	}
 	return ""
-}
-
-func (n *ProcessorNode) addHandlersForCounters() {
-	hdrHandlers := func(header data.HeaderHandler, key []byte) {
-		if err := n.HeaderSigVerifier.VerifySignature(header); err != nil {
-			return
-		}
-		atomic.AddInt32(&n.CounterHdrRecv, 1)
-	}
-
-	n.DataPool.Headers().RegisterHandler(hdrHandlers)
 }
 
 func GenerateNodeKeys(numOfKeys int) ([]*NodeKeyPair, []string, []*NodeKeyPair, []string) {

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	logger "github.com/klever-io/klever-go-logger"
+	"github.com/klever-io/klever-go/core/process"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/integrationTest"
 	"github.com/klever-io/klever-go/integrationTest/processorNode"
@@ -142,7 +143,7 @@ func TestCheckDupTransaction(t *testing.T) {
 	// so we force TX to be added into the block
 	integrationTest.PushToProposerPool[string(tx2Hash)] = tx3 // tx2Hash is been used here, tx3 is valid and might be added to the block
 	slot, nonce, nodes, err = integrationTest.ProposeAndSyncOneBlock(t, nodes, xidProposerBlock, slot, nonce)
-	require.Nil(t, err)
+	require.ErrorIs(t, err, process.ErrTimeIsOut)
 
 	finalNonce := nonce - 1 // Final block nonce produced
 	// block should be reverted as TX is duplicated
