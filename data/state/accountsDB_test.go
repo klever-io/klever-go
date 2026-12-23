@@ -3,7 +3,6 @@ package state_test
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync"
@@ -127,75 +126,6 @@ func TestNewAccountsDB_OkValsShouldWork(t *testing.T) {
 
 	assert.Nil(t, err)
 	assert.False(t, check.IfNil(adb))
-}
-
-func TestNewAccountsDB_SetsNumCheckpoints(t *testing.T) {
-	t.Parallel()
-
-	numCheckpointsKey := []byte("state checkpoint")
-	numCheckpoints := uint32(121)
-	db := mock.NewMemDbMock()
-
-	numCheckpointsVal := make([]byte, 4)
-	binary.BigEndian.PutUint32(numCheckpointsVal, numCheckpoints)
-	_ = db.Put(numCheckpointsKey, numCheckpointsVal)
-
-	adb, _ := state.NewAccountsDB(
-		&mock.TrieStub{
-			GetStorageManagerCalled: func() data.StorageManager {
-				return &mock.StorageManagerStub{
-					DatabaseCalled: func() data.DBWriteCacher {
-						return db
-					},
-				}
-			},
-		},
-		&mock.HasherMock{},
-		&mock.MarshalizerMock{},
-		&mock.AccountsFactoryStub{},
-		core.Normal,
-	)
-
-	assert.Equal(t, numCheckpoints, adb.GetNumCheckpoints())
-}
-
-func TestAccountsDB_SetStateCheckpointSavesNumCheckpoints(t *testing.T) {
-	numCheckpointsKey := []byte("state checkpoint")
-	numCheckpoints := 50
-	db := mock.NewMemDbMock()
-	adb, _ := state.NewAccountsDB(
-		&mock.TrieStub{
-			GetStorageManagerCalled: func() data.StorageManager {
-				return &mock.StorageManagerStub{
-					DatabaseCalled: func() data.DBWriteCacher {
-						return db
-					},
-				}
-			},
-			RecreateCalled: func(root []byte) (data.Trie, error) {
-				return &mock.TrieStub{
-					GetAllLeavesOnChannelCalled: func(_ []byte) (*data.TrieIteratorChannels, error) {
-						return data.NewCompletedTrieIteratorChannels(), nil
-					},
-				}, nil
-			},
-		},
-		&mock.HasherMock{},
-		&mock.MarshalizerMock{},
-		&mock.AccountsFactoryStub{},
-		core.ImportDb,
-	)
-
-	for range numCheckpoints {
-		adb.SetStateCheckpoint([]byte("rootHash"), context.Background())
-	}
-
-	val, err := db.Get(numCheckpointsKey)
-	assert.Nil(t, err)
-
-	numCheckpointsRecovered := binary.BigEndian.Uint32(val)
-	assert.Equal(t, uint32(numCheckpoints), numCheckpointsRecovered)
-	assert.Equal(t, uint32(numCheckpoints), adb.GetNumCheckpoints())
 }
 
 //------- SaveAccount
@@ -1793,10 +1723,9 @@ func TestAccountsDB_SnapshotCheckpointsDataTries(t *testing.T) {
 	adb.SetStateCheckpoint(rootHash, context.Background())
 
 	assert.True(t, checkpointCalls >= 2) // main trie + data trie
-	assert.Equal(t, uint32(1), adb.GetNumCheckpoints())
 }
 
-func TestAccountsDB_TruncatedSnapshotWalkIsNotCountedAsACheckpoint(t *testing.T) {
+func TestAccountsDB_TruncatedCheckpointWalkReleasesPruningBuffering(t *testing.T) {
 	rootHash := []byte("roothash")
 	marshalizer := &mock.MarshalizerMock{}
 
@@ -1804,6 +1733,18 @@ func TestAccountsDB_TruncatedSnapshotWalkIsNotCountedAsACheckpoint(t *testing.T)
 	acc.SetRootHash([]byte("datatrie1"))
 	accBytes, _ := marshalizer.Marshal(acc)
 
+	events := make([]string, 0)
+	storageManager := &mock.StorageManagerStub{
+		EnterPruningBufferingModeCalled: func() {
+			events = append(events, "enter")
+		},
+		ExitPruningBufferingModeCalled: func() {
+			events = append(events, "exit")
+		},
+		SetCheckpointCalled: func(hash []byte) {
+			events = append(events, string(hash))
+		},
+	}
 	ts := &mock.TrieStub{
 		GetAllLeavesOnChannelCalled: func(hash []byte) (*data.TrieIteratorChannels, error) {
 			return data.NewFailedTrieIteratorChannels(
@@ -1812,17 +1753,68 @@ func TestAccountsDB_TruncatedSnapshotWalkIsNotCountedAsACheckpoint(t *testing.T)
 			), nil
 		},
 		GetStorageManagerCalled: func() data.StorageManager {
-			return &mock.StorageManagerStub{
-				SetCheckpointCalled: func(hash []byte) {},
-				DatabaseCalled:      func() data.DBWriteCacher { return mock.NewMemDbMock() },
-			}
+			return storageManager
 		},
 	}
 
 	adb, _ := state.NewAccountsDB(ts, &mock.HasherMock{}, marshalizer, &factory.AccountCreator{}, core.ImportDb)
 	adb.SetStateCheckpoint(rootHash, context.Background())
 
-	assert.Equal(t, uint32(0), adb.GetNumCheckpoints())
+	assert.Equal(t, []string{"enter", "roothash", "datatrie1", "exit"}, events)
+}
+
+func TestAccountsAdapters_CheckpointsLeaveTheMainDatabaseUnchanged(t *testing.T) {
+	t.Parallel()
+
+	adapters := map[string]func(ts data.Trie) (state.AccountsAdapter, error){
+		"user accounts": func(ts data.Trie) (state.AccountsAdapter, error) {
+			return state.NewAccountsDB(ts, &mock.HasherMock{}, &mock.MarshalizerMock{}, &mock.AccountsFactoryStub{}, core.ImportDb)
+		},
+		"validators": func(ts data.Trie) (state.AccountsAdapter, error) {
+			return state.NewPeerAccountsDB(ts, &mock.HasherMock{}, &mock.MarshalizerMock{}, &mock.AccountsFactoryStub{}, core.ImportDb)
+		},
+		"kapps": func(ts data.Trie) (state.AccountsAdapter, error) {
+			return state.NewKAppAccountsDB(ts, &mock.HasherMock{}, &mock.MarshalizerMock{}, &mock.AccountsFactoryStub{}, core.ImportDb)
+		},
+	}
+
+	for name, newAdapter := range adapters {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			storedKey := []byte("state checkpoint")
+			storedValue := []byte{0, 0, 0, 121}
+			db := mock.NewMemDbMock()
+			assert.NoError(t, db.Put(storedKey, storedValue))
+
+			snapshots, checkpoints := 0, 0
+			storageManager := &mock.StorageManagerStub{
+				DatabaseCalled:      func() data.DBWriteCacher { return db },
+				TakeSnapshotCalled:  func(_ []byte) { snapshots++ },
+				SetCheckpointCalled: func(_ []byte) { checkpoints++ },
+			}
+			adb, err := newAdapter(&mock.TrieStub{
+				GetStorageManagerCalled: func() data.StorageManager { return storageManager },
+				GetAllLeavesOnChannelCalled: func(_ []byte) (*data.TrieIteratorChannels, error) {
+					return data.NewCompletedTrieIteratorChannels(), nil
+				},
+			})
+			assert.NoError(t, err)
+
+			adb.SnapshotState([]byte("roothash"), context.Background())
+			adb.SetStateCheckpoint([]byte("roothash"), context.Background())
+
+			assert.Equal(t, 1, snapshots)
+			assert.Equal(t, 1, checkpoints)
+
+			stored := make(map[string][]byte)
+			db.RangeKeys(func(key []byte, value []byte) bool {
+				stored[string(key)] = value
+				return true
+			})
+			assert.Equal(t, map[string][]byte{string(storedKey): storedValue}, stored)
+		})
+	}
 }
 
 //------- RevertToSnapshot
@@ -2425,33 +2417,6 @@ func TestAccountsDB_GetAccount_FactoryError(t *testing.T) {
 
 	_, err := adb.GetAccount(make([]byte, 32))
 	assert.Equal(t, expectedErr, err)
-}
-
-func TestAccountsDB_GetNumAccountsCheckpoints_ShortValue(t *testing.T) {
-	t.Parallel()
-
-	numCheckpointsKey := []byte("state checkpoint")
-	db := mock.NewMemDbMock()
-	// Store only 2 bytes — less than the required 4 for uint32
-	_ = db.Put(numCheckpointsKey, []byte{1, 2})
-
-	adb, _ := state.NewAccountsDB(
-		&mock.TrieStub{
-			GetStorageManagerCalled: func() data.StorageManager {
-				return &mock.StorageManagerStub{
-					DatabaseCalled: func() data.DBWriteCacher {
-						return db
-					},
-				}
-			},
-		},
-		&mock.HasherMock{},
-		&mock.MarshalizerMock{},
-		&mock.AccountsFactoryStub{},
-		core.Normal,
-	)
-
-	assert.Equal(t, uint32(0), adb.GetNumCheckpoints())
 }
 
 func TestAccountsDB_SaveAccount_CodeEntryErrors(t *testing.T) {

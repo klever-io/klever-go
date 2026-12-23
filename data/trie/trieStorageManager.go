@@ -552,11 +552,6 @@ func (tsm *trieStorageManager) IsPruningEnabled() bool {
 	return true
 }
 
-// GetSnapshotDbBatchDelay returns the batch write delay in seconds
-func (tsm *trieStorageManager) GetSnapshotDbBatchDelay() int {
-	return tsm.snapshotDbCfg.BatchDelaySeconds
-}
-
 // Close - closes all underlying components
 func (tsm *trieStorageManager) Close() error {
 	tsm.storageOperationMutex.Lock()

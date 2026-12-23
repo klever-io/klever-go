@@ -184,7 +184,6 @@ type StorageManager interface {
 	IsPruningEnabled() bool
 	EnterPruningBufferingMode()
 	ExitPruningBufferingMode()
-	GetSnapshotDbBatchDelay() int
 	Close() error
 	IsInterfaceNil() bool
 }

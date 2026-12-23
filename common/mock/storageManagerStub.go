@@ -17,7 +17,6 @@ type StorageManagerStub struct {
 	IsPruningEnabledCalled            func() bool
 	EnterPruningBufferingModeCalled   func()
 	ExitPruningBufferingModeCalled    func()
-	GetSnapshotDbBatchDelayCalled     func() int
 	IsInterfaceNilCalled              func() bool
 }
 
@@ -98,14 +97,6 @@ func (sms *StorageManagerStub) ExitPruningBufferingMode() {
 	if sms.ExitPruningBufferingModeCalled != nil {
 		sms.ExitPruningBufferingModeCalled()
 	}
-}
-
-// GetSnapshotDbBatchDelay -
-func (sms *StorageManagerStub) GetSnapshotDbBatchDelay() int {
-	if sms.GetSnapshotDbBatchDelayCalled != nil {
-		return sms.GetSnapshotDbBatchDelayCalled()
-	}
-	return 0
 }
 
 // IsInterfaceNil --

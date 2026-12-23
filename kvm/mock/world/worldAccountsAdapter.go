@@ -75,11 +75,6 @@ func (m *MockAccountsAdapter) RevertToSnapshot(snapshotIndex int) error {
 	return nil
 }
 
-// GetNumCheckpoints -
-func (m *MockAccountsAdapter) GetNumCheckpoints() uint32 {
-	return uint32(len(m.Snapshots)) // #nosec G115
-}
-
 // GetCode -
 func (m *MockAccountsAdapter) GetCode(codeHash []byte) []byte {
 	return m.World.AccountsCacher.GetCode(codeHash)

@@ -3,7 +3,6 @@ package state
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -19,8 +18,6 @@ import (
 	"github.com/klever-io/klever-go/tools/check"
 	"github.com/klever-io/klever-go/tools/marshal"
 )
-
-var numAccountsCheckpointsKey = []byte("state checkpoint")
 
 type loadingMeasurements struct {
 	sync.Mutex
@@ -76,8 +73,6 @@ type AccountsDB struct {
 	// numProofWalks counts the historical-root proofs in flight (maxHistoricalProofWalks).
 	numProofWalks        atomic.Int32
 	processingMode       core.NodeProcessingMode
-	numCheckpoints       uint32
-	mutCheckpoints       sync.Mutex
 	loadCodeMeasurements *loadingMeasurements
 }
 
@@ -104,7 +99,6 @@ func NewAccountsDB(
 		return nil, common.ErrNilAccountFactory
 	}
 
-	numCheckpoints := getNumAccountsCheckpoints(trie.GetStorageManager())
 	return &AccountsDB{
 		mainTrie:               trie,
 		hasher:                 hasher,
@@ -114,26 +108,11 @@ func NewAccountsDB(
 		mutOp:                  sync.RWMutex{},
 		dataTries:              NewDataTriesHolder(),
 		obsoleteDataTrieHashes: make(map[string][][]byte),
-		numCheckpoints:         numCheckpoints,
 		loadCodeMeasurements: &loadingMeasurements{
 			identifier: "load code",
 		},
 		processingMode: processingMode,
 	}, nil
-}
-
-func getNumAccountsCheckpoints(trieStorageManager data.StorageManager) uint32 {
-	val, err := trieStorageManager.Database().Get(numAccountsCheckpointsKey)
-	if err != nil {
-		return 0
-	}
-
-	bytesForUint32 := 4
-	if len(val) < bytesForUint32 {
-		return 0
-	}
-
-	return binary.BigEndian.Uint32(val)
 }
 
 // ImportAccount saves the account in the trie. It does not modify
@@ -1020,13 +999,8 @@ func (adb *AccountsDB) SnapshotState(rootHash []byte, ctx context.Context) {
 	stats := newSnapshotStatistics(1)
 	go func() {
 		trieStorageManager.TakeSnapshot(rootHash)
-		errSnapshot := adb.snapshotUserAccountDataTrie(rootHash, ctx)
+		adb.snapshotUserAccountDataTrie(rootHash, ctx)
 		trieStorageManager.ExitPruningBufferingMode()
-
-		// Recording a checkpoint that was never completed would overstate the persisted count.
-		if errSnapshot == nil {
-			adb.increaseNumCheckpoints(trieStorageManager)
-		}
 
 		stats.SnapshotFinished()
 	}()
@@ -1036,14 +1010,13 @@ func (adb *AccountsDB) SnapshotState(rootHash []byte, ctx context.Context) {
 	}
 }
 
-// snapshotUserAccountDataTrie checkpoints the data trie of every user account. It reports a truncated
-// walk so the caller does not record the snapshot as a completed checkpoint. A shutdown is not a
-// fault, so ErrContextClosing is not reported as one.
-func (adb *AccountsDB) snapshotUserAccountDataTrie(rootHash []byte, ctx context.Context) error {
+// snapshotUserAccountDataTrie checkpoints the data trie of every user account. A truncated walk is
+// logged as an error. A shutdown is not a fault, so ErrContextClosing is not reported as one.
+func (adb *AccountsDB) snapshotUserAccountDataTrie(rootHash []byte, ctx context.Context) {
 	leavesChannels, err := adb.mainTrie.GetAllLeavesOnChannel(rootHash, ctx)
 	if err != nil {
 		log.Error("incomplete snapshot as getAllLeaves error", "error", err)
-		return err
+		return
 	}
 
 	err = leavesChannels.ForEach(func(leaf data.KeyValueHolder) error {
@@ -1060,17 +1033,15 @@ func (adb *AccountsDB) snapshotUserAccountDataTrie(rootHash []byte, ctx context.
 		return nil
 	})
 	if err == nil {
-		return nil
+		return
 	}
 
 	if errors.Is(err, data.ErrContextClosing) {
 		log.Debug("snapshot of user account data tries stopped early", "error", err)
-		return nil
+		return
 	}
 
 	log.Error("incomplete snapshot as trie iteration failed", "error", err)
-
-	return err
 }
 
 // SetStateCheckpoint sets a checkpoint for the state trie
@@ -1085,35 +1056,14 @@ func (adb *AccountsDB) SetStateCheckpoint(rootHash []byte, ctx context.Context) 
 	stats := newSnapshotStatistics(1)
 	go func() {
 		trieStorageManager.SetCheckpoint(rootHash)
-		errCheckpoint := adb.snapshotUserAccountDataTrie(rootHash, ctx)
+		adb.snapshotUserAccountDataTrie(rootHash, ctx)
 		trieStorageManager.ExitPruningBufferingMode()
-
-		// Recording a checkpoint that was never completed would overstate the persisted count.
-		if errCheckpoint == nil {
-			adb.increaseNumCheckpoints(trieStorageManager)
-		}
 
 		stats.SnapshotFinished()
 	}()
 
 	if adb.processingMode == core.ImportDb {
 		stats.WaitForSnapshotsToFinish()
-	}
-}
-
-func (adb *AccountsDB) increaseNumCheckpoints(trieStorageManager data.StorageManager) {
-	time.Sleep(time.Duration(trieStorageManager.GetSnapshotDbBatchDelay()) * time.Second)
-
-	adb.mutCheckpoints.Lock()
-	defer adb.mutCheckpoints.Unlock()
-
-	numCheckpoints := atomic.AddUint32(&adb.numCheckpoints, 1)
-	numCheckpointsVal := make([]byte, 4)
-	binary.BigEndian.PutUint32(numCheckpointsVal, numCheckpoints)
-
-	err := trieStorageManager.Database().Put(numAccountsCheckpointsKey, numCheckpointsVal)
-	if err != nil {
-		log.Warn("could not add num checkpoints to database", "error", err)
 	}
 }
 
@@ -1128,11 +1078,6 @@ func (adb *AccountsDB) GetAllLeaves(rootHash []byte, ctx context.Context) (*data
 	defer adb.mutOp.Unlock()
 
 	return adb.mainTrie.GetAllLeavesOnChannel(rootHash, ctx)
-}
-
-// GetNumCheckpoints returns the total number of state checkpoints
-func (adb *AccountsDB) GetNumCheckpoints() uint32 {
-	return atomic.LoadUint32(&adb.numCheckpoints)
 }
 
 // GetCode returns the code for the given account
