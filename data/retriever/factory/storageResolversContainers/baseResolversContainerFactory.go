@@ -54,10 +54,11 @@ func (brcf *baseResolversContainerFactory) checkParams() error {
 func (brcf *baseResolversContainerFactory) generateTxResolvers(
 	topic string,
 	unit retriever.UnitType,
+	explainer storageResolvers.MissingDataExplainer,
 ) error {
 
 	identifierTx := topic
-	resolver, err := brcf.createTxResolver(identifierTx, unit)
+	resolver, err := brcf.createTxResolver(identifierTx, unit, explainer)
 	if err != nil {
 		return err
 	}
@@ -68,6 +69,7 @@ func (brcf *baseResolversContainerFactory) generateTxResolvers(
 func (brcf *baseResolversContainerFactory) createTxResolver(
 	responseTopic string,
 	unit retriever.UnitType,
+	explainer storageResolvers.MissingDataExplainer,
 ) (retriever.Resolver, error) {
 
 	txStorer := brcf.store.GetStorer(unit)
@@ -81,6 +83,7 @@ func (brcf *baseResolversContainerFactory) createTxResolver(
 		ManualEpochStartNotifier: brcf.manualEpochStartNotifier,
 		ChanGracefullyClose:      brcf.chanGracefullyClose,
 		DelayBeforeGracefulClose: defaultBeforeGracefulClose,
+		MissingDataExplainer:     explainer,
 	}
 	resolver, err := storageResolvers.NewSliceResolver(arg)
 	if err != nil {

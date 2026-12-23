@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -33,6 +34,7 @@ import (
 	"github.com/klever-io/klever-go/core/process/headerCheck"
 	"github.com/klever-io/klever-go/core/process/interceptors"
 	"github.com/klever-io/klever-go/core/process/rating"
+	processSync "github.com/klever-io/klever-go/core/process/sync"
 	"github.com/klever-io/klever-go/core/process/transactionLog"
 	"github.com/klever-io/klever-go/core/redundancy"
 	"github.com/klever-io/klever-go/core/statistics"
@@ -1039,6 +1041,7 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		// KLC-3001: stop the warm-up worker before the stores and tries it reads are closed. A nil
 		// warmer (warm-up off) is a nil closer, which closeAllComponents skips.
 		processComponents.CompiledCodeWarmer,
+		importSyncCloser(currentNode, esIndexer, importDBConfigs.IsImportDBMode),
 	}
 
 	log.Trace("creating klever node facade")
@@ -1094,15 +1097,19 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		log.Info("terminating at internal stop signal", "reason", sig.Reason, "description", sig.Description)
 	}
 
-	chanCloseComponents := make(chan struct{})
+	// before the databases close: the KLV and KFI documents are read from them
+	errFinish := finishImport(log, currentNode, esIndexer, importDBConfigs.IsImportDBMode, sig, sigs)
+
+	chanCloseComponents := make(chan error, 1)
 	go func() {
-		closeAllComponents(log, healthService, dataComponents, triesComponents, networkComponents, backgroundClosers, chanCloseComponents)
+		chanCloseComponents <- closeAllComponents(log, healthService, dataComponents, triesComponents, networkComponents, backgroundClosers)
 	}()
 
 	_ = tracing.Shutdown() // errors logged internally
 
+	var errClose error
 	select {
-	case <-chanCloseComponents:
+	case errClose = <-chanCloseComponents:
 	case <-time.After(maxTimeToClose):
 		log.Warn("force closing the node", "error", "closeAllComponents did not finished on time")
 	}
@@ -1113,7 +1120,89 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		log.LogIfError(err)
 	}
 
-	return errorForStopReason(sig)
+	return errors.Join(errorForStopReason(sig), errFinish, errClose)
+}
+
+type closerFunc func() error
+
+// Close calls the function
+func (cf closerFunc) Close() error {
+	return cf()
+}
+
+type syncStopper interface {
+	StopSyncing(ctx context.Context) error
+}
+
+// importSyncCloser returns a closer that waits for the block an import is working on. An import
+// commits blocks without a pause, so one is nearly always under way. If the wait is not enough the
+// block is most likely waiting for room in the queue of the indexer, for example because
+// Elasticsearch does not answer, so the indexer is closed to let it finish. Outside import mode it
+// returns nil, which closeAllComponents skips.
+func importSyncCloser(stopper syncStopper, indexer io.Closer, isInImportMode bool) io.Closer {
+	if !isInImportMode {
+		return nil
+	}
+
+	return closerFunc(func() error {
+		err := stopSyncing(stopper, maxTimeToStopSyncing)
+		if err == nil {
+			return nil
+		}
+
+		return errors.Join(indexer.Close(), stopSyncing(stopper, maxTimeToStopSyncing/2))
+	})
+}
+
+func stopSyncing(stopper syncStopper, maxWait time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), maxWait)
+	defer cancel()
+
+	return stopper.StopSyncing(ctx)
+}
+
+type indexerFlusher interface {
+	Flush(ctx context.Context) error
+}
+
+// finishImport stops the sync loop of an import that ended by itself, then waits until what it
+// replayed is indexed. The loop has to end first, or it could still hand blocks to the indexer. It
+// returns an error when that takes longer than maxTimeToFinishImport or a signal ends the wait, since
+// the index then may lack the last blocks. A node stopped by a signal is not made to wait: what runs
+// it may kill it before its databases are closed.
+func finishImport(
+	log logger.Logger,
+	stopper syncStopper,
+	indexer indexerFlusher,
+	isInImportMode bool,
+	sig endProcess.ArgEndProcess,
+	sigs <-chan os.Signal,
+) error {
+	stoppedByItself := sig.Reason != ""
+	if !isInImportMode || !stoppedByItself {
+		return nil
+	}
+
+	log.Info("waiting for the import and the indexer to finish")
+	ctx, cancel := context.WithTimeout(context.Background(), maxTimeToFinishImport)
+	defer cancel()
+	go func() {
+		select {
+		case <-sigs:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	err := stopper.StopSyncing(ctx)
+	if err == nil {
+		err = indexer.Flush(ctx)
+	}
+	if err != nil {
+		return fmt.Errorf("the index lacks the last blocks of the import: %w", err)
+	}
+
+	return nil
 }
 
 // errorForStopReason turns a failed import into an error, so the node exits with a non-zero code
@@ -1301,6 +1390,25 @@ func parseEpochStartCheckpoint(value string, hashSize int) (*config.EpochStartCh
 	}, nil
 }
 
+// closeBackground closes the background goroutines. It returns an error if an import was still
+// working on a block afterwards.
+func closeBackground(log logger.Logger, closers []io.Closer) error {
+	var errStillSyncing error
+	for _, c := range closers {
+		if c == nil {
+			continue
+		}
+
+		err := c.Close()
+		log.LogIfError(err)
+		if errors.Is(err, processSync.ErrSyncNotStopped) {
+			errStillSyncing = err
+		}
+	}
+
+	return errStillSyncing
+}
+
 func closeAllComponents(
 	log logger.Logger,
 	healthService io.Closer,
@@ -1308,20 +1416,19 @@ func closeAllComponents(
 	triesComponents *factory.TriesComponents,
 	networkComponents *factory.NetworkComponents,
 	backgroundClosers []io.Closer,
-	chanCloseComponents chan struct{},
-) {
+) error {
 	// Drain background goroutines first so their handlers cannot fire
 	// against components being torn down below.
 	log.Debug("closing background goroutines...")
-	for _, c := range backgroundClosers {
-		if c == nil {
-			continue
-		}
-		log.LogIfError(c.Close())
+	err := closeBackground(log, backgroundClosers)
+	if err != nil {
+		// Closing the databases under a block that is being written can leave a state that the
+		// stored blocks do not match. Leaving them open is the same as the process being killed.
+		return fmt.Errorf("the databases were not closed: %w", err)
 	}
 
 	log.Debug("closing health service...")
-	err := healthService.Close()
+	err = healthService.Close()
 	log.LogIfError(err)
 
 	log.Debug("closing all store units....")
@@ -1338,7 +1445,7 @@ func closeAllComponents(
 	err = networkComponents.NetMessenger.Close()
 	log.LogIfError(err)
 
-	chanCloseComponents <- struct{}{}
+	return nil
 }
 
 func createWhiteListerVerifiedTxs(generalConfig *config.Config) (process.WhiteListHandler, error) {

@@ -131,7 +131,11 @@ type baseBootstrap struct {
 	// spawnRequest starts a header burst; nil runs it in a new goroutine.
 	spawnRequest func(func())
 	cancelFunc   func()
-	hasStarted   bool
+	// stopping is closed once the sync loop was told to stop, and nil before it starts
+	stopping <-chan struct{}
+	// syncStopped is closed once the sync loop has ended
+	syncStopped chan struct{}
+	hasStarted  bool
 
 	// For Backtest Purpose
 	chanStopNodeProcess chan endProcess.ArgEndProcess
@@ -281,6 +285,8 @@ func (boot *baseBootstrap) waitForHeaderNonce() error {
 	select {
 	case <-boot.chRcvHdrNonce:
 		return nil
+	case <-boot.stopping:
+		return ErrSyncStopping
 	case <-time.After(boot.waitTime):
 		return process.ErrTimeIsOut
 	}
@@ -291,6 +297,8 @@ func (boot *baseBootstrap) waitForHeaderHash() error {
 	select {
 	case <-boot.chRcvHdrHash:
 		return nil
+	case <-boot.stopping:
+		return ErrSyncStopping
 	case <-time.After(boot.waitTime):
 		return process.ErrTimeIsOut
 	}
@@ -609,46 +617,91 @@ func (boot *baseBootstrap) ReachedSyncUntil(header data.HeaderHandler) bool {
 
 // syncBlocks method calls repeatedly synchronization method SyncBlock
 func (boot *baseBootstrap) syncBlocks(ctx context.Context) {
-	for {
-		select {
-		case <-ctx.Done():
-			log.Debug("bootstrap's go routine is stopping...")
-			if boot.epochToEndFinished {
-				boot.chanStopNodeProcess <- endProcess.ArgEndProcess{
-					Reason:      "EndSyncUntil",
-					Description: fmt.Sprintf("Node reached the passed epoch %d", boot.syncUntil),
-				}
-			}
-			return
-		case <-time.After(sleepTime):
-		}
+	pause := sleepTime
+	for waitBeforeSync(ctx, pause) {
+		pause = boot.syncOnce()
+	}
 
-		if boot.epochToEndFinished {
-			log.Warn("finish sync", "epoch", boot.syncUntil)
-			if err := boot.Close(); err != nil {
-				log.Debug("Close", "error", err.Error())
-			}
-		}
-
-		// check connection
-		if !boot.networkWatcher.IsConnectedToTheNetwork() {
-			continue
-		}
-
-		if boot.slotManager.BeforeGenesis() {
-			// don't need to sync now
-			continue
-		}
-		err := boot.syncStarter.SyncBlock()
-		if err != nil {
-			log.Debug("SyncBlock", "error", err.Error())
+	log.Debug("bootstrap's go routine is stopping...")
+	if boot.syncStopped != nil {
+		close(boot.syncStopped)
+	}
+	if boot.epochToEndFinished {
+		boot.chanStopNodeProcess <- endProcess.ArgEndProcess{
+			Reason:      "EndSyncUntil",
+			Description: fmt.Sprintf("Node reached the passed epoch %d", boot.syncUntil),
 		}
 	}
+}
+
+// waitBeforeSync waits for the pause and returns false once ctx is done. With no pause it still
+// checks ctx, so a stop is noticed before the next block is started.
+func waitBeforeSync(ctx context.Context, pause time.Duration) bool {
+	if pause <= 0 {
+		return ctx.Err() == nil
+	}
+
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(pause):
+		return true
+	}
+}
+
+// syncOnce runs one iteration of syncBlocks and returns the pause to make before the next one.
+// The pause keeps the loop from spinning when there is nothing to sync, and spaces the retries.
+// An import that has just committed a block has the next one in its local storage, so it goes
+// on at once: over a whole chain these pauses add up to days.
+func (boot *baseBootstrap) syncOnce() time.Duration {
+	if boot.epochToEndFinished {
+		log.Warn("finish sync", "epoch", boot.syncUntil)
+		if err := boot.Close(); err != nil {
+			log.Debug("Close", "error", err.Error())
+		}
+	}
+
+	// check connection
+	if !boot.networkWatcher.IsConnectedToTheNetwork() {
+		return sleepTime
+	}
+
+	if boot.slotManager.BeforeGenesis() {
+		// don't need to sync now
+		return sleepTime
+	}
+
+	nonceBefore := boot.importedNonce()
+	err := boot.syncStarter.SyncBlock()
+	if err != nil {
+		log.Debug("SyncBlock", "error", err.Error())
+		return sleepTime
+	}
+	if boot.importedNonce() > nonceBefore {
+		return 0
+	}
+
+	return sleepTime
+}
+
+// importedNonce returns the nonce of the last committed block during an import, and always 0
+// outside import mode.
+func (boot *baseBootstrap) importedNonce() uint64 {
+	if !boot.isInImportMode {
+		return 0
+	}
+
+	_, nonce := boot.committedTip()
+	return nonce
 }
 
 // doJobOnSyncBlockFail handles a failed sync attempt; slotIndex is the chronology slot the
 // failed ProcessBlock or CommitBlock ran against.
 func (boot *baseBootstrap) doJobOnSyncBlockFail(headerHandler data.HeaderHandler, err error, slotIndex int64) {
+	if boot.isNotCountedAsFailure(headerHandler, err) {
+		return
+	}
+
 	// The header is only early against the local chronology, so rolling back here would
 	// revert an honest block whenever the chronology steps back a slot (KLR-39), and it
 	// is not counted as a sync failure either. It stays queued however far ahead it is:
@@ -695,6 +748,29 @@ func (boot *baseBootstrap) doJobOnSyncBlockFail(headerHandler data.HeaderHandler
 			boot.removeHeadersHigherThanNonceFromPool(boot.getNonceForCurrentBlock())
 		}
 	}
+}
+
+// isNotCountedAsFailure returns true if a failed attempt says nothing against the committed blocks
+func (boot *baseBootstrap) isNotCountedAsFailure(headerHandler data.HeaderHandler, err error) bool {
+	return boot.isStopping() || boot.isImportWaitingForData(headerHandler, err)
+}
+
+// isStopping returns true once the sync loop was told to stop. An attempt that fails from then on
+// may have failed because of it, and a block rolled back now would not be committed again.
+func (boot *baseBootstrap) isStopping() bool {
+	select {
+	case <-boot.stopping:
+		return true
+	default:
+		return false
+	}
+}
+
+// isImportWaitingForData returns true if an import could not get the next header or its transactions.
+// The source it replays has one chain, so the committed blocks are not the reason and rolling them
+// back would not help. It happens at the end of every import, where it would remove the last block.
+func (boot *baseBootstrap) isImportWaitingForData(headerHandler data.HeaderHandler, err error) bool {
+	return boot.isInImportMode && (check.IfNil(headerHandler) || errors.Is(err, process.ErrTimeIsOut))
 }
 
 func rollBackErrorLogLevel(err error) logger.LogLevel {
@@ -748,6 +824,11 @@ func (boot *baseBootstrap) incrementSyncedWithErrorsForNonce(nonce uint64) uint3
 // handleDetectedFork resolves a detected fork; it returns false when the sync attempt ends here.
 func (boot *baseBootstrap) handleDetectedFork() (bool, error) {
 	if !boot.forkInfo.IsDetected {
+		return true, nil
+	}
+	// The fork detector forces this when no block was committed for some slots. An import commits
+	// blocks from long ago, so that is so whenever it waits for data, as at the end of its source.
+	if boot.isInImportMode && boot.isForcedRollBackOneBlock() {
 		return true, nil
 	}
 
@@ -1220,6 +1301,28 @@ func (boot *baseBootstrap) Close() error {
 	}
 
 	return nil
+}
+
+// StopSyncing stops the sync loop and waits until it has finished the block it is working on, so
+// that no block is written after it returned nil. It returns ErrSyncNotStopped if ctx ends first.
+// The databases may only be closed after the loop ended: a block committed while they close is in the
+// state but not in the block storage, and a node may be unable to start from such a database.
+func (boot *baseBootstrap) StopSyncing(ctx context.Context) error {
+	if boot.syncStopped == nil {
+		return nil
+	}
+
+	err := boot.Close()
+	if err != nil {
+		return err
+	}
+
+	select {
+	case <-boot.syncStopped:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("%w: %w", ErrSyncNotStopped, ctx.Err())
+	}
 }
 
 // IsInterfaceNil returns true if there is no value under the interface

@@ -81,3 +81,6 @@ var ErrInvalidDataMapLen = errors.New("invalid indexer data len")
 
 // ErrCannotParseKDA -
 var ErrCannotParseKDA = errors.New("cannot parse kda")
+
+// ErrNotFlushed signals that the indexer still had something to save when it was no longer waited for
+var ErrNotFlushed = errors.New("not everything was indexed")

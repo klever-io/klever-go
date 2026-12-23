@@ -12,6 +12,8 @@ import (
 	"github.com/klever-io/klever-go/crypto/hashing"
 	"github.com/klever-io/klever-go/data"
 	"github.com/klever-io/klever-go/sharding"
+	"github.com/klever-io/klever-go/storage"
+	"github.com/klever-io/klever-go/storage/lrucache"
 	"github.com/klever-io/klever-go/tools"
 	bitmaputil "github.com/klever-io/klever-go/tools/bitmap"
 	"github.com/klever-io/klever-go/tools/check"
@@ -21,6 +23,10 @@ import (
 var _ process.InterceptedHeaderSigVerifier = (*HeaderSigVerifier)(nil)
 
 var log = logger.GetOrCreate("process/headerCheck")
+
+// maxLeaderKeysCached bounds the decoded leader keys kept in memory. It is well over the number of
+// validators that can lead in an epoch.
+const maxLeaderKeysCached = 1000
 
 // ArgsHeaderSigVerifier is used to store all components that are needed to create a new HeaderSigVerifier
 type ArgsHeaderSigVerifier struct {
@@ -42,6 +48,7 @@ type HeaderSigVerifier struct {
 	singleSigVerifier       crypto.SingleSigner
 	keyGen                  crypto.KeyGenerator
 	fallbackHeaderValidator process.FallbackHeaderValidator
+	leaderKeys              storage.Cacher
 }
 
 // NewHeaderSigVerifier will create a new instance of HeaderSigVerifier
@@ -51,7 +58,13 @@ func NewHeaderSigVerifier(arguments *ArgsHeaderSigVerifier) (*HeaderSigVerifier,
 		return nil, err
 	}
 
+	leaderKeys, err := lrucache.NewCache(maxLeaderKeysCached)
+	if err != nil {
+		return nil, err
+	}
+
 	return &HeaderSigVerifier{
+		leaderKeys:              leaderKeys,
 		marshalizer:             arguments.Marshalizer,
 		hasher:                  arguments.Hasher,
 		nodesCoordinator:        arguments.NodesCoordinator,
@@ -299,8 +312,28 @@ func (hsv *HeaderSigVerifier) getLeader(header data.HeaderHandler) (crypto.Publi
 		return nil, err
 	}
 
-	leaderPubKeyValidator := headerConsensusGroup[0]
-	return hsv.keyGen.PublicKeyFromByteArray(leaderPubKeyValidator.PubKey())
+	return hsv.leaderPublicKey(headerConsensusGroup[0].PubKey())
+}
+
+// leaderPublicKey decodes the key of a leader, or returns it from the cache: decoding a BLS key is
+// slow, and the same few validators lead one block after the other. A decoded key is only read, so
+// it can be shared.
+func (hsv *HeaderSigVerifier) leaderPublicKey(keyBytes []byte) (crypto.PublicKey, error) {
+	cached, ok := hsv.leaderKeys.Get(keyBytes)
+	if ok {
+		publicKey, isPublicKey := cached.(crypto.PublicKey)
+		if isPublicKey {
+			return publicKey, nil
+		}
+	}
+
+	publicKey, err := hsv.keyGen.PublicKeyFromByteArray(keyBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	hsv.leaderKeys.Put(keyBytes, publicKey, len(keyBytes))
+	return publicKey, nil
 }
 
 // logIfEpochConfigMissing logs when a header is rejected because the epoch's

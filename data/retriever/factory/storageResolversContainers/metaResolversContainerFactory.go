@@ -41,7 +41,7 @@ func NewMetaResolversContainerFactory(
 
 // Create returns an interceptor container that will hold all interceptors in the system
 func (mrcf *metaResolversContainerFactory) Create() (retriever.ResolversContainer, error) {
-	err := mrcf.generateChainHeaderResolvers()
+	headerResolver, err := mrcf.generateChainHeaderResolvers()
 	if err != nil {
 		return nil, err
 	}
@@ -49,6 +49,7 @@ func (mrcf *metaResolversContainerFactory) Create() (retriever.ResolversContaine
 	err = mrcf.generateTxResolvers(
 		common.TransactionTopic,
 		retriever.TransactionUnit,
+		headerResolver,
 	)
 	if err != nil {
 		return nil, err
@@ -64,17 +65,22 @@ func (mrcf *metaResolversContainerFactory) Create() (retriever.ResolversContaine
 
 //------- Meta header resolvers
 
-func (mrcf *metaResolversContainerFactory) generateChainHeaderResolvers() error {
+type chainHeaderResolver interface {
+	retriever.Resolver
+	storageResolvers.MissingDataExplainer
+}
+
+func (mrcf *metaResolversContainerFactory) generateChainHeaderResolvers() (chainHeaderResolver, error) {
 	identifierHeader := common.BlocksTopic
 	resolver, err := mrcf.createChainHeaderResolver()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	return mrcf.container.Add(identifierHeader, resolver)
+	return resolver, mrcf.container.Add(identifierHeader, resolver)
 }
 
-func (mrcf *metaResolversContainerFactory) createChainHeaderResolver() (retriever.Resolver, error) {
+func (mrcf *metaResolversContainerFactory) createChainHeaderResolver() (chainHeaderResolver, error) {
 	hdrStorer := mrcf.store.GetStorer(retriever.BlockUnit)
 
 	hdrNonceStore := mrcf.store.GetStorer(retriever.HdrNonceHashDataUnit)
@@ -85,6 +91,8 @@ func (mrcf *metaResolversContainerFactory) createChainHeaderResolver() (retrieve
 		HdrStorage:               hdrStorer,
 		DataPacker:               mrcf.dataPacker,
 		HeadersNoncesStorage:     hdrNonceStore,
+		TxStorage:                mrcf.store.GetStorer(retriever.TransactionUnit),
+		Marshalizer:              mrcf.marshalizer,
 		ManualEpochStartNotifier: mrcf.manualEpochStartNotifier,
 		ChanGracefullyClose:      mrcf.chanGracefullyClose,
 		DelayBeforeGracefulClose: defaultBeforeGracefulClose,

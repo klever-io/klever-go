@@ -39,6 +39,7 @@ type dataDispatcher struct {
 	stalled       atomic.Bool
 	chanWorkItems chan workItems.WorkItemHandler
 	statusHandler core.AppStatusHandler
+	ctx           context.Context
 	cancelFunc    func()
 }
 
@@ -51,11 +52,14 @@ func NewDataDispatcher(cacheSize int, statusHandler core.AppStatusHandler) (*dat
 		return nil, common.ErrNilStatusHandler
 	}
 
+	ctx, cancelFunc := context.WithCancel(context.Background())
 	dd := &dataDispatcher{
 		retryInterval: durationBetweenErrorRetry,
 		metricsPeriod: metricsPeriod,
 		chanWorkItems: make(chan workItems.WorkItemHandler, cacheSize),
 		statusHandler: statusHandler,
+		ctx:           ctx,
+		cancelFunc:    cancelFunc,
 	}
 
 	return dd, nil
@@ -63,11 +67,8 @@ func NewDataDispatcher(cacheSize int, statusHandler core.AppStatusHandler) (*dat
 
 // StartIndexData will start index data in database
 func (d *dataDispatcher) StartIndexData() {
-	var ctx context.Context
-	ctx, d.cancelFunc = context.WithCancel(context.Background())
-
-	go d.startWorker(ctx)
-	go d.exportMetrics(ctx)
+	go d.startWorker(d.ctx)
+	go d.exportMetrics(d.ctx)
 }
 
 // exportMetrics exports the metrics periodically, not on each change: the node's status handler
@@ -105,23 +106,24 @@ func (d *dataDispatcher) startWorker(ctx context.Context) {
 	}
 }
 
-// Close will close the endless running go routine
+// Close stops the worker. Items not saved yet are lost, and Add no longer waits for room in the queue.
 func (d *dataDispatcher) Close() error {
-	if d.cancelFunc != nil {
-		d.cancelFunc()
-	}
+	d.cancelFunc()
 
 	return nil
 }
 
-// Add will add a new item in queue
+// Add will add a new item in queue. It waits while the queue is full, until the dispatcher is closed.
 func (d *dataDispatcher) Add(item workItems.WorkItemHandler) {
 	if check.IfNil(item) {
 		log.Warn("dataDispatcher.Add nil item: will do nothing")
 		return
 	}
 
-	d.chanWorkItems <- item
+	select {
+	case d.chanWorkItems <- item:
+	case <-d.ctx.Done():
+	}
 }
 
 func (d *dataDispatcher) doWork(wi workItems.WorkItemHandler) {

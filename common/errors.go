@@ -283,6 +283,9 @@ var ErrSuffixNotPresentOrInIncorrectPosition = errors.New("suffix is not present
 // ErrNilCurrBlockTxs signals that nil current blocks txs holder was provided
 var ErrNilCurrBlockTxs = errors.New("nil current block txs holder")
 
+// ErrNilMissingDataExplainer signals that a nil missing data explainer has been provided
+var ErrNilMissingDataExplainer = errors.New("nil missing data explainer")
+
 // ErrNilManualEpochStartNotifier signals that a nil manual epoch start notifier has been provided
 var ErrNilManualEpochStartNotifier = errors.New("nil manual epoch start notifier")
 

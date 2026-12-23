@@ -34,6 +34,8 @@ func createMockHeaderResolverArg() ArgHeaderResolver {
 		},
 		HdrStorage:               mock.NewStorerMock("Hdr", 0),
 		HeadersNoncesStorage:     mock.NewStorerMock("HeadersNonces", 0),
+		TxStorage:                mock.NewStorerMock("Txs", 0),
+		Marshalizer:              marshalizer,
 		ManualEpochStartNotifier: &mock.ManualEpochStartNotifierStub{},
 		ChanGracefullyClose:      make(chan endProcess.ArgEndProcess),
 		DataPacker:               dataPacker,
@@ -82,6 +84,28 @@ func TestNewHeaderResolver_NilNonceConverterShouldErr(t *testing.T) {
 
 	assert.True(t, check.IfNil(hdRes))
 	assert.Equal(t, common.ErrNilUint64ByteSliceConverter, err)
+}
+
+func TestNewHeaderResolver_NilTxStorageShouldErr(t *testing.T) {
+	t.Parallel()
+
+	arg := createMockHeaderResolverArg()
+	arg.TxStorage = nil
+	hdRes, err := NewHeaderResolver(arg)
+
+	assert.True(t, check.IfNil(hdRes))
+	assert.Equal(t, common.ErrNilTxStorage, err)
+}
+
+func TestNewHeaderResolver_NilMarshalizerShouldErr(t *testing.T) {
+	t.Parallel()
+
+	arg := createMockHeaderResolverArg()
+	arg.Marshalizer = nil
+	hdRes, err := NewHeaderResolver(arg)
+
+	assert.True(t, check.IfNil(hdRes))
+	assert.Equal(t, common.ErrNilMarshalizer, err)
 }
 
 func TestNewHeaderResolver_NilManualEpochStartNotifierShouldErr(t *testing.T) {
@@ -261,6 +285,9 @@ func TestHeaderResolver_RequestDataFromNonceNotFoundShouldErr(t *testing.T) {
 		},
 	}
 	arg.HeadersNoncesStorage = &mock.StorerStub{
+		GetCalled: func(key []byte) ([]byte, error) {
+			return nil, storage.ErrKeyNotFound
+		},
 		SearchFirstCalled: func(key []byte) ([]byte, error) {
 			return nil, expectedErr
 		},
@@ -298,6 +325,9 @@ func TestHeaderResolver_RequestDataFromNonceShouldWork(t *testing.T) {
 		},
 	}
 	arg.HeadersNoncesStorage = &mock.StorerStub{
+		GetCalled: func(key []byte) ([]byte, error) {
+			return nil, storage.ErrKeyNotFound
+		},
 		SearchFirstCalled: func(key []byte) ([]byte, error) {
 			return make([]byte, 0), nil
 		},

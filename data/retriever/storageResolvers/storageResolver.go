@@ -48,7 +48,8 @@ func (sr *storageResolver) sendToSelf(buffToSend []byte) error {
 
 // signalGracefullyClose ends the import after a lookup failed with cause. A cause that reports an
 // import source database that could not be read (its path could not be checked, it could not be
-// opened, or a read failed after it opened) ends it as failed, any other as complete.
+// opened, or a read failed after it opened), or that has more blocks than could be found, ends it
+// as failed, any other as complete.
 func (sr *storageResolver) signalGracefullyClose(cause error) {
 	sr.mutSignaled.Lock()
 	defer sr.mutSignaled.Unlock()
@@ -69,7 +70,7 @@ func (sr *storageResolver) asyncCallGracefullyClose(cause error) {
 		Description: fmt.Sprintf("import ended because data from epochs %d or %d does not exist",
 			crtEpoch-1, crtEpoch),
 	}
-	if errors.Is(cause, storage.ErrImportSourceUnreadable) {
+	if errors.Is(cause, storage.ErrImportSourceUnreadable) || errors.Is(cause, storage.ErrImportSourceIncomplete) {
 		argEndProcess = endProcess.ArgEndProcess{
 			Reason:      core.ImportFailed,
 			Description: "import stopped: " + cause.Error(),

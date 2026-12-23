@@ -23,6 +23,8 @@ const (
 	metachainName                = "metachain"
 	secondsToWaitForP2PBootstrap = 5
 	maxTimeToClose               = 10 * time.Second
+	maxTimeToStopSyncing         = 5 * time.Second
+	maxTimeToFinishImport        = 5 * time.Minute
 	maxMachineIDLen              = 10
 	defaultSwaggerURL            = "node.testnet.klever.org/"
 	emptyNamePrefix              = "klever"

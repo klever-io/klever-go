@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"sync/atomic"
@@ -83,6 +84,7 @@ func (s *indexerStub) SavePeersAccounts(validators []kapp.ValidatorAccountInfoHa
 	}
 }
 func (s *indexerStub) SaveAssets(_ []*kapps.KDAData) {}
+func (s *indexerStub) Flush(context.Context) error   { return nil }
 func (s *indexerStub) Close() error                  { return nil }
 func (s *indexerStub) IsInterfaceNil() bool          { return s == nil }
 func (s *indexerStub) IsNilIndexer() bool            { return s.isNilIndexer }
