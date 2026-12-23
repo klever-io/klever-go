@@ -12,7 +12,12 @@ import (
 	"github.com/klever-io/klever-go/network/p2p/mock"
 	"github.com/klever-io/klever-go/tools/check"
 	"github.com/libp2p/go-libp2p/core/event"
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/peerstore"
+	"github.com/libp2p/go-libp2p/p2p/host/peerstore/pstoremem"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 var timeoutWaitResponses = 2 * time.Second
@@ -151,6 +156,87 @@ func TestContinuousKadDhtDiscoverer_BootstrapCalledTwiceShouldErr(t *testing.T) 
 	err := ckdd.Bootstrap()
 
 	assert.Equal(t, p2p.ErrPeerDiscoveryProcessAlreadyStarted, err)
+}
+
+//------- redial seeders while there are no peers
+
+// bootstrapAndRecordDials bootstraps a discoverer on a host with the given connected peers. The first
+// dial succeeds, so the bootstrapping loop starts; the following ones, made by the loop, fail.
+func bootstrapAndRecordDials(t *testing.T, connectedPeers []peer.ID, initialPeersList []string) <-chan string {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	peerStore, err := pstoremem.NewPeerstore()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = peerStore.Close() })
+
+	dials := make(chan string, 100)
+	numDials := int32(0)
+	arg := createTestArgument()
+	arg.Context = ctx
+	arg.InitialPeersList = initialPeersList
+	arg.Host = &mock.ConnectableHostStub{
+		ConnectToPeerCalled: func(_ context.Context, address string) error {
+			dials <- address
+			if atomic.AddInt32(&numDials, 1) == 1 {
+				return nil
+			}
+			return errors.New("did not connect")
+		},
+		NetworkCalled: func() network.Network {
+			return &mock.NetworkStub{
+				PeersCall: func() []peer.ID { return connectedPeers },
+			}
+		},
+		// the DHT looks the connected peers up here
+		PeerstoreCalled: func() peerstore.Peerstore { return peerStore },
+		EventBusCalled: func() event.Bus {
+			return &mock.EventBusStub{
+				SubscribeCalled: func(_ interface{}, _ ...event.SubscriptionOpt) (event.Subscription, error) {
+					return &mock.EventSubscriptionStub{}, nil
+				},
+			}
+		},
+	}
+	ckdd, err := discovery.NewContinuousKadDhtDiscoverer(arg)
+	require.NoError(t, err)
+	require.NoError(t, ckdd.Bootstrap())
+
+	return dials
+}
+
+func TestContinuousKadDhtDiscoverer_NoPeersShouldRedialSeedersInTurn(t *testing.T) {
+	t.Parallel()
+
+	dials := bootstrapAndRecordDials(t, nil, []string{"peer1", "peer2"})
+
+	// the first dial is the initial connection
+	for _, expected := range []string{"peer1", "peer1", "peer2", "peer1"} {
+		select {
+		case address := <-dials:
+			assert.Equal(t, expected, address)
+		case <-time.After(timeoutWaitResponses):
+			require.Fail(t, "timeout")
+		}
+	}
+}
+
+func TestContinuousKadDhtDiscoverer_WithPeersShouldNotRedialSeeders(t *testing.T) {
+	t.Parallel()
+
+	dials := bootstrapAndRecordDials(t, []peer.ID{"connected"}, []string{"peer1", "peer2"})
+
+	time.Sleep(2500 * time.Millisecond)
+	assert.Len(t, dials, 1, "only the initial connection should have been dialed")
+}
+
+func TestContinuousKadDhtDiscoverer_NoPeersAndNoSeedersShouldNotDial(t *testing.T) {
+	t.Parallel()
+
+	dials := bootstrapAndRecordDials(t, nil, nil)
+
+	time.Sleep(2500 * time.Millisecond)
+	assert.Empty(t, dials)
 }
 
 //------- connectToOnePeerFromInitialPeersList

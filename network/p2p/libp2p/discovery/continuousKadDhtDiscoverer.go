@@ -10,7 +10,7 @@ import (
 	"github.com/klever-io/klever-go/network/p2p"
 	"github.com/klever-io/klever-go/tools/check"
 	dht "github.com/libp2p/go-libp2p-kad-dht"
-	kbucket "github.com/libp2p/go-libp2p-kbucket"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/protocol"
 )
 
@@ -170,16 +170,21 @@ func (ckdd *ContinuousKadDhtDiscoverer) connectToInitialAndBootstrap(ctx context
 
 func (ckdd *ContinuousKadDhtDiscoverer) bootstrap(ctx context.Context) {
 	log.Debug("starting the p2p bootstrapping process")
+	seederIndex := 0
 	for {
+		if ckdd.shouldRedialSeeder() {
+			seederIndex = ckdd.redialSeeder(ctx, seederIndex)
+		}
+
 		ckdd.mutKadDht.RLock()
 		kadDht := ckdd.kadDHT
 		ckdd.mutKadDht.RUnlock()
 
-		shouldReconnect := kadDht != nil && kbucket.ErrLookupFailure == kadDht.Bootstrap(ckdd.context)
-		if shouldReconnect {
-			log.Debug("pausing the p2p bootstrapping process")
-			<-ckdd.ReconnectToNetwork()
-			log.Debug("resuming the p2p bootstrapping process")
+		if kadDht != nil {
+			err := kadDht.Bootstrap(ckdd.context)
+			if err != nil {
+				log.Debug("kad dht bootstrap", "error", err)
+			}
 		}
 
 		select {
@@ -189,6 +194,35 @@ func (ckdd *ContinuousKadDhtDiscoverer) bootstrap(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// shouldRedialSeeder returns true when the node has no peers at all. The connection monitor does not
+// cover this case when thresholdMinConnectedPeers is 0.
+func (ckdd *ContinuousKadDhtDiscoverer) shouldRedialSeeder() bool {
+	return len(ckdd.initialPeersList) > 0 && len(ckdd.host.Network().Peers()) == 0
+}
+
+// redialSeeder dials one seeder and returns the index of the seeder to dial next
+func (ckdd *ContinuousKadDhtDiscoverer) redialSeeder(ctx context.Context, index int) int {
+	// an unreachable seeder must not hold up the bootstrapping loop
+	dialCtx, cancel := context.WithTimeout(ctx, ckdd.peersRefreshInterval)
+	defer cancel()
+	// skip libp2p's dial backoff: it grows up to 5 minutes, which would keep the node alone for that
+	// long after the seeder is back
+	dialCtx = network.WithForceDirectDial(dialCtx, "no connected peers")
+
+	seeder := ckdd.initialPeersList[index]
+	err := ckdd.host.ConnectToPeer(dialCtx, seeder)
+	if err != nil {
+		log.Warn("no connected peers, error connecting to seeder",
+			"seeder", seeder,
+			"error", err.Error(),
+		)
+		return (index + 1) % len(ckdd.initialPeersList)
+	}
+
+	log.Debug("no connected peers, connected to seeder", "address", seeder)
+	return index
 }
 
 func (ckdd *ContinuousKadDhtDiscoverer) connectToOnePeerFromInitialPeersList(
