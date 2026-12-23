@@ -131,7 +131,9 @@ type baseBootstrap struct {
 	// spawnRequest starts a header burst; nil runs it in a new goroutine.
 	spawnRequest func(func())
 	cancelFunc   func()
-	hasStarted   bool
+	// syncStopped is closed once the sync loop has ended
+	syncStopped chan struct{}
+	hasStarted  bool
 
 	// For Backtest Purpose
 	chanStopNodeProcess chan endProcess.ArgEndProcess
@@ -609,41 +611,82 @@ func (boot *baseBootstrap) ReachedSyncUntil(header data.HeaderHandler) bool {
 
 // syncBlocks method calls repeatedly synchronization method SyncBlock
 func (boot *baseBootstrap) syncBlocks(ctx context.Context) {
-	for {
-		select {
-		case <-ctx.Done():
-			log.Debug("bootstrap's go routine is stopping...")
-			if boot.epochToEndFinished {
-				boot.chanStopNodeProcess <- endProcess.ArgEndProcess{
-					Reason:      "EndSyncUntil",
-					Description: fmt.Sprintf("Node reached the passed epoch %d", boot.syncUntil),
-				}
-			}
-			return
-		case <-time.After(sleepTime):
-		}
+	pause := sleepTime
+	for waitBeforeSync(ctx, pause) {
+		pause = boot.syncOnce()
+	}
 
-		if boot.epochToEndFinished {
-			log.Warn("finish sync", "epoch", boot.syncUntil)
-			if err := boot.Close(); err != nil {
-				log.Debug("Close", "error", err.Error())
-			}
-		}
-
-		// check connection
-		if !boot.networkWatcher.IsConnectedToTheNetwork() {
-			continue
-		}
-
-		if boot.slotManager.BeforeGenesis() {
-			// don't need to sync now
-			continue
-		}
-		err := boot.syncStarter.SyncBlock()
-		if err != nil {
-			log.Debug("SyncBlock", "error", err.Error())
+	log.Debug("bootstrap's go routine is stopping...")
+	if boot.syncStopped != nil {
+		close(boot.syncStopped)
+	}
+	if boot.epochToEndFinished {
+		boot.chanStopNodeProcess <- endProcess.ArgEndProcess{
+			Reason:      "EndSyncUntil",
+			Description: fmt.Sprintf("Node reached the passed epoch %d", boot.syncUntil),
 		}
 	}
+}
+
+// waitBeforeSync waits for the pause and returns false once ctx is done. With no pause it still
+// checks ctx, so a stop is noticed before the next block is started.
+func waitBeforeSync(ctx context.Context, pause time.Duration) bool {
+	if pause <= 0 {
+		return ctx.Err() == nil
+	}
+
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(pause):
+		return true
+	}
+}
+
+// syncOnce runs one iteration of syncBlocks and returns the pause to make before the next one.
+// The pause keeps the loop from spinning when there is nothing to sync, and spaces the retries.
+// An import that has just committed a block has the next one in its local storage, so it goes
+// on at once: over a whole chain these pauses add up to days.
+func (boot *baseBootstrap) syncOnce() time.Duration {
+	if boot.epochToEndFinished {
+		log.Warn("finish sync", "epoch", boot.syncUntil)
+		if err := boot.Close(); err != nil {
+			log.Debug("Close", "error", err.Error())
+		}
+	}
+
+	// check connection
+	if !boot.networkWatcher.IsConnectedToTheNetwork() {
+		return sleepTime
+	}
+
+	if boot.slotManager.BeforeGenesis() {
+		// don't need to sync now
+		return sleepTime
+	}
+
+	nonceBefore := boot.importedNonce()
+	err := boot.syncStarter.SyncBlock()
+	if err != nil {
+		log.Debug("SyncBlock", "error", err.Error())
+		return sleepTime
+	}
+	if boot.importedNonce() > nonceBefore {
+		return 0
+	}
+
+	return sleepTime
+}
+
+// importedNonce returns the nonce of the last committed block during an import, and always 0
+// outside import mode.
+func (boot *baseBootstrap) importedNonce() uint64 {
+	if !boot.isInImportMode {
+		return 0
+	}
+
+	_, nonce := boot.committedTip()
+	return nonce
 }
 
 // doJobOnSyncBlockFail handles a failed sync attempt; slotIndex is the chronology slot the
@@ -1220,6 +1263,27 @@ func (boot *baseBootstrap) Close() error {
 	}
 
 	return nil
+}
+
+// StopSyncing stops the sync loop and waits, up to maxWait, until it has finished the block it is
+// working on. The databases may only be closed after that: a block committed while they close is in
+// the state but not in the block storage, and a node may be unable to start from such a database.
+func (boot *baseBootstrap) StopSyncing(maxWait time.Duration) error {
+	if boot.syncStopped == nil {
+		return nil
+	}
+
+	err := boot.Close()
+	if err != nil {
+		return err
+	}
+
+	select {
+	case <-boot.syncStopped:
+		return nil
+	case <-time.After(maxWait):
+		return ErrSyncNotStopped
+	}
 }
 
 // IsInterfaceNil returns true if there is no value under the interface

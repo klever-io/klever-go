@@ -1,6 +1,8 @@
 package indexer
 
 import (
+	"context"
+
 	"github.com/klever-io/klever-go/core/kapp"
 	"github.com/klever-io/klever-go/data"
 	"github.com/klever-io/klever-go/data/indexer"
@@ -43,6 +45,11 @@ func (ni *NilIndexer) SavePeersAccounts(_ []kapp.ValidatorAccountInfoHandler) {
 
 // UpdateProposalsAndParameters will do nothing
 func (ni *NilIndexer) UpdateProposalsAndParameters(_ []string) {
+}
+
+// Flush has nothing to wait for
+func (ni *NilIndexer) Flush(_ context.Context) error {
+	return nil
 }
 
 // Close will do nothing

@@ -1,6 +1,7 @@
 package process
 
 import (
+	"context"
 	"math/big"
 	"reflect"
 	"time"
@@ -293,6 +294,7 @@ type Bootstrapper interface {
 	ReachedSyncUntil(header data.HeaderHandler) bool
 	LoadStopNodeChannel(chanStopNodeProcess chan endProcess.ArgEndProcess)
 	StartSyncingBlocks()
+	StopSyncing(maxWait time.Duration) error
 	SetStatusHandler(handler core.AppStatusHandler) error
 	IsInterfaceNil() bool
 }
@@ -553,6 +555,7 @@ type Indexer interface {
 	SaveAccounts(blockTimestamp int64, acc []state.UserAccountHandler)
 	SavePeersAccounts(validators []kapp.ValidatorAccountInfoHandler)
 	SaveAssets(asset []*kapps.KDAData)
+	Flush(ctx context.Context) error
 	Close() error
 	IsInterfaceNil() bool
 	IsNilIndexer() bool

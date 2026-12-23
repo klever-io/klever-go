@@ -85,6 +85,8 @@ func (mrcf *metaResolversContainerFactory) createChainHeaderResolver() (retrieve
 		HdrStorage:               hdrStorer,
 		DataPacker:               mrcf.dataPacker,
 		HeadersNoncesStorage:     hdrNonceStore,
+		TxStorage:                mrcf.store.GetStorer(retriever.TransactionUnit),
+		Marshalizer:              mrcf.marshalizer,
 		ManualEpochStartNotifier: mrcf.manualEpochStartNotifier,
 		ChanGracefullyClose:      mrcf.chanGracefullyClose,
 		DelayBeforeGracefulClose: defaultBeforeGracefulClose,

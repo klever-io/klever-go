@@ -13,6 +13,8 @@ type ElasticProcessorStub struct {
 	SaveNodeStatisticsCalled           func(tpsBenchmark statistics.TPSBenchmark) error
 	SaveHeaderCalled                   func(header nodeData.HeaderHandler, signer []byte, txsSize int, validators []string) error
 	SaveAssetsCalled                   func(assetsSlice []*data.Asset) error
+	SaveNativeAssetsCalled             func() error
+	DefersNativeAssetsCalled           func() bool
 	SaveEpochInfoCalled                func(epoch uint32, validatorsPubkeys []kapp.ValidatorAccountInfoHandler) error
 	RemoveHeaderCalled                 func(header nodeData.HeaderHandler) error
 	RemoveTransactionsCalled           func(header nodeData.HeaderHandler) error
@@ -51,6 +53,22 @@ func (eim *ElasticProcessorStub) SaveAssets(assetsSlice []*data.Asset) error {
 		return eim.SaveAssetsCalled(assetsSlice)
 	}
 	return nil
+}
+
+// SaveNativeAssets -
+func (eim *ElasticProcessorStub) SaveNativeAssets() error {
+	if eim.SaveNativeAssetsCalled != nil {
+		return eim.SaveNativeAssetsCalled()
+	}
+	return nil
+}
+
+// DefersNativeAssets -
+func (eim *ElasticProcessorStub) DefersNativeAssets() bool {
+	if eim.DefersNativeAssetsCalled != nil {
+		return eim.DefersNativeAssetsCalled()
+	}
+	return false
 }
 
 // SaveEpochInfo -

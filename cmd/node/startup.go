@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -1041,6 +1042,13 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		processComponents.CompiledCodeWarmer,
 	}
 
+	if importDBConfigs.IsImportDBMode {
+		// an import commits blocks without a pause, so one is nearly always under way
+		backgroundClosers = append(backgroundClosers, closerFunc(func() error {
+			return currentNode.StopSyncing(maxTimeToStopSyncing)
+		}))
+	}
+
 	log.Trace("creating klever node facade")
 	restAPIServerDebugMode := ctx.GlobalBool(restAPIDebug.Name)
 
@@ -1094,6 +1102,9 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		log.Info("terminating at internal stop signal", "reason", sig.Reason, "description", sig.Description)
 	}
 
+	// before the databases close: the KLV and KFI documents are read from them
+	errFlush := flushIndexerAfterImport(log, esIndexer, importDBConfigs.IsImportDBMode, sig, sigs)
+
 	chanCloseComponents := make(chan struct{})
 	go func() {
 		closeAllComponents(log, healthService, dataComponents, triesComponents, networkComponents, backgroundClosers, chanCloseComponents)
@@ -1113,7 +1124,53 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		log.LogIfError(err)
 	}
 
-	return errorForStopReason(sig)
+	return errors.Join(errorForStopReason(sig), errFlush)
+}
+
+type closerFunc func() error
+
+// Close calls the function
+func (cf closerFunc) Close() error {
+	return cf()
+}
+
+type indexerFlusher interface {
+	Flush(ctx context.Context) error
+}
+
+// flushIndexerAfterImport waits until an import that stopped by itself has indexed what it replayed.
+// It returns an error when that takes longer than maxTimeToFlushIndexer or a signal ends the wait,
+// since the index then lacks the last blocks. A node stopped by a signal is not made to wait: what
+// runs it may kill it before its databases are closed.
+func flushIndexerAfterImport(
+	log logger.Logger,
+	indexer indexerFlusher,
+	isInImportMode bool,
+	sig endProcess.ArgEndProcess,
+	sigs <-chan os.Signal,
+) error {
+	stoppedByItself := sig.Reason != ""
+	if !isInImportMode || !stoppedByItself {
+		return nil
+	}
+
+	log.Info("waiting for the indexer to finish")
+	ctx, cancel := context.WithTimeout(context.Background(), maxTimeToFlushIndexer)
+	defer cancel()
+	go func() {
+		select {
+		case <-sigs:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	err := indexer.Flush(ctx)
+	if err != nil {
+		return fmt.Errorf("the index lacks the last blocks of the import: %w", err)
+	}
+
+	return nil
 }
 
 // errorForStopReason turns a failed import into an error, so the node exits with a non-zero code

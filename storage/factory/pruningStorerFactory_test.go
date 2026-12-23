@@ -530,6 +530,8 @@ func TestImportSourceStore_FailedReadAfterOpenEndsTheImportAsFailed(t *testing.T
 		NonceConverter:           &mock.Uint64ByteSliceConverterMock{},
 		HdrStorage:               store.GetStorer(retriever.BlockUnit),
 		HeadersNoncesStorage:     store.GetStorer(retriever.HdrNonceHashDataUnit),
+		TxStorage:                store.GetStorer(retriever.TransactionUnit),
+		Marshalizer:              marshalizer,
 		ManualEpochStartNotifier: sourceNotifier,
 		ChanGracefullyClose:      chanClose,
 		DataPacker:               dataPacker,

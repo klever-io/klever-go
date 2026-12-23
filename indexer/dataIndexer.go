@@ -1,6 +1,9 @@
 package indexer
 
 import (
+	"context"
+	"fmt"
+
 	"github.com/klever-io/klever-go/common"
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/core/kapp"
@@ -84,6 +87,27 @@ func (di *dataIndexer) SaveBlock(args *indexer.ArgsSaveBlockData) {
 		args,
 	)
 	di.dispatcher.Add(wi)
+}
+
+// Flush waits until everything handed to the indexer is in the database, and writes the KLV and KFI
+// documents first if the blocks left them behind. It returns an error when ctx ends before that.
+// Nothing may be saved while it runs.
+func (di *dataIndexer) Flush(ctx context.Context) error {
+	flushed := make(chan struct{})
+	// the queue may be full, and then adding to it waits as well
+	go func() {
+		if di.elasticProcessor.DefersNativeAssets() {
+			di.dispatcher.Add(workItems.NewItemNativeAssets(di.elasticProcessor))
+		}
+		di.dispatcher.Add(workItems.NewItemFlushed(flushed))
+	}()
+
+	select {
+	case <-flushed:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("%w: %w", ErrNotFlushed, ctx.Err())
+	}
 }
 
 // Close will stop goroutine that index data in database

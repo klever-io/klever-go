@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"encoding/hex"
 	"flag"
+	"os"
 	"strings"
 	"testing"
 
@@ -284,4 +286,53 @@ func TestErrorForStopReason(t *testing.T) {
 
 	require.NoError(t, errorForStopReason(endProcess.ArgEndProcess{Reason: core.ImportComplete}))
 	require.NoError(t, errorForStopReason(endProcess.ArgEndProcess{}))
+}
+
+type flusherStub func(ctx context.Context) error
+
+func (f flusherStub) Flush(ctx context.Context) error { return f(ctx) }
+
+func TestFlushIndexerAfterImport_OnlyWhenAnImportStopsByItself(t *testing.T) {
+	t.Parallel()
+
+	for name, tt := range map[string]struct {
+		importDB bool
+		reason   string
+		want     bool
+	}{
+		"import at its end":              {importDB: true, reason: core.ImportComplete, want: true},
+		"import that failed":             {importDB: true, reason: core.ImportFailed, want: true},
+		"import that reached sync-until": {importDB: true, reason: "EndSyncUntil", want: true},
+		"import stopped by a signal":     {importDB: true},
+		"live node that restarts itself": {reason: "alarm"},
+		"live node stopped by a signal":  {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			flushed := false
+			flusher := flusherStub(func(context.Context) error {
+				flushed = true
+				return nil
+			})
+			err := flushIndexerAfterImport(logger.GetOrCreate("test"), flusher, tt.importDB,
+				endProcess.ArgEndProcess{Reason: tt.reason}, make(chan os.Signal))
+			require.NoError(t, err)
+			require.Equal(t, tt.want, flushed)
+		})
+	}
+}
+
+func TestFlushIndexerAfterImport_ASignalEndsTheWaitWithAnError(t *testing.T) {
+	t.Parallel()
+
+	sigs := make(chan os.Signal, 1)
+	sigs <- os.Interrupt
+	flusher := flusherStub(func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	err := flushIndexerAfterImport(logger.GetOrCreate("test"), flusher, true,
+		endProcess.ArgEndProcess{Reason: core.ImportComplete}, sigs)
+	require.ErrorIs(t, err, context.Canceled)
 }

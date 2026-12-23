@@ -36,6 +36,8 @@ type ElasticProcessor interface {
 	SaveEpochInfo(epoch uint32, validators []kapp.ValidatorAccountInfoHandler) error
 	UpdateProposalsAndParameters(proposalIDs []string) error
 	SaveAssets(assets []*data.Asset) error
+	SaveNativeAssets() error
+	DefersNativeAssets() bool
 	SaveAccounts(blockTimestamp int64, accounts []*data.Account) error
 	SavePeersAccounts(validators []kapp.ValidatorAccountInfoHandler) error
 	IsInterfaceNil() bool

@@ -1,6 +1,8 @@
 package mock
 
 import (
+	"time"
+
 	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/data"
 	"github.com/klever-io/klever-go/data/block"
@@ -45,6 +47,11 @@ func (boot *BootstrapperMock) ReachedSyncUntil(header data.HeaderHandler) bool {
 
 func (boot *BootstrapperMock) LoadStopNodeChannel(chanStopNodeProcess chan endProcess.ArgEndProcess) {
 
+}
+
+// StopSyncing -
+func (boot *BootstrapperMock) StopSyncing(_ time.Duration) error {
+	return nil
 }
 
 // AddSyncStateListener -

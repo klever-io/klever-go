@@ -700,7 +700,7 @@ func (ei *elasticProcessor) indexBlockArtifacts(
 	steps := []func() error{
 		func() error { return ei.indexTransactions(block.Txs, buffers) },
 		func() error { return ei.indexKDAPools(ad.KDAPool.GetAll(), buffers) },
-		func() error { return ei.indexAssets(ad.Assets.GetAll(), buffers) },
+		func() error { return ei.indexAssets(ei.assetsToIndex(header.GetNonce(), ad.Assets.GetAll()), buffers) },
 		func() error { return ei.indexProposals(ad.Proposals.GetAll(), buffers) },
 		func() error { return ei.indexITOs(ad.ITO.GetAll(), buffers) },
 		func() error { return ei.indexMarketplaces(ad.Marketplaces.GetAll(), buffers) },

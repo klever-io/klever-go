@@ -42,6 +42,10 @@ type saveAssetIndexer interface {
 	SaveAssets(assetsSlice []*data.Asset) error
 }
 
+type saveNativeAssetsIndexer interface {
+	SaveNativeAssets() error
+}
+
 type saveAccountsIndexer interface {
 	SaveAccounts(blockTimestamp int64, accounts []*data.Account) error
 	SavePeersAccounts(validators []kapp.ValidatorAccountInfoHandler) error

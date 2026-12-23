@@ -1096,7 +1096,13 @@ func (v *validatorsKApp) display(blsPub []byte, peerAcc state.PeerAccountHandler
 	)
 }
 
+// DisplayRating logs the temporary rating of each validator. It loads every one of them, so it does
+// nothing unless trace is on: it runs on every committed block.
 func (v *validatorsKApp) DisplayRating(validatorOwners [][]byte) {
+	if log.GetLevel() > logger.LogTrace {
+		return
+	}
+
 	app, err := v.getKApp()
 	if err != nil {
 		return

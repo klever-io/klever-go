@@ -1,6 +1,8 @@
 package mock
 
 import (
+	"context"
+
 	"github.com/klever-io/klever-go/core/kapp"
 	"github.com/klever-io/klever-go/data"
 	"github.com/klever-io/klever-go/data/indexer"
@@ -32,6 +34,11 @@ func (im *IndexerMock) SaveEpochInfo(epoch uint32, validators []kapp.ValidatorAc
 
 // SaveValidatorsRating -
 func (im *IndexerMock) SaveValidatorsRating(infoRating []*indexer.ValidatorRatingInfo) {
+}
+
+// Flush will do nothing
+func (im *IndexerMock) Flush(_ context.Context) error {
+	return nil
 }
 
 // Close will do nothing

@@ -47,3 +47,12 @@ A 403 is retried in the same way, but it usually needs a fix in Elasticsearch: t
 `allowance` in the `accounts` index and in the websocket account events is the amount stored in the account. It does not include pending validator and delegation rewards, which grow every epoch without a transaction. For the current claimable total, call `/address/:address/allowance` on the node.
 
 Nodes before this change added the pending rewards to `allowance`. Those documents keep the old value until the account is next indexed.
+
+## Filling the index with import-db
+
+A node started with `--import-db` replays the blocks of an existing database and indexes them as it goes.
+
+- **KLV and KFI documents** change on every block and only hold the current state, so an import writes them every 100 blocks, and once more before the node stops at the end of the import or at `--sync-until`. If you stop the node yourself, they may be up to 100 blocks behind until indexing resumes. A node that follows the network writes them on every block.
+- **At the end** the node waits up to 5 minutes until every replayed block is indexed. If that is not enough, for example because Elasticsearch does not answer, or if you interrupt the wait, it exits with the error `the index lacks the last blocks of the import`.
+- **`storagePruning` in `config.yaml` must match the node that made the database.** With other settings the import finds only part of the blocks. It then ends with `import stopped: the import source database is incomplete`, and the index holds only the blocks before that one.
+- **`index.translog.durability: async`** on the indexes makes an import faster, because Elasticsearch no longer waits for the disk on every write. If Elasticsearch itself crashes, the last seconds of writes are lost without an error on the node, so use it only for an import that can be repeated, and set it back to `request` afterwards.

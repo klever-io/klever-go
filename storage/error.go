@@ -114,3 +114,6 @@ var ErrReadOnlyPersister = errors.New("the persister is read-only")
 // path cannot be checked, it cannot be opened read-only, or a read fails after it opened. The error
 // it wraps says which.
 var ErrImportSourceUnreadable = errors.New("the import source database cannot be read")
+
+// ErrImportSourceIncomplete signals an import source that lists more blocks than can be found in it
+var ErrImportSourceIncomplete = errors.New("the import source database is incomplete")

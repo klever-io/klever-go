@@ -44,3 +44,6 @@ var ErrRollBackBehindForkNonce = errors.New("roll back behind fork nonce is not 
 
 // ErrGenesisTimeMismatch signals that a received header has a genesis time mismatch
 var ErrGenesisTimeMismatch = errors.New("genesis time mismatch")
+
+// ErrSyncNotStopped signals that the sync loop was still working on a block when it was no longer waited for
+var ErrSyncNotStopped = errors.New("the sync loop did not stop in time")
