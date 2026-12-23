@@ -28,7 +28,6 @@ import (
 	"github.com/klever-io/klever-go/core/consensus/slot"
 	"github.com/klever-io/klever-go/core/fallback"
 	"github.com/klever-io/klever-go/core/fork"
-	"github.com/klever-io/klever-go/core/kapp"
 	"github.com/klever-io/klever-go/core/process"
 	"github.com/klever-io/klever-go/core/process/economics"
 	"github.com/klever-io/klever-go/core/process/headerCheck"
@@ -38,7 +37,6 @@ import (
 	"github.com/klever-io/klever-go/core/redundancy"
 	"github.com/klever-io/klever-go/core/statistics"
 	"github.com/klever-io/klever-go/crypto"
-	"github.com/klever-io/klever-go/crypto/hashing"
 	"github.com/klever-io/klever-go/crypto/signing/mcl"
 	"github.com/klever-io/klever-go/data/endProcess"
 	"github.com/klever-io/klever-go/data/retriever"
@@ -60,7 +58,6 @@ import (
 	"github.com/klever-io/klever-go/tools"
 	"github.com/klever-io/klever-go/tools/check"
 	"github.com/klever-io/klever-go/tools/logging"
-	"github.com/klever-io/klever-go/tools/marshal"
 	factoryMarshalizer "github.com/klever-io/klever-go/tools/marshal/factory"
 	"github.com/klever-io/klever-go/tools/tracing"
 	"github.com/klever-io/klever-go/tools/typeConverters/uint64ByteSlice"
@@ -733,20 +730,28 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		return err
 	}
 
-	esIndexer, err := createElasticIndexer(
-		externalConfig.ElasticSearchConnector,
-		coreComponents.InternalMarshalizer,
-		coreComponents.Hasher,
-		nodesCoordinator,
-		epochStartNotifier,
-		addressPubkeyConverter,
-		validatorPubkeyConverter,
-		stateComponents.AccountsAdapter,
-		stateComponents.KAppsAdapter,
-		stateComponents.KAppController,
-		int(genesisNodesConfig.KlvDenomination),
-		importDBConfigs.IsImportDBMode,
-	)
+	elasticSearchConfig := externalConfig.ElasticSearchConnector
+	esIndexer, err := indexerFactory.NewIndexer(&indexerFactory.ArgsIndexerFactory{
+		Enabled:                  elasticSearchConfig.Enabled,
+		IndexerCacheSize:         elasticSearchConfig.IndexerCacheSize,
+		Url:                      elasticSearchConfig.URL,
+		UserName:                 elasticSearchConfig.Username,
+		Password:                 elasticSearchConfig.Password,
+		Marshalizer:              coreComponents.InternalMarshalizer,
+		Hasher:                   coreComponents.Hasher,
+		EpochStartNotifier:       epochStartNotifier,
+		NodesCoordinator:         nodesCoordinator,
+		AddressPubkeyConverter:   addressPubkeyConverter,
+		ValidatorPubkeyConverter: validatorPubkeyConverter,
+		EnabledIndexes:           elasticSearchConfig.EnabledIndexes,
+		AccountsDB:               stateComponents.AccountsAdapter,
+		KappsDB:                  stateComponents.KAppsAdapter,
+		KAppController:           stateComponents.KAppController,
+		Denomination:             int(genesisNodesConfig.KlvDenomination),
+		UseKibana:                elasticSearchConfig.UseKibana,
+		IsInImportDBMode:         importDBConfigs.IsImportDBMode,
+		StatusHandler:            coreComponents.StatusHandler,
+	})
 	if err != nil {
 		return err
 	}
@@ -1388,47 +1393,6 @@ func copySingleFile(folder string, configFile string) {
 	if err != nil {
 		fmt.Printf("Could not copy %s\n", source.Name())
 	}
-}
-
-// createElasticIndexer creates a new elasticIndexer where the server listens on the url,
-// authentication for the server is using the username and password
-func createElasticIndexer(
-	elasticSearchConfig config.ElasticSearchConfig,
-	marshalizer marshal.Marshalizer,
-	hasher hashing.Hasher,
-	nodesCoordinator sharding.NodesCoordinator,
-	startNotifier notifier.EpochStartNotifier,
-	addressPubkeyConverter core.PubkeyConverter,
-	validatorPubkeyConverter core.PubkeyConverter,
-	accountsDB state.AccountsAdapter,
-	kappsDB state.AccountsAdapter,
-	kAppController kapp.KAppController,
-	denomination int,
-	isInImportDBMode bool,
-) (process.Indexer, error) {
-
-	indexerFactoryArgs := &indexerFactory.ArgsIndexerFactory{
-		Enabled:                  elasticSearchConfig.Enabled,
-		IndexerCacheSize:         elasticSearchConfig.IndexerCacheSize,
-		Url:                      elasticSearchConfig.URL,
-		UserName:                 elasticSearchConfig.Username,
-		Password:                 elasticSearchConfig.Password,
-		Marshalizer:              marshalizer,
-		Hasher:                   hasher,
-		EpochStartNotifier:       startNotifier,
-		NodesCoordinator:         nodesCoordinator,
-		AddressPubkeyConverter:   addressPubkeyConverter,
-		ValidatorPubkeyConverter: validatorPubkeyConverter,
-		EnabledIndexes:           elasticSearchConfig.EnabledIndexes,
-		AccountsDB:               accountsDB,
-		KappsDB:                  kappsDB,
-		KAppController:           kAppController,
-		Denomination:             denomination,
-		UseKibana:                elasticSearchConfig.UseKibana,
-		IsInImportDBMode:         isInImportDBMode,
-	}
-
-	return indexerFactory.NewIndexer(indexerFactoryArgs)
 }
 
 func applyCompatibleConfigs(log logger.Logger, configs *config.Config) error {

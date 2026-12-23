@@ -114,6 +114,7 @@ func extractErrorFromBulkBodyResponseBytes(bodyBytes []byte) error {
 
 	count := 0
 	errorsString := ""
+	var rejected []RejectedDocument
 	for _, item := range response.Items {
 		var selectedItem Item
 
@@ -134,16 +135,32 @@ func extractErrorFromBulkBodyResponseBytes(bodyBytes []byte) error {
 			continue
 		}
 
+		if selectedItem.Status == http.StatusBadRequest {
+			rejected = append(rejected, RejectedDocument{Index: selectedItem.Index, ID: selectedItem.ID, Reason: selectedItem.reason()})
+		}
+
 		count++
+		if count > numOfErrorsToExtractBulkResponse {
+			continue
+		}
 		errorsString += fmt.Sprintf(`{ "index": "%s", "id": "%s", "statusCode": %d, "errorType": "%s", "reason": "%s", "causedBy": { "type": "%s", "reason": "%s" }}\n`,
 			selectedItem.Index, selectedItem.ID, selectedItem.Status, selectedItem.Error.Type, selectedItem.Error.Reason, selectedItem.Error.Cause.Type, selectedItem.Error.Cause.Reason)
+	}
 
-		if count == numOfErrorsToExtractBulkResponse {
-			break
-		}
+	if len(rejected) > 0 {
+		return &ErrDocumentsRejected{Documents: rejected, Details: errorsString}
 	}
 
 	return fmt.Errorf("%s", errorsString)
+}
+
+func (item *Item) reason() string {
+	reason := fmt.Sprintf("%s: %s", item.Error.Type, item.Error.Reason)
+	if item.Error.Cause.Type != "" {
+		reason += fmt.Sprintf(" (%s: %s)", item.Error.Cause.Type, item.Error.Cause.Reason)
+	}
+
+	return reason
 }
 
 func errIsAlreadyExists(response map[string]interface{}) bool {

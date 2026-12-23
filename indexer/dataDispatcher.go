@@ -3,9 +3,13 @@ package indexer
 import (
 	"context"
 	"errors"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	logger "github.com/klever-io/klever-go-logger"
+	"github.com/klever-io/klever-go/common"
+	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/indexer/workItems"
 	"github.com/klever-io/klever-go/tools/check"
 )
@@ -13,6 +17,9 @@ import (
 var log = logger.GetOrCreate("core/indexer")
 
 const durationBetweenErrorRetry = time.Second * 3
+
+// metricsPeriod is how often the dispatcher exports its metrics
+const metricsPeriod = time.Second * 5
 
 // Options structure holds the indexer's configuration options
 type Options struct {
@@ -27,18 +34,28 @@ const (
 
 type dataDispatcher struct {
 	backOffTime   time.Duration
+	retryInterval time.Duration
+	metricsPeriod time.Duration
+	stalled       atomic.Bool
 	chanWorkItems chan workItems.WorkItemHandler
+	statusHandler core.AppStatusHandler
 	cancelFunc    func()
 }
 
 // NewDataDispatcher creates a new dataDispatcher instance, capable of saving sequentially data in elasticsearch database
-func NewDataDispatcher(cacheSize int) (*dataDispatcher, error) {
+func NewDataDispatcher(cacheSize int, statusHandler core.AppStatusHandler) (*dataDispatcher, error) {
 	if cacheSize < 0 {
 		return nil, ErrNegativeCacheSize
 	}
+	if check.IfNil(statusHandler) {
+		return nil, common.ErrNilStatusHandler
+	}
 
 	dd := &dataDispatcher{
+		retryInterval: durationBetweenErrorRetry,
+		metricsPeriod: metricsPeriod,
 		chanWorkItems: make(chan workItems.WorkItemHandler, cacheSize),
+		statusHandler: statusHandler,
 	}
 
 	return dd, nil
@@ -50,6 +67,30 @@ func (d *dataDispatcher) StartIndexData() {
 	ctx, d.cancelFunc = context.WithCancel(context.Background())
 
 	go d.startWorker(ctx)
+	go d.exportMetrics(ctx)
+}
+
+// exportMetrics exports the metrics periodically, not on each change: the node's status handler
+// applies writes in any order, so an older value can land last and only a later write corrects it.
+func (d *dataDispatcher) exportMetrics(ctx context.Context) {
+	ticker := time.NewTicker(d.metricsPeriod)
+	defer ticker.Stop()
+
+	for {
+		stalled := uint64(0)
+		if d.stalled.Load() {
+			stalled = 1
+		}
+		d.statusHandler.SetUInt64Value(core.MetricIndexerStalled, stalled)
+		d.statusHandler.SetUInt64Value(core.MetricIndexerQueueLength, uint64(len(d.chanWorkItems)))
+		d.statusHandler.SetUInt64Value(core.MetricIndexerQueueCapacity, uint64(cap(d.chanWorkItems)))
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func (d *dataDispatcher) startWorker(ctx context.Context) {
@@ -84,8 +125,10 @@ func (d *dataDispatcher) Add(item workItems.WorkItemHandler) {
 }
 
 func (d *dataDispatcher) doWork(wi workItems.WorkItemHandler) {
+	reported := make(map[string]struct{}) // the rejected documents already logged
 	for {
 		err := wi.Save()
+		d.reportStall(err, reported)
 		if errors.Is(err, ErrBackOff) {
 			log.Warn("dataDispatcher.doWork could not index item",
 				"received back off:", err.Error())
@@ -99,7 +142,7 @@ func (d *dataDispatcher) doWork(wi workItems.WorkItemHandler) {
 		d.backOffTime = 0
 		if err != nil {
 			log.Warn("dataDispatcher.doWork could not index item (will retry)", "error", err.Error())
-			time.Sleep(durationBetweenErrorRetry)
+			time.Sleep(d.retryInterval)
 
 			continue
 		}
@@ -107,6 +150,51 @@ func (d *dataDispatcher) doWork(wi workItems.WorkItemHandler) {
 		return
 	}
 
+}
+
+// reportStall tracks whether the indexer is stalled and logs the rejected documents not logged
+// before. The stall ends when the item is saved: a temporary failure in between does not mean the
+// documents were accepted.
+func (d *dataDispatcher) reportStall(err error, reported map[string]struct{}) {
+	if err == nil {
+		if d.stalled.Swap(false) {
+			log.Info("indexing resumed, Elasticsearch accepted what it had rejected")
+		}
+		return
+	}
+
+	var rejected *ErrDocumentsRejected
+	if !errors.As(err, &rejected) {
+		return
+	}
+	d.stalled.Store(true)
+
+	unreported := make([]string, 0)
+	reason := ""
+	for _, document := range rejected.Documents {
+		key := document.Index + "/" + document.ID
+		if _, ok := reported[key]; ok {
+			continue
+		}
+		reported[key] = struct{}{}
+		if len(unreported) == 0 {
+			reason = document.Reason
+		}
+		unreported = append(unreported, key)
+	}
+	if len(unreported) == 0 {
+		return
+	}
+
+	log.Error("indexing has stopped: Elasticsearch rejected documents. "+
+		"They are retried until accepted, and the node stops too once the indexer queue is full. "+
+		"Fix the cause in Elasticsearch, do not restart the node: that loses the queued blocks",
+		"documents", strings.Join(unreported, ", "),
+		"first reason", reason,
+		"queued", len(d.chanWorkItems),
+		"queue capacity", cap(d.chanWorkItems),
+		"error", err.Error(),
+	)
 }
 
 func (d *dataDispatcher) increaseBackOffTime() {

@@ -86,6 +86,7 @@ import (
 	"github.com/klever-io/klever-go/node/nodeDebugFactory"
 	"github.com/klever-io/klever-go/ntp"
 	"github.com/klever-io/klever-go/sharding"
+	"github.com/klever-io/klever-go/statusHandler"
 	"github.com/klever-io/klever-go/storage"
 	storageFactory "github.com/klever-io/klever-go/storage/factory"
 	"github.com/klever-io/klever-go/storage/memorydb"
@@ -1805,6 +1806,7 @@ func (n *ProcessorNode) createIndexer() (process.Indexer, error) {
 		Denomination:             6,
 		UseKibana:                true,
 		IsInImportDBMode:         false,
+		StatusHandler:            statusHandler.NewNilStatusHandler(),
 	}
 
 	return indexerFactory.NewIndexer(indexerFactoryArgs)
