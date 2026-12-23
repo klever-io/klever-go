@@ -1033,16 +1033,13 @@ func serializeDeploys(deploys []*data.ScDeployInfo) ([]byte, error) {
 		if (ctx._source.upgrades == null) {
 			ctx._source.upgrades = [];
 		}
+		Map listed = new HashMap();
+		listed.put(ctx._source.deployTxHash, ctx._source);
+		for (def upgrade : ctx._source.upgrades) {
+			listed.put(upgrade.upgradeTxHash, upgrade);
+		}
 		for (def event : params.events) {
-			def known = null;
-			if (ctx._source.deployTxHash == event.upgradeTxHash) {
-				known = ctx._source;
-			}
-			for (def upgrade : ctx._source.upgrades) {
-				if (upgrade.upgradeTxHash == event.upgradeTxHash) {
-					known = upgrade;
-				}
-			}
+			def known = listed.get(event.upgradeTxHash);
 			if (known == null) {
 				ctx._source.upgrades.add(event);
 				changed = true;

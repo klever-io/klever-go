@@ -109,8 +109,8 @@ func TestSCDeploysScripts_SkipWhatIsAlreadyIndexed(t *testing.T) {
 	payload, err := serializeDeploys([]*data.ScDeployInfo{{TxHash: "deploy"}})
 	require.NoError(t, err)
 	deploy := script(payload)
-	require.Contains(t, deploy, "if (ctx._source.deployTxHash == event.upgradeTxHash) {known = ctx._source;}")
-	require.Contains(t, deploy, "if (upgrade.upgradeTxHash == event.upgradeTxHash) {known = upgrade;}")
+	require.Contains(t, deploy, "listed.put(ctx._source.deployTxHash, ctx._source);")
+	require.Contains(t, deploy, "listed.put(upgrade.upgradeTxHash, upgrade);")
 	require.Contains(t, deploy, "if (known == null) {ctx._source.upgrades.add(event);")
 	require.Contains(t, deploy, "if (!changed) {ctx.op = 'none';}")
 }
