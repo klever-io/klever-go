@@ -31,7 +31,7 @@
 # Environment variables
 #   LOG=*:DEBUG                 Log level filter (default: *:INFO)
 #   VERBOSE=1                   Add -v to go test invocations
-#   RELEASE=1                   Strip DWARF + trim paths (CI / release builds)
+#   RELEASE=1                   Strip DWARF + trim paths (CI / release builds); needs go.mod's exact Go
 #   FOR_DEV=dev-                Prefix docker image tags with "dev-"
 #   FOR_TESTNET=-testnet        Suffix docker image tags with "-testnet"
 #   E2E_NODE_URL, E2E_PROXY_URL Used by tests-e2e
@@ -92,6 +92,22 @@ LOG=*:INFO
 endif
 
 GOCMD=go
+
+# The one Go version releases are built with: go.mod's go directive. Docker builder images use it too.
+override GO_VERSION := $(shell awk '/^go /{print $$2}' go.mod)
+ifeq ($(GO_VERSION),)
+$(error GO_VERSION is empty: run make from the repository root, where go.mod is)
+endif
+
+# go.mod only sets a minimum, and a newer Go would build too. A release build needs the exact version.
+ifeq ($(RELEASE),1)
+# GOTOOLCHAIN is passed on because make before 4.4 exports its command-line variables to recipes only.
+override BUILD_GO_VERSION := $(shell GOTOOLCHAIN='$(GOTOOLCHAIN)' $(GOCMD) env GOVERSION)
+ifneq ($(BUILD_GO_VERSION),go$(GO_VERSION))
+$(error RELEASE=1 needs go$(GO_VERSION), as in go.mod, but $(GOCMD) is '$(BUILD_GO_VERSION)': set GOTOOLCHAIN=go$(GO_VERSION))
+endif
+endif
+
 override GOOS_TARGET := $(shell $(GOCMD) env GOOS)
 
 # Some vendored cgo static archives lack .note.GNU-stack markers, which makes

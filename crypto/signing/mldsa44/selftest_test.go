@@ -1,7 +1,9 @@
 package mldsa44
 
 import (
+	"bytes"
 	"crypto/fips140"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"testing"
@@ -54,7 +56,7 @@ func TestSelfTest_FailsWhenAVectorDoesNotVerify(t *testing.T) {
 			data, err := json.Marshal(v)
 			require.NoError(t, err)
 
-			err = selfTest(data)
+			err = selfTest(data, Verify, VerifyProof)
 			require.ErrorIs(t, err, ErrSelfTestFailed)
 			assert.ErrorIs(t, err, c.cause)
 			assert.ErrorContains(t, err, c.names)
@@ -62,7 +64,56 @@ func TestSelfTest_FailsWhenAVectorDoesNotVerify(t *testing.T) {
 		})
 	}
 
-	assert.ErrorIs(t, selfTest([]byte(`{"publicKey":"zz"}`)), ErrSelfTestFailed)
+	assert.ErrorIs(t, selfTest([]byte(`{"publicKey":"zz"}`), Verify, VerifyProof), ErrSelfTestFailed)
+}
+
+// A verifier that accepts what it should refuse fails the self-test, whatever it accepts
+func TestSelfTest_FailsWhenABadSignatureIsAccepted(t *testing.T) {
+	v := make(map[string][]byte)
+	for field, value := range readSelfTestVector(t) {
+		decoded, err := hex.DecodeString(value)
+		require.NoError(t, err)
+		v[field] = decoded
+	}
+	// lax wraps a verifier so that it also accepts what accepts reports
+	lax := func(verify verifier, accepts func(message, signature []byte) bool) verifier {
+		return func(publicKey, message, signature []byte) error {
+			if accepts(message, signature) {
+				return nil
+			}
+			return verify(publicKey, message, signature)
+		}
+	}
+	anything := func(_, _ []byte) bool { return true }
+	altered := func(pinned []byte) func(_, signature []byte) bool {
+		return func(_, signature []byte) bool {
+			return len(signature) == SignatureSize && !bytes.Equal(signature, v["signature"]) && !bytes.Equal(signature, v["proof"]) &&
+				bytes.Equal(signature[:32], pinned[:32])
+		}
+	}
+	exactly := func(want []byte) func(_, signature []byte) bool {
+		return func(_, signature []byte) bool { return bytes.Equal(signature, want) }
+	}
+
+	cases := map[string]struct {
+		verify, verifyProof verifier
+		names               string
+	}{
+		"any transaction signature": {lax(Verify, anything), VerifyProof, "transaction signature"},
+		"any proof":                 {Verify, lax(VerifyProof, anything), "proof"},
+		"an altered signature":      {lax(Verify, altered(v["signature"])), VerifyProof, "altered transaction signature"},
+		"an altered proof":          {Verify, lax(VerifyProof, altered(v["proof"])), "altered proof of possession"},
+		"a proof as a signature":    {lax(Verify, exactly(v["proof"])), VerifyProof, "proof of possession as a transaction signature"},
+		"a signature as a proof":    {Verify, lax(VerifyProof, exactly(v["signature"])), "transaction signature as a proof of possession"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			err := selfTest(selfTestVector, c.verify, c.verifyProof)
+			require.ErrorIs(t, err, ErrSelfTestFailed)
+			assert.ErrorIs(t, err, errBadSignatureAccepted)
+			assert.ErrorContains(t, err, c.names)
+		})
+	}
 }
 
 func TestModuleHint_BlamesOnlyTheModuleWithoutMLDSA(t *testing.T) {
