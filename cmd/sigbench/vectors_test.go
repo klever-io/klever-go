@@ -194,6 +194,29 @@ var repairs = map[string]func(t *testing.T, bad, good signatureRow, context stri
 	"HashML-DSA (SHA-512) signature, same key, message and context": func(_ *testing.T, bad, good signatureRow, _ string) bool {
 		return bad.PublicKey == good.PublicKey && bad.Message == good.Message && bad.Signature != good.Signature
 	},
+	"malformed: a response coefficient out of range": func(t *testing.T, bad, good signatureRow, _ string) bool {
+		return differOnlyIn(t, bad.Signature, good.Signature, 32, 35)
+	},
+	"malformed: hint indices out of order": func(t *testing.T, bad, good signatureRow, _ string) bool {
+		signature := unhex(t, bad.Name, fieldSignature, bad.Signature)
+		signature[2336], signature[2337] = signature[2337], signature[2336]
+		return bad.Signature != good.Signature && hex.EncodeToString(signature) == good.Signature
+	},
+	"malformed: an unused hint slot is not zero": func(t *testing.T, bad, good signatureRow, _ string) bool {
+		signature := unhex(t, bad.Name, fieldSignature, good.Signature)
+		used := 2336 + int(signature[2419])
+		return signature[used] == 0 && differOnlyIn(t, bad.Signature, good.Signature, used, used+1)
+	},
+	"malformed: hint count above 80": func(t *testing.T, bad, good signatureRow, _ string) bool {
+		return differOnlyIn(t, bad.Signature, good.Signature, 2419, 2420)
+	},
+}
+
+// differOnlyIn reports whether two hex strings differ, and only in the bytes from start to end
+func differOnlyIn(t *testing.T, a, b string, start, end int) bool {
+	t.Helper()
+	x, y := unhex(t, "differOnlyIn", "a", a), unhex(t, "differOnlyIn", "b", b)
+	return len(x) == len(y) && !bytes.Equal(x, y) && bytes.Equal(x[:start], y[:start]) && bytes.Equal(x[end:], y[end:])
 }
 
 // oneBitApart reports whether two hex strings of the same length differ in exactly one bit

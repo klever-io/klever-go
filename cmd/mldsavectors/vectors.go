@@ -224,7 +224,12 @@ func invalidRows(keys []key) ([]vector, error) {
 		return nil, err
 	}
 
-	return []vector{
+	malformed, err := malformedRows(k, message, good)
+	if err != nil {
+		return nil, err
+	}
+
+	return append([]vector{
 		row("signed with the empty context", k, message, noContext, errSignature),
 		row("signed with another context (\"klever-tx-v2\")", k, message, otherContext, errSignature),
 		row("one bit of the signature flipped", k, message, flippedSignature, errSignature),
@@ -234,6 +239,45 @@ func invalidRows(keys []key) ([]vector, error) {
 		row("verified against another seed's public key", other, message, good, errSignature),
 		row("public key one byte short (1,311 bytes)", shortKey, message, good, errPublicKey),
 		row("HashML-DSA (SHA-512) signature, same key, message and context", k, message, preHashed, errSignature),
+	}, malformed...), nil
+}
+
+// An ML-DSA-44 signature is the 32-byte challenge hash, the response z (4 polynomials of 256
+// coefficients, 18 bits each) and the hint: 80 slots that list the hint's indices in increasing
+// order for each of 4 polynomials, unused ones zero, then the running count after each polynomial.
+const (
+	responseStart = 32
+	hintStart     = responseStart + 4*256*18/8
+	hintSlots     = 80
+	hintCounts    = hintStart + hintSlots
+)
+
+// malformedRows are signatures of the right size that hold a response above FIPS 204's bound or a hint
+// it refuses to decode. Each changes one field of a good signature.
+func malformedRows(k key, message, good []byte) ([]vector, error) {
+	first, used := int(good[hintCounts]), int(good[mldsa44.SignatureSize-1])
+	if first < 2 || used >= hintSlots {
+		return nil, fmt.Errorf("row %q: the signature's hint has no two indices to swap or no free slot", k.row)
+	}
+
+	largeResponse := bytes.Clone(good)
+	largeResponse[responseStart], largeResponse[responseStart+1] = 0, 0
+	largeResponse[responseStart+2] &^= 0x03 // the first 18 bits: z = 2^17, above the bound
+
+	unordered := bytes.Clone(good)
+	unordered[hintStart], unordered[hintStart+1] = good[hintStart+1], good[hintStart]
+
+	usedPadding := bytes.Clone(good)
+	usedPadding[hintStart+used] = 1
+
+	overCount := bytes.Clone(good)
+	overCount[mldsa44.SignatureSize-1] = hintSlots + 1
+
+	return []vector{
+		row("malformed: a response coefficient out of range", k, message, largeResponse, errSignature),
+		row("malformed: hint indices out of order", k, message, unordered, errSignature),
+		row("malformed: an unused hint slot is not zero", k, message, usedPadding, errSignature),
+		row("malformed: hint count above 80", k, message, overCount, errSignature),
 	}, nil
 }
 
@@ -381,8 +425,9 @@ func generate(keyIDPath string, existing []byte) ([]byte, error) {
 		RandomNote: "A hedged (randomized) signature. Signers needn't reproduce it; verifiers must accept it.",
 		Randomized: randomized,
 		InvalidNote: "Each must fail. error is the class: invalid_signature (wrong context, altered bytes, " +
-			"wrong size, wrong key, HashML-DSA) or invalid_public_key (wrong size). The HashML-DSA row signs " +
-			"SHA-512 of the message (FIPS 204 Algorithm 4); a verifier must never accept it.",
+			"wrong size, wrong key, HashML-DSA, malformed signature) or invalid_public_key (wrong size). The HashML-DSA row " +
+			"signs SHA-512 of the message (FIPS 204 Algorithm 4); a verifier must never accept it. The malformed rows have " +
+			"the right size but hold a response above FIPS 204's bound or a hint it refuses to decode.",
 		Invalid: invalid,
 		PossessNote: "Proofs of possession, carried in AccKey.proof when an UpdateAccountPermission adds the key. " +
 			"message is keyid.PossessionMessage(keyId) = BLAKE2b-256(\"" + keyid.PossessionDomain + "\" ‖ keyId); " +

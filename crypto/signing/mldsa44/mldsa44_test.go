@@ -21,7 +21,7 @@ const vectorsPath = "../keyid/testdata/mldsa44_signature_vectors.json"
 // the generator test keeps the randomized row as it finds it. After regenerating the file on
 // purpose, run the CIRCL checks (cd cmd/sigbench && go test -run MLDSA44Vectors .) and update
 // this value in the same change.
-const vectorFileSHA256 = "fd984d24f7a4d85fe7d37793162151bde8f114759c95f63024474162e79c4270"
+const vectorFileSHA256 = "e2fd8152b5990739f42fe846ee0825d8ccb33f034361468c7245a10d11b334a4"
 
 func TestVerify_VectorFileIsPinned(t *testing.T) {
 	t.Parallel()
