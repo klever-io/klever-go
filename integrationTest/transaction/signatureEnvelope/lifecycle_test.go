@@ -67,11 +67,13 @@ const (
 	// stateSites: only the account's permission shows it, which the interceptor does not read;
 	// the tx validator, against the committed state, and block processing refuse it
 	stateSites
+	// admissionOnly: only the tx validator refuses it, and only as a new transaction
+	admissionOnly
 )
 
 // refuse checks that the three sites agree on a transaction: the tx validator refuses it with
 // want, the interceptor too when it can see why and otherwise lets it through, and a block built
-// with the transaction in every pool leaves it out on every node
+// with the transaction in every pool leaves it out on every node, unless only admission refuses it
 func (l *lifecycle) refuse(tx *transaction.Transaction, want error, sites site) {
 	l.t.Helper()
 	interceptor, validator, err := l.nodes[0].AdmissionVerdicts(tx)
@@ -84,6 +86,9 @@ func (l *lifecycle) refuse(tx *transaction.Transaction, want error, sites site) 
 	}
 	_, err = l.nodes[0].SendTransaction(tx)
 	require.ErrorIs(l.t, err, want, "admission")
+	if sites == admissionOnly {
+		return
+	}
 
 	if l.chain.slot%slotsPerEpoch == 0 { // an epoch start block carries no transactions
 		l.nodes = proposeOneBlock(l.t, l.nodes, l.chain)
@@ -200,10 +205,10 @@ func TestEnvelope_AnAccountMovesFromEd25519ToMLDSASignersAcrossEpochs(t *testing
 	tx, txHash = l.transfer()
 	l.commit(envelopeOnly(tx, a.sign(t, txHash), b.sign(t, txHash)))
 
-	// three signers where two meet the threshold: the surplus entry is refused
+	// three signers where two meet the threshold: the surplus entry is refused in a new transaction
 	tx, txHash = l.attempt()
 	l.refuse(envelopeOnly(tx, walletEntry(t, l.nodes[0], l.owner, tx), a.sign(t, txHash), b.sign(t, txHash)),
-		process.ErrSurplusSignatures, stateSites)
+		process.ErrSurplusSignatures, admissionOnly)
 
 	// in a later epoch again: ed25519 and B drop A
 	l.nextEpoch()

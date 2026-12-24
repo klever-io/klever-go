@@ -9,12 +9,15 @@ import (
 	"github.com/klever-io/klever-go/data/state"
 )
 
-// PQSignerCount is how many post-quantum signatures a transaction under the permission can carry:
-// the most non-ed25519 signers in any set of the permission's signers that an envelope may use,
-// one that reaches the threshold with no surplus signature (VerifyPermissionEnvelope). The fee
-// for those signatures depends only on this count, so it comes from the tx's PermissionID and
-// state, never from the signature fields: those sit outside the tx hash, and two nodes may hold
-// copies of one tx signed by different signers, or in field 2 and field 9.
+// PQSignerCount is how many post-quantum signatures a new transaction under the permission can
+// carry: the most non-ed25519 signers in any set of the permission's signers that reaches the
+// threshold with no surplus signature, which admission requires (CheckNoSurplusSignatures). A block
+// may run a transaction with more, up to core.MaxPermissionSigners: the permission may have changed
+// since it was admitted, and only the admission of a new transaction refuses a copy with more. It
+// still pays for this count. The fee for those signatures depends only on this count, so it comes
+// from the tx's PermissionID and state, never from the signature fields: those sit outside the tx
+// hash, and two nodes may hold copies of one tx signed by different signers, or in field 2 and
+// field 9.
 //
 // So a tx pays for the post-quantum signatures its permission can need, even when it is signed by
 // ed25519 alone: an Owner of ed25519 weight 1 plus an ML-DSA backup key of weight 1, threshold 1,

@@ -66,12 +66,14 @@ func TestTxValidator_SignatureEnvelope(t *testing.T) {
 	wrongAlgorithm.Algorithm = transaction.SignatureAlgorithm_SigMLDSA65
 	wrongSize := entry(second, secondKey)
 	wrongSize.Signature = wrongSize.Signature[:63]
+	invalid := entry(second, firstKey)
 
 	// thresholds of zero exist in permissions written before FixAuditChangesV3
 	zero, one := int64(0), int64(1)
 	scenarios := []struct {
 		name            string
 		pq              bool
+		requested       bool
 		secondAlgorithm keyid.Algorithm
 		threshold       *int64 // 2 when nil
 		legacy          [][]byte
@@ -89,6 +91,14 @@ func TestTxValidator_SignatureEnvelope(t *testing.T) {
 		{name: "below threshold", pq: true, envelope: []*transaction.TxSignature{entry(first, firstKey)}, wantErr: common.ErrSignatureThreshold},
 		{name: "a signature the threshold doesn't need", pq: true, threshold: &one, envelope: []*transaction.TxSignature{entry(first, firstKey), entry(second, secondKey)},
 			wantErr: process.ErrSurplusSignatures},
+		{name: "a signature the threshold doesn't need, refused before any is verified", pq: true, threshold: &one,
+			envelope: []*transaction.TxSignature{entry(first, firstKey), invalid}, wantErr: process.ErrSurplusSignatures},
+		{name: "a signature the threshold doesn't need, requested", pq: true, requested: true, threshold: &one,
+			envelope: []*transaction.TxSignature{entry(first, firstKey), entry(second, secondKey)}},
+		{name: "an invalid signature the threshold doesn't need, requested", pq: true, requested: true, threshold: &one,
+			envelope: []*transaction.TxSignature{entry(first, firstKey), invalid}, wantErr: common.ErrInvalidSignature},
+		{name: "below threshold, requested", pq: true, requested: true, envelope: []*transaction.TxSignature{entry(first, firstKey)},
+			wantErr: common.ErrSignatureThreshold},
 		{name: "a signature the threshold doesn't need, legacy", pq: true, threshold: &one, legacy: [][]byte{sign(firstKey), sign(secondKey)}},
 		{name: "threshold 0, one signature", pq: true, threshold: &zero, envelope: []*transaction.TxSignature{entry(first, firstKey)}},
 		{name: "threshold 0, two signatures", pq: true, threshold: &zero, envelope: []*transaction.TxSignature{entry(first, firstKey), entry(second, secondKey)},
@@ -125,10 +135,12 @@ func TestTxValidator_SignatureEnvelope(t *testing.T) {
 				},
 			}
 			txValidator, err := dataValidators.NewTxValidator(dataValidators.ArgsTxValidator{
-				Accounts:             accounts,
-				TxStorer:             storageTest,
-				DataPool:             getTxPoolsHolder(),
-				WhiteListHandler:     &mock.WhiteListHandlerStub{},
+				Accounts: accounts,
+				TxStorer: storageTest,
+				DataPool: getTxPoolsHolder(),
+				WhiteListHandler: &mock.WhiteListHandlerStub{
+					IsWhiteListedCalled: func(process.InterceptedData) bool { return scenario.requested },
+				},
 				PubkeyConverter:      mock.NewPubkeyConverterMock(32),
 				SingleSigner:         signer,
 				KeyGen:               keyGen,

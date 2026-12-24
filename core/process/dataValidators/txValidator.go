@@ -264,7 +264,7 @@ func (txv *txValidator) checkSignatures(
 	interceptedTx process.TxValidatorHandler,
 	txHash []byte,
 	account state.UserAccountHandler,
-	checkFees bool,
+	isNew bool,
 ) error {
 	switch txv.singleSigner.(type) {
 	case *disabledSig.DisabledSingleSig:
@@ -285,14 +285,14 @@ func (txv *txValidator) checkSignatures(
 	}
 
 	// before the signatures, so an underpaid tx costs no post-quantum verification
-	if checkFees {
+	if isNew {
 		err = txv.checkFees(interceptedTx, permission)
 		if err != nil {
 			return err
 		}
 	}
 
-	signWeight, err := txv.verifySignatures(interceptedTx, txHash, permission, account)
+	signWeight, err := txv.verifySignatures(interceptedTx, txHash, permission, account, isNew)
 	if err != nil {
 		return err
 	}
@@ -343,12 +343,15 @@ func (txv *txValidator) checkFees(interceptedTx process.TxValidatorHandler, perm
 }
 
 // verifySignatures verifies the legacy signatures or the field-9 envelope, whichever the
-// transaction carries, and returns the weight that signed
+// transaction carries, and returns the weight that signed. Only a new tx is refused for an envelope
+// signature the threshold doesn't need: like the fee check, a requested tx skips that rule, because
+// earlier txs of its block may change the permission.
 func (txv *txValidator) verifySignatures(
 	interceptedTx process.TxValidatorHandler,
 	txHash []byte,
 	permission *state.Permission,
 	account state.UserAccountHandler,
+	isNew bool,
 ) (int64, error) {
 	envelope := interceptedTx.SignatureEnvelope()
 	err := process.CheckSignatureFields(interceptedTx.Signature(), envelope, txv.envelopeEnabled())
@@ -357,7 +360,14 @@ func (txv *txValidator) verifySignatures(
 	}
 
 	if len(envelope) > 0 {
-		_, signWeight, err := process.VerifyPermissionEnvelope(txv.keyGen, txv.singleSigner, account, permission, envelope, txHash, txv.kAppController.GetForkController())
+		forkController := txv.kAppController.GetForkController()
+		if isNew {
+			err = process.CheckNoSurplusSignatures(permission, envelope, forkController)
+			if err != nil {
+				return 0, err
+			}
+		}
+		_, signWeight, err := process.VerifyPermissionEnvelope(txv.keyGen, txv.singleSigner, account, permission, envelope, txHash, forkController)
 		return signWeight, err
 	}
 
