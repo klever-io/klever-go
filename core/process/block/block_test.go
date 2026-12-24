@@ -3916,6 +3916,7 @@ type processBlockTestDeps struct {
 	requestHandler *epochAwareRequestHandler
 	hook           *contextmock.BlockchainHookStub
 	epochNotifier  process.EpochNotifier
+	forkController core.ForkController // every fork enabled when nil
 	txCoordinator  process.TransactionCoordinator
 	reverts        *int
 }
@@ -3977,6 +3978,9 @@ func newMetaProcessorForProcessBlock(t *testing.T, deps processBlockTestDeps) pr
 	args.RequestHandler = deps.requestHandler
 	args.BlockChainHook = deps.hook
 	args.EpochNotifier = deps.epochNotifier
+	if deps.forkController != nil {
+		args.ForkController = deps.forkController
+	}
 	if deps.txCoordinator != nil {
 		args.TxCoordinator = deps.txCoordinator
 	}
@@ -4144,6 +4148,79 @@ func TestMetaProcessor_ProcessBlockRestoresEpochStateOnLateFailure(t *testing.T)
 	assert.Equal(t, currentEpoch, requestHandler.epoch, "request handler epoch must be restored to the committed epoch after a late failure")
 	assert.True(t, sawFutureConfig, "the future-epoch block must have advanced the fork flag before failing, otherwise the revert assertion is vacuous")
 	assert.False(t, futureFlagEnabled, "fork flags derived from the epoch notifier must revert to the committed-epoch config after a late failure")
+}
+
+// The block that turns PQSignaturesV1 on forgets the requests made before it, whose answers may have
+// been refused, each time it is processed. After a restart past the fork that is the first block the
+// node processes, as the fork flags start off. No other block does.
+func TestMetaProcessor_ProcessBlockForgetsRequestsWhenPQSignaturesActivate(t *testing.T) {
+	const (
+		currentEpoch   = uint32(7)
+		epochStartSlot = uint64(100)
+		slotsPerEpoch  = uint64(100)
+	)
+	tests := []struct {
+		name       string
+		forkEpoch  uint32
+		blockEpoch uint32
+		restarted  bool     // no block has set the fork flags yet
+		want       []string // over two attempts, as the first one fails and is undone
+	}{
+		{name: "the fork's first block", forkEpoch: currentEpoch + 1, blockEpoch: currentEpoch + 1,
+			want: []string{"forget", "request", "forget", "request"}},
+		{name: "before the fork", forkEpoch: currentEpoch + 2, blockEpoch: currentEpoch + 1, want: []string{"request", "request"}},
+		{name: "after the fork", forkEpoch: currentEpoch, blockEpoch: currentEpoch + 1, want: []string{"request", "request"}},
+		{name: "after the fork, the first block since a restart", forkEpoch: currentEpoch - 1, blockEpoch: currentEpoch, restarted: true,
+			want: []string{"forget", "request", "request"}},
+		{name: "within an epoch", forkEpoch: currentEpoch + 1, blockEpoch: currentEpoch, want: []string{"request", "request"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			currentHeader := &block.Block{Header: &block.BlockHeader{
+				Epoch: currentEpoch, Slot: 110, Nonce: 11, RandSeed: []byte("seed"),
+			}}
+			epochNotifier := notifier.NewGenericEpochNotifier()
+			forkController, err := fork.NewForkController(config.EnableEpochs{PQSignaturesV1: tc.forkEpoch}, epochNotifier)
+			require.NoError(t, err)
+			if !tc.restarted {
+				epochNotifier.CheckEpoch(currentEpoch)
+			}
+
+			var calls []string
+			requestHandler := &epochAwareRequestHandler{}
+			requestHandler.ResetRequestsCalled = func() { calls = append(calls, "forget") }
+			reverts := 0
+			mp := newMetaProcessorForProcessBlock(t, processBlockTestDeps{
+				currentHeader: currentHeader,
+				currentHash:   []byte("current-hash"),
+				trigger: newEpochStartTriggerForProcessBlock(t, forkController, createMockMetaArguments().Hasher,
+					currentEpoch, epochStartSlot, slotsPerEpoch),
+				requestHandler: requestHandler,
+				hook:           &contextmock.BlockchainHookStub{},
+				epochNotifier:  epochNotifier,
+				forkController: forkController,
+				txCoordinator: &mock.TransactionCoordinatorMock{
+					RequestBlockTransactionsCalled:    func(*block.Block) { calls = append(calls, "request") },
+					IsDataPreparedForProcessingCalled: func(func() time.Duration) error { return assert.AnError },
+				},
+				reverts: &reverts,
+			})
+
+			header := &block.Block{Header: &block.BlockHeader{
+				Epoch: tc.blockEpoch, Slot: 111, Nonce: 12, ParentHash: []byte("current-hash"), PrevRandSeed: []byte("seed"),
+			}}
+			if tc.blockEpoch > currentEpoch {
+				header.Header.Slot = 250
+				header.Header.IsEpochStart = true
+				header.Header.PrevEpochStartSlot = epochStartSlot
+			}
+			for range 2 {
+				require.ErrorIs(t, mp.ProcessBlock(header, haveTime), assert.AnError)
+				require.Equal(t, currentEpoch >= tc.forkEpoch, forkController.PQSignaturesV1(), "the failed block is undone")
+			}
+			assert.Equal(t, tc.want, calls)
+		})
+	}
 }
 
 // The time-out check returns its error directly (not through the err variable),
