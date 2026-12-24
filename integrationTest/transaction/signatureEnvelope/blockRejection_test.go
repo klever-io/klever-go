@@ -48,30 +48,49 @@ func (l *lifecycle) rejectBlock(valid, refused *transaction.Transaction, want er
 
 	l.nodes, _, err = integrationTest.ConsensusNodes(l.nodes, l.chain.slot)
 	require.NoError(t, err)
-	proposer, validators := l.nodes[0], l.nodes[1:]
+	validators := l.nodes[1:]
 	require.NotEmpty(t, validators)
 	addToEveryPool(t, l.nodes[:1], valid)
 	addToEveryPool(t, validators, refused)
+	l.rejectProposal(key)
+
+	for _, n := range validators {
+		n.DataPool.Transactions().RemoveData(key, "0")
+	}
+	addToEveryPool(t, validators, valid)
+	l.acceptRejected()
+}
+
+// rejectProposal has the first node propose a block with the transaction and checks that the
+// others reject it with an execution mismatch and an unchanged state
+func (l *lifecycle) rejectProposal(key []byte) {
+	t := l.t
+	t.Helper()
+	proposer, validators := l.nodes[0], l.nodes[1:]
 	before := make([]nodeState, len(validators))
 	for i, n := range validators {
 		before[i] = l.stateOf(n)
 	}
 
-	blockNonce := l.chain.nonce
-	l.chain.slot, l.chain.nonce, l.nodes, err = integrationTest.ProposeAndSyncOneBlock(t, l.nodes, 0, l.chain.slot, blockNonce)
+	err := l.proposeBlock()
 	require.ErrorIs(t, err, process.ErrBlockExecutionNotMatchingHeader)
 	require.ErrorIs(t, err, process.ErrInvalidTXFees)
+	require.Same(t, proposer, l.nodes[0])
 	require.Equal(t, [][]byte{key}, proposer.Blkc.GetCurrentBlockHeader().GetTxHashes(), "the block carries the transaction")
 	for i, n := range validators {
 		require.Equal(t, before[i], l.stateOf(n), "a rejected block changed the state")
 	}
+}
 
+// acceptRejected checks that the validators accept the block they rejected, once the only thing
+// the test put in its way is gone
+func (l *lifecycle) acceptRejected() {
+	t := l.t
+	t.Helper()
 	l.settled++
-	for _, n := range validators {
-		n.DataPool.Transactions().RemoveData(key, "0")
-		addToEveryPool(t, []*processorNode.ProcessorNode{n}, valid)
-		require.NoError(t, n.SyncNode(blockNonce), "only the refused envelope kept the block out")
-		require.Equal(t, l.stateOf(proposer), l.stateOf(n))
+	for _, n := range l.nodes[1:] {
+		require.NoError(t, n.SyncNode(l.chain.nonce-1), "only the refused transaction kept the block out")
+		require.Equal(t, l.stateOf(l.nodes[0]), l.stateOf(n))
 		require.Equal(t, l.settled, nonce(n, l.owner))
 	}
 }
