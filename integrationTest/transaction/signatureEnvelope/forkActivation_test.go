@@ -5,8 +5,11 @@ import (
 	"time"
 
 	"github.com/klever-io/klever-go/common"
+	"github.com/klever-io/klever-go/common/mock"
 	"github.com/klever-io/klever-go/config"
 	"github.com/klever-io/klever-go/core/process"
+	"github.com/klever-io/klever-go/data/batch"
+	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/integrationTest"
 	"github.com/klever-io/klever-go/integrationTest/processorNode"
 	commonTxTest "github.com/klever-io/klever-go/integrationTest/transaction"
@@ -84,4 +87,72 @@ func TestEnvelope_ActivatesAtTheForkEpoch(t *testing.T) {
 
 	fresh, _ := l.transfer()
 	l.commit(envelopeOnly(fresh, walletEntry(t, l.nodes[0], l.owner, fresh)))
+}
+
+// Before PQSignaturesV1 a node refuses a new transaction that registers a post-quantum key, from
+// its API and from gossip, but takes the same transaction when it requested it for a block. Block
+// processing runs it on every node as before the refusal existed.
+func TestPQKeys_BeforeTheForkOnlyARequestedRegistrationIsAdmitted(t *testing.T) {
+	nodes, wallets := setupNodesBeforePQSignatures(t, 3)
+	owner, sender := wallets[0], wallets[1]
+	key := newMLDSAKey(t, 1)
+
+	// the transaction builder refuses the signer too, so it goes into a built transaction
+	register, _ := updatePermissionTx(t, nodes[0], owner, ownerPermission(1, walletSigner(owner)))
+	register.RawData.Contract[0].Parameter = permissionParameter(t, ownerPermission(1, walletSigner(owner), key.withProof(1)))
+	register, _ = repriceAndSign(t, nodes[0], owner, register)
+	_, err := nodes[0].SendTransaction(register)
+	require.ErrorIs(t, err, process.ErrPostQuantumSignersNotEnabled)
+
+	// a node handles the transactions of one message in order, so once it holds the transfer it
+	// has decided on the registration
+	transfer, _ := transferTx(t, nodes[0], sender, wallets[2], transferAmount)
+	registerKey, transferKey := poolKey(t, nodes[0], register), poolKey(t, nodes[0], transfer)
+	for _, n := range nodes {
+		gossip(t, n, register, transfer)
+		waitInPool(t, n, transferKey)
+		_, found := n.DataPool.Transactions().SearchFirstData(registerKey)
+		require.False(t, found, "gossip admitted the registration")
+
+		n.RequestHandler.RequestTransaction([][]byte{registerKey})
+		gossip(t, n, register)
+		waitInPool(t, n, registerKey)
+	}
+
+	nodes = proposeOneBlock(t, nodes, newChain())
+	for _, n := range nodes {
+		require.False(t, n.ForkController.PQSignaturesV1())
+		require.Equal(t, uint64(1), nonce(n, sender))
+		require.Equal(t, uint64(1), nonce(n, owner), "the block carries the registration")
+		require.Empty(t, storedPQKey(t, n, owner.Address, key.id))
+		permission, _, err := integrationTest.GetUserAccount(n, owner.Address).GetPermission(0)
+		require.NoError(t, err)
+		require.Len(t, permission.Signers, 2)
+		require.Equal(t, key.id, permission.Signers[1].Address)
+		require.Zero(t, permission.Signers[1].Algorithm, "stored as before the fork")
+	}
+}
+
+// gossip hands transactions to a node's interceptor as one message from a peer
+func gossip(t *testing.T, node *processorNode.ProcessorNode, txs ...*transaction.Transaction) {
+	t.Helper()
+	message := &batch.Batch{}
+	for _, tx := range txs {
+		data, err := node.InternalMarshalizer.Marshal(tx)
+		require.NoError(t, err)
+		message.Data = append(message.Data, data)
+	}
+	data, err := node.InternalMarshalizer.Marshal(message)
+	require.NoError(t, err)
+	interceptor, err := node.InterceptorsContainer.Get(common.TransactionTopic)
+	require.NoError(t, err)
+	require.NoError(t, interceptor.ProcessReceivedMessage(&mock.P2PMessageMock{DataField: data, PeerField: "peer"}, "peer"))
+}
+
+func waitInPool(t *testing.T, node *processorNode.ProcessorNode, key []byte) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		_, found := node.DataPool.Transactions().SearchFirstData(key)
+		return found
+	}, 5*time.Second, 10*time.Millisecond)
 }
