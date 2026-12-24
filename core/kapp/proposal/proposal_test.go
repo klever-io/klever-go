@@ -1984,8 +1984,19 @@ func createProposalSettingMinKFIVoteAmount(
 	fixV7 bool,
 	value []byte,
 ) (transaction.Transaction_TXResultCode, *mock.ReceiptsContextStub, error) {
+	return createProposalSetting(t, kapps.EnumParameter_MinKFIVoteAmount, value, func(forks *mock.ForkControllerStub) {
+		forks.FixAuditChangesV7Value = fixV7
+	})
+}
+
+func createProposalSetting(
+	t *testing.T,
+	parameter kapps.EnumParameter,
+	value []byte,
+	setForks func(*mock.ForkControllerStub),
+) (transaction.Transaction_TXResultCode, *mock.ReceiptsContextStub, error) {
 	proposalKApp, accCacher, forkController, kappController := setupVoteTest(t)
-	forkController.FixAuditChangesV7Value = fixV7
+	setForks(forkController)
 	setMinKFIVoteAmount(kappController, 1)
 	receipts := captureReceipts(kappController)
 
@@ -1998,25 +2009,24 @@ func createProposalSettingMinKFIVoteAmount(
 
 	code, err := proposalKApp.Create(proposerAddr, &transaction.ProposalContract{
 		EpochsDuration: 10,
-		Parameters: map[int32][]byte{
-			int32(kapps.EnumParameter_MinKFIVoteAmount): value,
-		},
+		Parameters:     map[int32][]byte{int32(parameter): value},
 	})
 
 	return code, receipts, err
 }
 
-func TestCreateTreatsMinKFIVoteAmountAsAnUnknownParameterBeforeTheFork(t *testing.T) {
-	cases := map[string][]byte{
-		"valid value":         []byte("10000000"),
-		"empty value":         {},
-		"nil value":           nil,
-		"not a number":        []byte("abc"),
-		"not valid utf8":      {0xff, 0xfe},
-		"longer than a limit": []byte(strings.Repeat("1", core.MaxProposalParamLength+1)),
-	}
+// valuesOfAnUnknownParameter are values that make no difference to a proposal naming an unknown parameter
+var valuesOfAnUnknownParameter = map[string][]byte{
+	"valid value":         []byte("10000000"),
+	"empty value":         {},
+	"nil value":           nil,
+	"not a number":        []byte("abc"),
+	"not valid utf8":      {0xff, 0xfe},
+	"longer than a limit": []byte(strings.Repeat("1", core.MaxProposalParamLength+1)),
+}
 
-	for name, value := range cases {
+func TestCreateTreatsMinKFIVoteAmountAsAnUnknownParameterBeforeTheFork(t *testing.T) {
+	for name, value := range valuesOfAnUnknownParameter {
 		t.Run(name, func(t *testing.T) {
 			code, receipts, err := createProposalSettingMinKFIVoteAmount(t, false, value)
 
@@ -2050,6 +2060,58 @@ func TestCreateValidatesMinKFIVoteAmountAfterTheFork(t *testing.T) {
 			if tc.err != nil {
 				require.ErrorIs(t, err, tc.err)
 				require.Equal(t, transaction.Transaction_ParameterInvalid, code)
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, transaction.Transaction_Ok, code)
+			require.Empty(t, receipts.GetErrors())
+		})
+	}
+}
+
+func TestCreateTreatsFeePerPQSignatureAsAnUnknownParameterBeforeTheFork(t *testing.T) {
+	require.EqualValues(t, 42, kapps.EnumParameter_FeePerPQSignature)
+
+	for name, value := range valuesOfAnUnknownParameter {
+		t.Run(name, func(t *testing.T) {
+			code, receipts, err := createProposalSetting(t, kapps.EnumParameter_FeePerPQSignature, value,
+				func(forks *mock.ForkControllerStub) { forks.PQSignaturesV1Value = false })
+
+			require.Equal(t, common.ErrInvalidParameter, err)
+			require.Equal(t, transaction.Transaction_ParameterInvalid, code)
+			errs := receipts.GetErrors()
+			require.Len(t, errs, 1)
+			require.Equal(t, common.ErrFieldInvalidProposalParams, string(errs[0].Data[1]))
+			// the text is consensus output, so it is pinned as a literal
+			require.Equal(t, "invalid parameter", string(errs[0].Data[2]))
+		})
+	}
+}
+
+func TestCreateValidatesFeePerPQSignatureAfterTheFork(t *testing.T) {
+	cases := []struct {
+		name  string
+		value []byte
+		err   error
+	}{
+		{"the default", []byte("1000000"), nil},
+		{"the floor", []byte("0"), nil},
+		{"below the floor", []byte("-1"), common.ErrInvalidParameter},
+		{"an empty value", []byte{}, common.ErrInvalidValue},
+		{"a value that is not utf8", []byte{0xff, 0xfe}, common.ErrInvalidValue},
+		{"an over-long value", []byte(strings.Repeat("1", core.MaxProposalParamLength+1)), common.ErrInvalidValue},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, receipts, err := createProposalSetting(t, kapps.EnumParameter_FeePerPQSignature, tc.value,
+				func(forks *mock.ForkControllerStub) { forks.PQSignaturesV1Value = true })
+
+			if tc.err != nil {
+				require.Equal(t, tc.err, err)
+				require.Equal(t, transaction.Transaction_ParameterInvalid, code)
+				require.Equal(t, tc.err.Error(), string(receipts.GetErrors()[0].Data[2]))
 				return
 			}
 
