@@ -217,7 +217,8 @@ func (p *proposalKapp) validateNewParameters(params map[int32][]byte, controller
 	for _, parameter := range types.OrderedKeys(params, p.forkController.FixAuditChangesV7()) {
 		value := params[parameter]
 		if len(kapps.EnumParameter_name[parameter]) == 0 ||
-			(parameter == int32(kapps.EnumParameter_MinKFIVoteAmount) && !p.forkController.FixAuditChangesV7()) {
+			(parameter == int32(kapps.EnumParameter_MinKFIVoteAmount) && !p.forkController.FixAuditChangesV7()) ||
+			(parameter == int32(kapps.EnumParameter_FeePerPQSignature) && !p.forkController.PQSignaturesV1()) {
 			return common.ErrInvalidParameter
 		}
 
