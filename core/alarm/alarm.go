@@ -2,7 +2,6 @@ package alarm
 
 import (
 	"context"
-	"sync"
 	"time"
 )
 
@@ -11,6 +10,7 @@ type eventType int
 const (
 	add eventType = iota
 	cancel
+	reset
 )
 
 const timeoutNoAlarm = time.Second * 100000
@@ -29,21 +29,24 @@ type alarmItem struct {
 }
 
 type alarmScheduler struct {
-	cancelFunc         context.CancelFunc
-	scheduledAlarms    map[string]*alarmItem
-	event              chan alarmEvent
-	mutScheduledAlarms sync.RWMutex
+	cancelFunc context.CancelFunc
+	// closed ends the wait of a caller once the process loop has stopped or is about to
+	closed <-chan struct{}
+	// scheduledAlarms is only used by the process loop. A caller must not read it to decide what to
+	// send: an alarm that was just added may not be in it yet
+	scheduledAlarms map[string]*alarmItem
+	event           chan alarmEvent
 }
 
 // NewAlarmScheduler creates a new alarm scheduler instance and starts it's process loop
 func NewAlarmScheduler() *alarmScheduler {
+	ctx, cancelFunc := context.WithCancel(context.Background())
 	as := &alarmScheduler{
-		cancelFunc:      nil,
+		cancelFunc:      cancelFunc,
+		closed:          ctx.Done(),
 		scheduledAlarms: make(map[string]*alarmItem),
 		event:           make(chan alarmEvent),
 	}
-	ctx, cancelFunc := context.WithCancel(context.Background())
-	as.cancelFunc = cancelFunc
 
 	go as.startProcessLoop(ctx)
 
@@ -58,32 +61,28 @@ func (as *alarmScheduler) Add(callback func(alarmID string), duration time.Durat
 		callback:          callback,
 	}
 
-	evt := alarmEvent{
+	as.send(alarmEvent{
 		alarmID: alarmID,
 		alarm:   alarm,
 		event:   add,
-	}
-
-	as.event <- evt
+	})
 }
 
-// Cancel cancels a scheduled alarm
+// Cancel cancels a scheduled alarm. It does nothing if the alarm is not scheduled
 func (as *alarmScheduler) Cancel(alarmID string) {
-	as.mutScheduledAlarms.RLock()
-	_, ok := as.scheduledAlarms[alarmID]
-	as.mutScheduledAlarms.RUnlock()
-
-	if !ok {
-		return
-	}
-
-	evt := alarmEvent{
+	as.send(alarmEvent{
 		alarmID: alarmID,
-		alarm:   nil,
 		event:   cancel,
-	}
+	})
+}
 
-	as.event <- evt
+// send hands an event to the process loop, which handles the events in order. After Close it returns
+// without waiting for the loop
+func (as *alarmScheduler) send(evt alarmEvent) {
+	select {
+	case as.event <- evt:
+	case <-as.closed:
+	}
 }
 
 func (as *alarmScheduler) startProcessLoop(ctx context.Context) {
@@ -113,6 +112,8 @@ func (as *alarmScheduler) handleEvent(evt alarmEvent, elapsedSinceLastUpdate tim
 		waitTime = as.handleAdd(elapsedSinceLastUpdate, evt.alarm, evt.alarmID)
 	case cancel:
 		waitTime = as.handleCancel(elapsedSinceLastUpdate, evt.alarmID)
+	case reset:
+		waitTime = as.handleReset(elapsedSinceLastUpdate, evt.alarmID)
 	default:
 		waitTime = as.updateAlarms(elapsedSinceLastUpdate)
 	}
@@ -127,9 +128,7 @@ func (as *alarmScheduler) handleAdd(
 ) time.Duration {
 	waitTime := as.updateAlarms(elapsedSinceLastUpdate)
 
-	as.mutScheduledAlarms.Lock()
 	as.scheduledAlarms[alarmID] = alarm
-	as.mutScheduledAlarms.Unlock()
 
 	if waitTime > alarm.remainingDuration {
 		waitTime = alarm.remainingDuration
@@ -139,19 +138,28 @@ func (as *alarmScheduler) handleAdd(
 }
 
 func (as *alarmScheduler) handleCancel(elapsedSinceLastUpdate time.Duration, alarmID string) time.Duration {
-	as.mutScheduledAlarms.Lock()
 	delete(as.scheduledAlarms, alarmID)
-	as.mutScheduledAlarms.Unlock()
 
 	return as.updateAlarms(elapsedSinceLastUpdate)
+}
+
+// handleReset starts the alarm again with its initial duration, if it is still scheduled
+func (as *alarmScheduler) handleReset(elapsedSinceLastUpdate time.Duration, alarmID string) time.Duration {
+	alarm, ok := as.scheduledAlarms[alarmID]
+	if !ok {
+		return as.updateAlarms(elapsedSinceLastUpdate)
+	}
+
+	// taken out first, so that the time elapsed before the reset doesn't count for this alarm
+	delete(as.scheduledAlarms, alarmID)
+	alarm.remainingDuration = alarm.initialDuration
+
+	return as.handleAdd(elapsedSinceLastUpdate, alarm, alarmID)
 }
 
 // updateAlarms updates the remaining duration for all alarms and returns the remaining minimum duration
 func (as *alarmScheduler) updateAlarms(elapsed time.Duration) time.Duration {
 	minDuration := timeoutNoAlarm
-
-	as.mutScheduledAlarms.Lock()
-	defer as.mutScheduledAlarms.Unlock()
 
 	for alarmID, alarm := range as.scheduledAlarms {
 		if alarm.remainingDuration <= elapsed+toleranceExpiry {
@@ -173,28 +181,13 @@ func (as *alarmScheduler) Close() {
 	as.cancelFunc()
 }
 
-// Reset resets the alarm with the given id
+// Reset starts the alarm with the given id again with its initial duration. It does nothing if the
+// alarm is not scheduled
 func (as *alarmScheduler) Reset(alarmID string) {
-	as.mutScheduledAlarms.RLock()
-	alarm, ok := as.scheduledAlarms[alarmID]
-	if !ok {
-		as.mutScheduledAlarms.RUnlock()
-		return
-	}
-
-	callback := alarm.callback
-	duration := alarm.initialDuration
-	as.mutScheduledAlarms.RUnlock()
-
-	evt := alarmEvent{
+	as.send(alarmEvent{
 		alarmID: alarmID,
-		alarm:   nil,
-		event:   cancel,
-	}
-
-	as.event <- evt
-
-	as.Add(callback, duration, alarmID)
+		event:   reset,
+	})
 }
 
 // IsInterfaceNil returns true if interface is nil
