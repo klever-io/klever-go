@@ -23,8 +23,16 @@ func (l *lifecycle) runBlock(txs ...*transaction.Transaction) {
 }
 
 // proposeBlock has the slot's proposer commit one block and the other nodes process it, and returns
-// their errors. The nodes get the block straight from the proposer, so it can't arrive late.
+// their errors
 func (l *lifecycle) proposeBlock() error {
+	l.t.Helper()
+	l.proposeOnly()
+	return integrationTest.SyncBlock(l.nodes, 0, l.chain.nonce-1)
+}
+
+// proposeOnly has the slot's proposer commit one block that the other nodes have yet to process.
+// They get the block straight from the proposer, so it can't arrive late.
+func (l *lifecycle) proposeOnly() {
 	l.t.Helper()
 	nodes, publicKeys, err := integrationTest.ConsensusNodes(l.nodes, l.chain.slot)
 	require.NoError(l.t, err)
@@ -37,10 +45,8 @@ func (l *lifecycle) proposeBlock() error {
 	for _, n := range nodes[1:] {
 		n.DataPool.Headers().AddHeader(head.GetCurrentBlockHeaderHash(), head.GetCurrentBlockHeader().Clone())
 	}
-	err = integrationTest.SyncBlock(nodes, 0, l.chain.nonce)
 	l.chain.slot++
 	l.chain.nonce++
-	return err
 }
 
 // registerKey makes the ML-DSA key the owner's only signer

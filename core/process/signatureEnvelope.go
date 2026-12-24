@@ -17,7 +17,8 @@ import (
 
 // The checks below cover the field-9 signature envelope (PQSignaturesV1, design doc §4.3 and §4.4).
 // The interceptor runs the structure checks; transaction admission and block processing run the
-// same structure checks again and then verify, so the three sites can't drift apart.
+// same structure checks again and then verify, so the three sites can't drift apart. Admission also
+// refuses a new transaction with a signature its permission doesn't need (CheckNoSurplusSignatures).
 
 // ErrSignatureEnvelopeNotEnabled signals a field-9 signature envelope before PQSignaturesV1
 var ErrSignatureEnvelopeNotEnabled = errors.New("signature envelope not enabled")
@@ -36,7 +37,7 @@ var ErrInvalidSignatureEnvelope = errors.New("invalid signature envelope")
 var ErrEnvelopePublicKeyNotAccepted = errors.New("signature envelope public key not accepted")
 
 // ErrSurplusSignatures signals an envelope that still reaches the permission's threshold without
-// one of its signatures: an envelope carries only the signatures the threshold needs
+// one of its signatures: a new transaction's envelope carries only the signatures the threshold needs
 var ErrSurplusSignatures = errors.New("signature envelope carries a signature the threshold doesn't need")
 
 // ed25519SignatureSize is the exact length of an ed25519 signature (RFC 8032)
@@ -233,8 +234,8 @@ func FindEnvelopeSigner(signers []*state.Key, alg keyid.Algorithm, keyID []byte)
 }
 
 // VerifyPermissionEnvelope checks the envelope's structure, finds each entry's signer in the
-// permission by key id and algorithm, refuses signatures the threshold doesn't need
-// (ErrSurplusSignatures), and only then verifies each signature. Each signer counts once: the
+// permission by key id and algorithm, and only then verifies each signature, every one of them even
+// when the threshold needs fewer (CheckNoSurplusSignatures). Each signer counts once: the
 // structure check allows one entry per key id, and an entry finds only the signer whose address is
 // that key id. It returns the signers that signed, in the SignedBy receipt's form (ParseSignedBy
 // reads it), and their total weight. A signature that doesn't verify, or names no signer of the
@@ -255,11 +256,6 @@ func VerifyPermissionEnvelope(
 	}
 
 	signers, err := envelopeSigners(permission, envelope, forks)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	err = checkNoSurplusSignatures(permission, signers)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -306,9 +302,26 @@ func envelopeSigners(permission *state.Permission, envelope []*transaction.TxSig
 	return signers, nil
 }
 
-// checkNoSurplusSignatures refuses an envelope that still reaches the threshold without one of its
-// signers (see surplusSigner). The rule runs before any signature is verified.
-func checkNoSurplusSignatures(permission *state.Permission, signers []envelopeSigner) error {
+// CheckNoSurplusSignatures refuses an envelope that still reaches the threshold without one of its
+// signers (see surplusSigner), so a new transaction carries no more signatures than its fee pays
+// for (PQSignerCount). It verifies no signature, and it checks the envelope's structure and signers
+// first, with VerifyPermissionEnvelope's errors.
+//
+// Only the admission of a new transaction applies it. An earlier transaction of the same block, or
+// of a block the node hasn't processed yet, may change the permission, and with it how many
+// signatures are surplus, after the transaction was signed and admitted. So block processing takes
+// a surplus signature, and so does a node that requested the transaction for a block.
+func CheckNoSurplusSignatures(permission *state.Permission, envelope []*transaction.TxSignature, forks pqsig.Forks) error {
+	err := CheckSignatureEnvelope(envelope, forks)
+	if err != nil {
+		return err
+	}
+
+	signers, err := envelopeSigners(permission, envelope, forks)
+	if err != nil {
+		return err
+	}
+
 	weights := make([]int64, len(signers))
 	for i, signer := range signers {
 		weights[i] = signer.key.Weight

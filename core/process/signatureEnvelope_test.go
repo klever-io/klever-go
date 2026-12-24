@@ -251,9 +251,10 @@ func TestVerifyPermissionEnvelope(t *testing.T) {
 	})
 }
 
-// An envelope carries only the signatures its permission's threshold needs: the fee is per
-// signature, and a relayer must not be able to pad a tx after it was signed.
-func TestVerifyPermissionEnvelope_RefusesSurplusSignatures(t *testing.T) {
+// A new transaction's envelope carries only the signatures its permission's threshold needs: the fee
+// is per signature, and a relayer must not be able to pad a tx after it was signed. The verifier,
+// which block processing also runs, counts every signature.
+func TestCheckNoSurplusSignatures(t *testing.T) {
 	t.Parallel()
 
 	keyGen := signing.NewKeyGenerator(ed25519.NewEd25519())
@@ -279,43 +280,43 @@ func TestVerifyPermissionEnvelope_RefusesSurplusSignatures(t *testing.T) {
 		wantErr    error
 	}{
 		{name: "2-of-3 signed by two", permission: permission(2, 1, 1, 1), signers: []permissionSigner{first, third}, wantWeight: 2},
-		{name: "2-of-3 signed by all three", permission: permission(2, 1, 1, 1), signers: []permissionSigner{first, second, third}, wantErr: process.ErrSurplusSignatures},
+		{name: "2-of-3 signed by all three", permission: permission(2, 1, 1, 1), signers: []permissionSigner{first, second, third}, wantWeight: 3, wantErr: process.ErrSurplusSignatures},
 		{name: "a heavy signer alone", permission: permission(2, 2, 1, 1), signers: []permissionSigner{first}, wantWeight: 2},
 		{name: "two light signers instead of the heavy one", permission: permission(2, 2, 1, 1), signers: []permissionSigner{second, third}, wantWeight: 2},
-		{name: "a light signer next to the heavy one", permission: permission(2, 2, 1, 1), signers: []permissionSigner{third, first}, wantErr: process.ErrSurplusSignatures},
-		{name: "a zero-weight signer adds nothing", permission: permission(1, 1, 0), signers: []permissionSigner{first, second}, wantErr: process.ErrSurplusSignatures},
+		{name: "a light signer next to the heavy one", permission: permission(2, 2, 1, 1), signers: []permissionSigner{third, first}, wantWeight: 3, wantErr: process.ErrSurplusSignatures},
+		{name: "a zero-weight signer adds nothing", permission: permission(1, 1, 0), signers: []permissionSigner{first, second}, wantWeight: 1, wantErr: process.ErrSurplusSignatures},
 		{name: "below the threshold is left to the threshold check", permission: permission(3, 1, 1, 1), signers: []permissionSigner{first, second}, wantWeight: 2},
 		{name: "every signature needed past the threshold", permission: permission(3, 2, 2, 2), signers: []permissionSigner{first, second}, wantWeight: 4},
 		// permissions written before FixAuditChangesV3 may hold a threshold of zero or below
 		{name: "threshold 0, one signature", permission: permission(0, 1, 1), signers: []permissionSigner{first}, wantWeight: 1},
-		{name: "threshold 0, two signatures", permission: permission(0, 1, 1), signers: []permissionSigner{first, second}, wantErr: process.ErrSurplusSignatures},
+		{name: "threshold 0, two signatures", permission: permission(0, 1, 1), signers: []permissionSigner{first, second}, wantWeight: 2, wantErr: process.ErrSurplusSignatures},
 		{name: "one zero-weight signature is left to the threshold check", permission: permission(1, 0), signers: []permissionSigner{first}, wantWeight: 0},
-		{name: "a negative-weight signer is never needed", permission: permission(1, 2, -1), signers: []permissionSigner{first, second}, wantErr: process.ErrSurplusSignatures},
+		{name: "a negative-weight signer is never needed", permission: permission(1, 2, -1), signers: []permissionSigner{first, second}, wantWeight: 1, wantErr: process.ErrSurplusSignatures},
 		// pre-FixAuditChangesV3 weight sums could wrap: removing the weight-1 signer still leaves
 		// MaxInt64 - 1, even though dropping the lightest (-1) wraps below the threshold
 		{name: "a surplus signer hidden by an int64 wrap", permission: permission(5, math.MaxInt64, 1, -1), signers: []permissionSigner{first, second, third},
-			wantErr: process.ErrSurplusSignatures},
+			wantWeight: math.MaxInt64, wantErr: process.ErrSurplusSignatures},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			_, weight, err := process.VerifyPermissionEnvelope(keyGen, signer, nil, tc.permission, envelopeEntries(t, txHash, tc.signers...), txHash, forksOn)
-			if tc.wantErr != nil {
-				require.ErrorIs(t, err, tc.wantErr)
-				return
-			}
+			entries := envelopeEntries(t, txHash, tc.signers...)
+			require.ErrorIs(t, process.CheckNoSurplusSignatures(tc.permission, entries, forksOn), tc.wantErr)
+
+			_, weight, err := process.VerifyPermissionEnvelope(keyGen, signer, nil, tc.permission, entries, txHash, forksOn)
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantWeight, weight)
 		})
 	}
 
-	t.Run("refused before any signature is verified", func(t *testing.T) {
+	t.Run("a malformed envelope and an unknown signer keep the verifier's errors", func(t *testing.T) {
 		t.Parallel()
 
-		entries := envelopeEntries(t, []byte("other hash"), first, second, third)
-		_, _, err := process.VerifyPermissionEnvelope(keyGen, signer, nil, permission(2, 1, 1, 1), entries, txHash, forksOn)
-		assert.ErrorIs(t, err, process.ErrSurplusSignatures)
+		assert.ErrorIs(t, process.CheckNoSurplusSignatures(permission(1, 1), []*transaction.TxSignature{nil}, forksOn),
+			process.ErrInvalidSignatureEnvelope)
+		assert.ErrorIs(t, process.CheckNoSurplusSignatures(permission(1, 1), envelopeEntries(t, txHash, second), forksOn),
+			common.ErrInvalidSignature)
 	})
 }
 
