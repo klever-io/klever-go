@@ -6,6 +6,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/klever-io/klever-go/core"
 	"github.com/klever-io/klever-go/core/alarm"
 	"github.com/klever-io/klever-go/tools/atomic"
 	"github.com/stretchr/testify/require"
@@ -337,11 +338,15 @@ func TestAlarmScheduler_CancelDuringResetIsNeverLost(t *testing.T) {
 			alarmID := strconv.Itoa(i)
 			alarmScheduler.Add(cb, alarmExpiry, alarmID)
 
+			// the cancel waits for the goroutine to start, so that it often lands during the reset
+			resetStarted := make(chan struct{})
 			resetDone := make(chan struct{})
 			go func() {
 				defer close(resetDone)
+				close(resetStarted)
 				alarmScheduler.Reset(alarmID)
 			}()
+			<-resetStarted
 			alarmScheduler.Cancel(alarmID)
 			<-resetDone
 		}
@@ -351,48 +356,67 @@ func TestAlarmScheduler_CancelDuringResetIsNeverLost(t *testing.T) {
 	})
 }
 
-func TestAlarmScheduler_ResetStartsTheFullDurationAgain(t *testing.T) {
+func TestAlarmScheduler_ExpiryTimeAfterCancelOrReset(t *testing.T) {
 	t.Parallel()
 
-	synctest.Test(t, func(t *testing.T) {
-		alarmExpiry := time.Second
-		alarmScheduler := alarm.NewAlarmScheduler()
-		defer alarmScheduler.Close()
+	const otherAlarm = "alarm2"
+	alarmExpiry := time.Second
+	callTime := alarmExpiry / 4
 
-		expired := make(chan time.Time, 2)
-		alarmScheduler.Add(func(_ string) { expired <- time.Now() }, alarmExpiry, testAlarm)
-		time.Sleep(alarmExpiry / 4)
-		resetTime := time.Now()
-		alarmScheduler.Reset(testAlarm)
+	tests := map[string]struct {
+		call     func(alarmScheduler core.TimersScheduler)
+		expected time.Duration
+	}{
+		"reset starts the full duration again": {
+			call:     func(as core.TimersScheduler) { as.Reset(testAlarm) },
+			expected: callTime + alarmExpiry,
+		},
+		"reset after another request starts the full duration again": {
+			call: func(as core.TimersScheduler) {
+				as.Cancel(otherAlarm)
+				as.Reset(testAlarm)
+			},
+			expected: callTime + alarmExpiry,
+		},
+		"reset of another alarm changes nothing": {
+			call:     func(as core.TimersScheduler) { as.Reset(otherAlarm) },
+			expected: alarmExpiry,
+		},
+		"cancel of another alarm changes nothing": {
+			call:     func(as core.TimersScheduler) { as.Cancel(otherAlarm) },
+			expected: alarmExpiry,
+		},
+		"reset of an unknown alarm changes nothing": {
+			call:     func(as core.TimersScheduler) { as.Reset("unknown") },
+			expected: alarmExpiry,
+		},
+		"cancel of an unknown alarm changes nothing": {
+			call:     func(as core.TimersScheduler) { as.Cancel("unknown") },
+			expected: alarmExpiry,
+		},
+	}
 
-		select {
-		case expiredTime := <-expired:
-			// the scheduler may fire an alarm up to 10ms early
-			require.GreaterOrEqual(t, expiredTime.Sub(resetTime), alarmExpiry-time.Millisecond*10)
-		case <-time.After(time.Second * 10):
-			require.Fail(t, "the alarm did not fire after the reset")
-		}
-		time.Sleep(alarmExpiry * 3 / 2)
-		require.Empty(t, expired, "the alarm fired twice")
-	})
-}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-func TestAlarmScheduler_ResetOfAnUnknownAlarmDoesNothing(t *testing.T) {
-	t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				alarmScheduler := alarm.NewAlarmScheduler()
+				defer alarmScheduler.Close()
 
-	synctest.Test(t, func(t *testing.T) {
-		var firedID atomic.String
-		alarmExpiry := time.Millisecond * 50
-		alarmScheduler := alarm.NewAlarmScheduler()
-		defer alarmScheduler.Close()
+				startTime := time.Now()
+				expired := make(chan time.Duration, 2)
+				alarmScheduler.Add(func(_ string) { expired <- time.Since(startTime) }, alarmExpiry, testAlarm)
+				alarmScheduler.Add(func(_ string) {}, alarmExpiry*3, otherAlarm)
+				time.Sleep(callTime)
+				tt.call(alarmScheduler)
+				time.Sleep(alarmExpiry * 5)
 
-		alarmScheduler.Reset("unknown")
-		alarmScheduler.Add(firedID.Set, alarmExpiry, testAlarm)
-		alarmScheduler.Reset("unknown")
-		time.Sleep(alarmExpiry * 3)
-
-		require.Equal(t, testAlarm, firedID.Get())
-	})
+				require.Len(t, expired, 1, "the alarm must fire exactly once")
+				require.Equal(t, tt.expected, <-expired)
+			})
+		})
+	}
 }
 
 func TestAlarmScheduler_CallsAfterCloseReturn(t *testing.T) {

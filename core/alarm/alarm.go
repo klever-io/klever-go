@@ -30,7 +30,7 @@ type alarmItem struct {
 
 type alarmScheduler struct {
 	cancelFunc context.CancelFunc
-	// closed is closed when the scheduler is closed, so that no caller waits for a stopped process loop
+	// closed ends the wait of a caller once the process loop has stopped or is about to
 	closed <-chan struct{}
 	// scheduledAlarms is only used by the process loop. A caller must not read it to decide what to
 	// send: an alarm that was just added may not be in it yet
@@ -76,7 +76,8 @@ func (as *alarmScheduler) Cancel(alarmID string) {
 	})
 }
 
-// send hands an event to the process loop, which handles the events in order. After Close the event is dropped
+// send hands an event to the process loop, which handles the events in order. After Close it returns
+// without waiting for the loop
 func (as *alarmScheduler) send(evt alarmEvent) {
 	select {
 	case as.event <- evt:
