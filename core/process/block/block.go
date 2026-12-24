@@ -163,8 +163,7 @@ func (mp *metaProcessor) ProcessBlock(
 		}
 	}()
 
-	mp.epochNotifier.CheckEpoch(headerHandler.GetEpoch())
-	mp.requestHandler.SetEpoch(headerHandler.GetEpoch())
+	mp.advanceEpoch(headerHandler.GetEpoch())
 
 	mp.kAppController.GetValidatorsKApp().GetAccountsCacher().ResetAll(
 		mp.forkController.ProcessorFlowITOPrice(),
@@ -242,6 +241,21 @@ func (mp *metaProcessor) ProcessBlock(
 	}
 
 	return nil
+}
+
+// advanceEpoch moves the fork flags and the request handler to the epoch of the block being
+// processed. The block that turns PQSignaturesV1 on also forgets the requests made until then. A
+// syncing node asks for the transactions of the blocks ahead, and until the fork its interceptor
+// refuses a message that holds a signature envelope, with every other transaction in it. Each one
+// would still count as requested, and could not be requested again until that expires. The flags
+// start off, so after a restart past the fork the first block processed does this too.
+func (mp *metaProcessor) advanceEpoch(epoch uint32) {
+	wasEnabled := mp.forkController.PQSignaturesV1()
+	mp.epochNotifier.CheckEpoch(epoch)
+	mp.requestHandler.SetEpoch(epoch)
+	if !wasEnabled && mp.forkController.PQSignaturesV1() {
+		mp.requestHandler.ResetRequests()
+	}
 }
 
 // validateBlockAndRequestMissing wraps checkBlockValidity and, on an

@@ -133,8 +133,58 @@ func TestPQKeys_BeforeTheForkOnlyARequestedRegistrationIsAdmitted(t *testing.T) 
 	}
 }
 
+// Before PQSignaturesV1 a node refuses a message with an envelope, and every transaction in it, even
+// when it requested them. Once a block turns the fork on, it can request all of them again at once.
+func TestEnvelope_ANodeRequestsRefusedTransactionsAgainAtTheFork(t *testing.T) {
+	nodes, wallets := setupNodesBeforePQSignatures(t, 3)
+	l := &lifecycle{t: t, nodes: nodes, chain: newChain(), owner: wallets[0], payee: wallets[2]}
+	legacy, _ := transferTx(t, nodes[0], wallets[1], l.payee, transferAmount)
+	envelope, _ := l.transfer()
+	envelopeOnly(envelope, walletEntry(t, nodes[0], l.owner, envelope))
+	keys := [][]byte{poolKey(t, nodes[0], legacy), poolKey(t, nodes[0], envelope)}
+
+	for l.chain.slot%slotsPerEpoch != 0 { // the epoch start block turns the fork on
+		l.runBlock()
+	}
+	for _, n := range l.nodes {
+		require.False(t, n.ForkController.PQSignaturesV1())
+		// what RequestTransaction records
+		n.WhiteListHandler.Add(keys)
+		for _, key := range keys {
+			require.NoError(t, n.RequestedItemsHandler.Add(string(key)))
+		}
+		require.ErrorIs(t, deliver(t, n, legacy, envelope), common.ErrNoSignatures)
+	}
+
+	l.runBlock()
+	validator := l.nodes[1] // building a block, as the proposer did, forgets no request
+	require.True(t, validator.ForkController.PQSignaturesV1())
+	for _, key := range keys {
+		require.False(t, validator.RequestedItemsHandler.Has(string(key)), "still counted as requested")
+	}
+
+	for _, n := range l.nodes {
+		n.WhiteListHandler.Add(keys)
+		gossip(t, n, legacy, envelope)
+		for _, key := range keys {
+			waitInPool(t, n, key)
+		}
+	}
+	l.runBlock()
+	for _, n := range l.nodes {
+		require.Equal(t, uint64(1), nonce(n, l.owner))
+		require.Equal(t, uint64(1), nonce(n, wallets[1]))
+	}
+}
+
 // gossip hands transactions to a node's interceptor as one message from a peer
 func gossip(t *testing.T, node *processorNode.ProcessorNode, txs ...*transaction.Transaction) {
+	t.Helper()
+	require.NoError(t, deliver(t, node, txs...))
+}
+
+// deliver is gossip that returns the interceptor's refusal
+func deliver(t *testing.T, node *processorNode.ProcessorNode, txs ...*transaction.Transaction) error {
 	t.Helper()
 	message := &batch.Batch{}
 	for _, tx := range txs {
@@ -146,7 +196,7 @@ func gossip(t *testing.T, node *processorNode.ProcessorNode, txs ...*transaction
 	require.NoError(t, err)
 	interceptor, err := node.InterceptorsContainer.Get(common.TransactionTopic)
 	require.NoError(t, err)
-	require.NoError(t, interceptor.ProcessReceivedMessage(&mock.P2PMessageMock{DataField: data, PeerField: "peer"}, "peer"))
+	return interceptor.ProcessReceivedMessage(&mock.P2PMessageMock{DataField: data, PeerField: "peer"}, "peer")
 }
 
 func waitInPool(t *testing.T, node *processorNode.ProcessorNode, key []byte) {
