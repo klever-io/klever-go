@@ -108,7 +108,7 @@ func loadSigners(path string) (ed, ml signer, err error) {
 	}
 	var f keyIDFile
 	if err = json.Unmarshal(data, &f); err != nil {
-		return ed, ml, fmt.Errorf("%s: %w", path, err)
+		return ed, ml, at(path, err)
 	}
 
 	found := map[string]signer{}
@@ -118,7 +118,7 @@ func loadSigners(path string) (ed, ml signer, err error) {
 		}
 		s, err := signerFromRow(v.Algorithm, v.PublicKey, v.KeyID)
 		if err != nil {
-			return ed, ml, fmt.Errorf("%s: %w", v.Name, err)
+			return ed, ml, at(v.Name, err)
 		}
 		found[v.Name] = s
 	}
@@ -152,6 +152,11 @@ func signerFromRow(alg uint32, pkHex, idHex string) (signer, error) {
 	return signer{algorithm: keyid.Algorithm(alg), publicKey: pk, keyID: id}, nil
 }
 
+// at says which file or row an error comes from
+func at(where string, err error) error {
+	return fmt.Errorf("%s: %w", where, err)
+}
+
 // loadProof reads the signer's proof of possession and checks it as registration does, so the
 // account key row can never carry a proof the chain would refuse.
 func loadProof(path string, s signer) ([]byte, error) {
@@ -161,7 +166,7 @@ func loadProof(path string, s signer) ([]byte, error) {
 	}
 	var f signatureFile
 	if err = json.Unmarshal(data, &f); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return nil, at(path, err)
 	}
 
 	for _, v := range f.Possession {
@@ -170,14 +175,14 @@ func loadProof(path string, s signer) ([]byte, error) {
 		}
 		proof, err := hex.DecodeString(v.Signature)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", v.Name, err)
+			return nil, at(v.Name, err)
 		}
 		message, err := keyid.PossessionMessage(s.keyID)
 		if err != nil {
 			return nil, err
 		}
 		if err = pqsig.VerifyProof(s.algorithm, s.publicKey, message, proof); err != nil {
-			return nil, fmt.Errorf("%s: %w", v.Name, err)
+			return nil, at(v.Name, err)
 		}
 		return proof, nil
 	}
