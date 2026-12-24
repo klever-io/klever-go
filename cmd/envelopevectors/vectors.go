@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	"github.com/klever-io/klever-go/crypto/signing/keyid"
+	"github.com/klever-io/klever-go/crypto/signing/pqsig"
 	"github.com/klever-io/klever-go/data/transaction"
 	"github.com/klever-io/klever-go/tools/marshal"
 )
@@ -27,6 +28,9 @@ const (
 	mldsa44Row = "ML-DSA-44, seed 00..1f"
 )
 
+// The proof of possession comes from this row of the ML-DSA-44 signature vectors
+const mldsa44ProofRow = "proof of possession, " + mldsa44Row
+
 type keyIDFile struct {
 	Vectors []struct {
 		Name      string `json:"name"`
@@ -34,6 +38,13 @@ type keyIDFile struct {
 		PublicKey string `json:"publicKey"`
 		KeyID     string `json:"keyId"`
 	} `json:"vectors"`
+}
+
+type signatureFile struct {
+	Possession []struct {
+		Name      string `json:"name"`
+		Signature string `json:"signature"`
+	} `json:"possession"`
 }
 
 type signer struct {
@@ -64,6 +75,7 @@ type accKeyVector struct {
 	Algorithm     uint32 `json:"algorithm"`
 	AlgorithmName string `json:"algorithmName"`
 	PublicKey     string `json:"publicKey"`
+	Proof         string `json:"proof"`
 	Encoded       string `json:"encoded"`
 }
 
@@ -140,6 +152,38 @@ func signerFromRow(alg uint32, pkHex, idHex string) (signer, error) {
 	return signer{algorithm: keyid.Algorithm(alg), publicKey: pk, keyID: id}, nil
 }
 
+// loadProof reads the signer's proof of possession and checks it as registration does, so the
+// account key row can never carry a proof the chain would refuse.
+func loadProof(path string, s signer) ([]byte, error) {
+	data, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		return nil, err
+	}
+	var f signatureFile
+	if err = json.Unmarshal(data, &f); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+
+	for _, v := range f.Possession {
+		if v.Name != mldsa44ProofRow {
+			continue
+		}
+		proof, err := hex.DecodeString(v.Signature)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", v.Name, err)
+		}
+		message, err := keyid.PossessionMessage(s.keyID)
+		if err != nil {
+			return nil, err
+		}
+		if err = pqsig.VerifyProof(s.algorithm, s.publicKey, message, proof); err != nil {
+			return nil, fmt.Errorf("%s: %w", v.Name, err)
+		}
+		return proof, nil
+	}
+	return nil, fmt.Errorf("%s: row %q is required", path, mldsa44ProofRow)
+}
+
 func (s signer) name() string {
 	return s.algorithm.String()
 }
@@ -170,8 +214,12 @@ func encode(m *marshal.ProtoMarshalizer, msg interface{}) (string, error) {
 	return hex.EncodeToString(data), nil
 }
 
-func generate(keyIDVectors string) ([]byte, error) {
+func generate(keyIDVectors, signatureVectors string) ([]byte, error) {
 	ed, ml, err := loadSigners(keyIDVectors)
+	if err != nil {
+		return nil, err
+	}
+	proof, err := loadProof(signatureVectors, ml)
 	if err != nil {
 		return nil, err
 	}
@@ -191,8 +239,13 @@ func generate(keyIDVectors string) ([]byte, error) {
 			"vector rows '" + ed25519Row + "' and '" + mldsa44Row + "'.",
 		EnvelopeNote: "encoded is a Transaction message holding only field 9. In a full transaction the same bytes " +
 			"follow fields 1 to 8. A transaction uses field 2 (legacy Ed25519 signatures) or field 9, never both.",
-		AccKeyNote: "AccKey in UpdateAccountPermissionContract. The account-state Key message has the same field " +
-			"numbers and types (algorithm as uint32), so it encodes to the same bytes.",
+		AccKeyNote: "AccKey in UpdateAccountPermissionContract: {address = 1, weight = 2 (varint), algorithm = 3 (varint), " +
+			"publicKey = 4, proof = 5}. From PQSignaturesV1 on, a signer that is not Ed25519 carries its public key and its " +
+			"proof of possession when the account doesn't store the key yet, on one of its listings in the update; any other " +
+			"listing names the key by its address alone. An account that doesn't store the key can register each of these " +
+			"rows as it is. The proof is the row '" + mldsa44ProofRow + "' of mldsa44_signature_vectors.json. The " +
+			"account-state Key message encodes fields 1 to 3 the same way (algorithm as uint32) and a stored signer sets no " +
+			"other field, so it is these bytes without the public key and the proof.",
 	}
 
 	if err = f.addTxSignatures(m, ed, ml); err != nil {
@@ -201,7 +254,7 @@ func generate(keyIDVectors string) ([]byte, error) {
 	if err = f.addEnvelopes(m, ed, ml); err != nil {
 		return nil, err
 	}
-	if err = f.addAccKeys(m, ed, ml); err != nil {
+	if err = f.addAccKeys(m, ed, ml, proof); err != nil {
 		return nil, err
 	}
 
@@ -255,15 +308,15 @@ func (f *file) addEnvelopes(m *marshal.ProtoMarshalizer, ed, ml signer) error {
 	return nil
 }
 
-func (f *file) addAccKeys(m *marshal.ProtoMarshalizer, ed, ml signer) error {
+func (f *file) addAccKeys(m *marshal.ProtoMarshalizer, ed, ml signer, proof []byte) error {
 	for _, tc := range []struct {
 		name string
 		s    signer
 		key  *transaction.AccKey
 	}{
 		{"Ed25519 signer, as registered today", ed, &transaction.AccKey{Address: ed.keyID, Weight: 1}},
-		{"ML-DSA-44 signer with its public key", ml, &transaction.AccKey{
-			Address: ml.keyID, Weight: 1, Algorithm: ml.wireAlgorithm(), PublicKey: ml.publicKey,
+		{"ML-DSA-44 signer with its public key and proof of possession", ml, &transaction.AccKey{
+			Address: ml.keyID, Weight: 1, Algorithm: ml.wireAlgorithm(), PublicKey: ml.publicKey, Proof: proof,
 		}},
 	} {
 		encoded, err := encode(m, tc.key)
@@ -277,6 +330,7 @@ func (f *file) addAccKeys(m *marshal.ProtoMarshalizer, ed, ml signer) error {
 			Algorithm:     uint32(tc.s.algorithm),
 			AlgorithmName: tc.s.name(),
 			PublicKey:     hex.EncodeToString(tc.key.PublicKey),
+			Proof:         hex.EncodeToString(tc.key.Proof),
 			Encoded:       encoded,
 		})
 	}

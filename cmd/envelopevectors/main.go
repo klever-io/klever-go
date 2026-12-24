@@ -21,9 +21,11 @@ func main() {
 	out := flag.String("o", "", "output file (stdout when empty)")
 	keyIDVectors := flag.String("keyid", "crypto/signing/keyid/testdata/keyid_vectors.json",
 		"key id vectors to take the public keys from")
+	signatureVectors := flag.String("signatures", "crypto/signing/keyid/testdata/mldsa44_signature_vectors.json",
+		"ML-DSA-44 signature vectors to take the proof of possession from")
 	flag.Parse()
 
-	data, err := generate(*keyIDVectors)
+	data, err := generate(*keyIDVectors, *signatureVectors)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "envelopevectors:", err)
 		os.Exit(1)
