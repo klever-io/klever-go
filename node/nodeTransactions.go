@@ -141,6 +141,33 @@ func (n *Node) createBaseTransaction(base *transaction.TXBaseInfo, senderAddress
 	return tx, nil
 }
 
+// requestContractType is the type a contract of a request names, or the request's own type
+func requestContractType(txType uint32, contract json.RawMessage) (uint32, error) {
+	var info models.ContractInfo
+	if err := json.Unmarshal(contract, &info); err != nil {
+		return 0, err
+	}
+	if info.ContractType != nil {
+		return *info.ContractType, nil
+	}
+
+	return txType, nil
+}
+
+// checkPermissionLimits applies the limits of permission updates to all the contracts of a request
+// before any of them is added. An error in a contract is left to the loop that adds them.
+func (n *Node) checkPermissionLimits(txType uint32, contracts []json.RawMessage) error {
+	var updates []json.RawMessage
+	for _, c := range contracts {
+		contractType, err := requestContractType(txType, c)
+		if err == nil && contractType == uint32(transaction.TXContract_UpdateAccountPermissionContractType) {
+			updates = append(updates, c)
+		}
+	}
+
+	return transaction.CheckPermissionLimits(updates, n.forkController)
+}
+
 // Helper function to add contracts to the transaction
 func (n *Node) addContractsToTransaction(
 	tx *transaction.Transaction,
@@ -150,15 +177,14 @@ func (n *Node) addContractsToTransaction(
 	activeParameters map[int32]*kapps.Parameter,
 	senderAddress []byte,
 ) error {
-	for _, c := range contracts {
-		var contract models.ContractInfo
-		if err := json.Unmarshal(c, &contract); err != nil {
-			return err
-		}
+	if err := n.checkPermissionLimits(txType, contracts); err != nil {
+		return err
+	}
 
-		contractType := txType
-		if contract.ContractType != nil {
-			contractType = *contract.ContractType
+	for _, c := range contracts {
+		contractType, err := requestContractType(txType, c)
+		if err != nil {
+			return err
 		}
 
 		txArgs := transaction.TXArgs{
