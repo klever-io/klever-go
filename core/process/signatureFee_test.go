@@ -85,7 +85,8 @@ func TestPQSignerCount_MoreSignersThanAnEnvelopeCarriesIsBounded(t *testing.T) {
 // permission: never fewer, so no accepted envelope carries a signature that wasn't paid for, and
 // never more, so nobody pays for a signature no envelope can carry. Random permissions include
 // weights and thresholds of zero or below and sums that overflow, as written before
-// FixAuditChangesV3, duplicate listings, and algorithms the envelope doesn't verify.
+// FixAuditChangesV3, duplicate listings, and algorithms the envelope doesn't verify. A key id has one
+// algorithm, as an update that lists it twice in a permission, or under two algorithms, is refused.
 func TestPQSignerCount_IsTheMostPQEntriesOfAnyAcceptedEnvelope(t *testing.T) {
 	t.Parallel()
 
@@ -95,15 +96,36 @@ func TestPQSignerCount_IsTheMostPQEntriesOfAnyAcceptedEnvelope(t *testing.T) {
 
 	for round := 0; round < 3000; round++ {
 		permission := &state.Permission{Threshold: weights[rng.Intn(len(weights))]}
+		algorithmOf := map[byte]keyid.Algorithm{}
 		for i, n := 0, 1+rng.Intn(6); i < n; i++ {
 			// ids from a small range, so the same key id is listed twice now and then
+			id := byte(1 + rng.Intn(5)) // #nosec G115
+			if _, listed := algorithmOf[id]; !listed {
+				algorithmOf[id] = algorithms[rng.Intn(len(algorithms))]
+			}
 			permission.Signers = append(permission.Signers,
-				feeSigner(byte(1+rng.Intn(5)), algorithms[rng.Intn(len(algorithms))], weights[rng.Intn(len(weights))]))
+				feeSigner(id, algorithmOf[id], weights[rng.Intn(len(weights))]))
 		}
 
 		want := mostPQEntriesOfAnAcceptedEnvelope(permission)
 		assert.Equal(t, want, process.PQSignerCount(permission), "round %d: %s", round, describe(permission))
 	}
+}
+
+// KLC-3293: the envelopes the test above counts are ones the verifier takes, so two entries for one key
+// id don't count, whatever their algorithms
+func TestEnvelopeWouldCount_OneEntryPerKeyID(t *testing.T) {
+	t.Parallel()
+
+	entry := func(id byte, alg keyid.Algorithm) *transaction.TxSignature {
+		return &transaction.TxSignature{Algorithm: transaction.SignatureAlgorithm(alg), KeyId: bytes.Repeat([]byte{id}, keyid.Size)}
+	}
+	permission := &state.Permission{Threshold: 2, Signers: []*state.Key{
+		feeSigner(1, keyid.Ed25519, 1), feeSigner(1, keyid.MLDSA44, 1), feeSigner(2, keyid.MLDSA44, 1),
+	}}
+
+	assert.True(t, process.EnvelopeWouldCount(permission, []*transaction.TxSignature{entry(1, keyid.MLDSA44), entry(2, keyid.MLDSA44)}))
+	assert.False(t, process.EnvelopeWouldCount(permission, []*transaction.TxSignature{entry(1, keyid.Ed25519), entry(1, keyid.MLDSA44)}))
 }
 
 // mostPQEntriesOfAnAcceptedEnvelope tries every envelope that names each signer's key id under its
