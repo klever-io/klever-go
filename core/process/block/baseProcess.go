@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	logger "github.com/klever-io/klever-go-logger"
@@ -51,6 +52,7 @@ type baseProcessor struct {
 	epochStartTrigger            process.EpochStartTriggerHandler
 	slotManager                  consensus.SlotManager
 	bootStorer                   process.BootStorer
+	bootStorerErr                atomic.Pointer[error]
 	requestHandler               process.RequestHandler
 	dataPool                     retriever.PoolsHolder
 	blockChain                   data.ChainHandler
@@ -600,8 +602,10 @@ func (bp *baseProcessor) prepareDataForBootStorer(args *bootStorerDataArgs) {
 
 	err := bp.bootStorer.Put(tools.SafeU64ToI64(args.slot), bootData)
 	if err != nil {
-		log.Warn("cannot save boot data in storage",
+		log.Error("cannot save boot data in storage, refusing further commits",
 			"error", err.Error())
+		err = fmt.Errorf("boot data was not saved: %w", err)
+		bp.bootStorerErr.Store(&err)
 	}
 
 	elapsedTime := time.Since(startTime)

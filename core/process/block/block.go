@@ -838,6 +838,11 @@ func (mp *metaProcessor) CommitBlock(
 		"nonce", headerHandler.GetNonce(),
 	)
 
+	if bootStorerErr := mp.bootStorerErr.Load(); bootStorerErr != nil {
+		err = *bootStorerErr
+		return err
+	}
+
 	err = mp.checkBlockValidity(headerHandler)
 	if err != nil {
 		return err

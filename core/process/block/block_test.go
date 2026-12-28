@@ -2289,6 +2289,78 @@ func TestMetaProcessor_CommitBlockStorageFailsForHeaderShouldErr(t *testing.T) {
 	}
 }
 
+func TestMetaProcessor_CommitBlockIsRefusedAfterBootDataWasNotSaved(t *testing.T) {
+	t.Parallel()
+
+	head := &block.Block{Header: &block.BlockHeader{Nonce: 0, TrieRoot: []byte("headRoot")}}
+	blkc := blockchain.NewBlockChain()
+	require.NoError(t, blkc.SetGenesisHeader(head))
+
+	stateCommits, stateReverts := 0, 0
+	accounts := &mock.AccountsStub{
+		CommitCalled: func() ([]byte, error) {
+			stateCommits++
+			return nil, nil
+		},
+		RevertToSnapshotCalled: func(_ int) error {
+			stateReverts++
+			return nil
+		},
+	}
+
+	errBootStorer := errors.New("boot storer failure")
+	bootPuts := 0
+	arguments := createMockMetaArguments()
+	arguments.AccountsDB = map[state.AccountsDbIdentifier]state.AccountsAdapter{
+		state.UserAccountsState: accounts,
+		state.PeerAccountsState: arguments.AccountsDB[state.PeerAccountsState],
+		state.KAppAccountsState: arguments.AccountsDB[state.KAppAccountsState],
+	}
+	arguments.BlockChain = blkc
+	arguments.Hasher = &sha256.Sha256{}
+	store := initStore()
+	arguments.Store = store
+	arguments.ForkDetector = &mock.ForkDetectorMock{
+		AddHeaderCalled: func(_ data.HeaderHandler, _ []byte, _ process.BlockHeaderState, _ []data.HeaderHandler, _ [][]byte) error {
+			return nil
+		},
+		GetHighestFinalBlockNonceCalled: func() uint64 {
+			return 0
+		},
+	}
+	arguments.BootStorer = &mock.BoostrapStorerMock{
+		PutCalled: func(_ int64, _ *bootstrapStorage.BootstrapData) error {
+			bootPuts++
+			return errBootStorer
+		},
+	}
+	mp, err := blproc.NewMetaProcessor(arguments)
+	require.NoError(t, err)
+	controller, err := kapps.NewProposalController(arguments.ForkController)
+	require.NoError(t, err)
+	require.NoError(t, mp.SetProposalController(controller))
+
+	first := createMetaBlockHeader()
+	first.Header.ParentHash = blkc.GetGenesisHeaderHash()
+	require.NoError(t, mp.CommitBlock(first))
+	require.Equal(t, uint64(1), blkc.GetCurrentBlockHeader().GetNonce())
+	require.Equal(t, 1, stateCommits)
+	require.Equal(t, 1, bootPuts)
+
+	second := createMetaBlockHeader()
+	second.Header.Nonce = 2
+	second.Header.Slot = 2
+	second.Header.ParentHash = blkc.GetCurrentBlockHeaderHash()
+	for i := 1; i <= 2; i++ {
+		require.ErrorIs(t, mp.CommitBlock(second), errBootStorer)
+		assert.Equal(t, uint64(1), blkc.GetCurrentBlockHeader().GetNonce())
+		assert.Equal(t, 1, stateCommits)
+		assert.Equal(t, i, stateReverts)
+		assert.Equal(t, 1, bootPuts)
+		assert.Error(t, store.Has(retriever.HdrNonceHashDataUnit, arguments.Uint64Converter.ToByteSlice(2)))
+	}
+}
+
 func TestMetaProcessor_CommitBlockOkValsShouldWork(t *testing.T) {
 	t.Parallel()
 
