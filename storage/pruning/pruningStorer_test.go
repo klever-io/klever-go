@@ -1024,6 +1024,28 @@ func (ip *initFailingPersister) Init() error {
 	return ip.err
 }
 
+type closeFailingPersister struct {
+	storage.Persister
+	err error
+}
+
+func (cfp *closeFailingPersister) Close() error {
+	return errors.Join(cfp.Persister.Close(), cfp.err)
+}
+
+func closeFailingSerialDBFactory(errClose error) *mock.PersisterFactoryStub {
+	return &mock.PersisterFactoryStub{
+		CreateCalled: func(path string) (storage.Persister, error) {
+			db, err := leveldb.NewSerialDB(path, 1, 20, 10)
+			if err != nil {
+				return nil, err
+			}
+
+			return &closeFailingPersister{Persister: db, err: errClose}, nil
+		},
+	}
+}
+
 // newImportSourceStorerArgs mirrors the pruning storers import-db opens over the
 // import source: numOfActivePersisters forced equal to numOfEpochsToKeep, opened
 // at an epoch that already has older epochs on disk.
@@ -1736,6 +1758,27 @@ func TestPruningStorer_ExtendingTheActiveWindowReopensTheClosedEpoch(t *testing.
 	require.NoError(t, ps.Has(key0))
 	ps.ClearCache()
 	got, err = ps.GetFromEpoch(key0, 0)
+	require.NoError(t, err)
+	require.Equal(t, val0, got)
+}
+
+func TestPruningStorer_EpochWithAFailedCloseIsReadByOpeningItAgain(t *testing.T) {
+	t.Parallel()
+
+	errClose := errors.New("close failed")
+	args := newLevelDBStorerArgs(t, 1, 6)
+	args.PersisterFactory = closeFailingSerialDBFactory(errClose)
+	ps, err := pruning.NewPruningStorer(args)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ps.Close() })
+
+	key0, val0 := []byte(keyEpoch0), []byte(valueEpoch0)
+	putInCurrentEpoch(t, ps, 0, key0, val0)
+	require.ErrorIs(t, ps.ChangeEpochSimple(1), errClose)
+	require.Equal(t, []uint32{1}, ps.GetActivePersistersEpochs())
+	ps.ClearCache()
+
+	got, err := ps.GetFromEpoch(key0, 0)
 	require.NoError(t, err)
 	require.Equal(t, val0, got)
 }

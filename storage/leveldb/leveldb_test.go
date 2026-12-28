@@ -280,6 +280,30 @@ func TestDB_StoredValueReadsTheSameBeforeAndAfterClose(t *testing.T) {
 	assert.Nil(t, reopened.Has(key))
 }
 
+func TestDB_CloseReturnsTheErrorOfTheFinalFlush(t *testing.T) {
+	key := []byte("key")
+	st := leveldb.NewJournalFaultStorage()
+	ldb, err := leveldb.NewDBOverStorage(st, t.TempDir(), 3600, 1000)
+	require.Nil(t, err)
+
+	require.Nil(t, ldb.Put(key, []byte("value")))
+
+	st.FailJournalWrites(true)
+	err = ldb.Close()
+	assert.ErrorIs(t, err, leveldb.ErrJournalWriteFailed)
+	st.FailJournalWrites(false)
+
+	reopened, err := leveldb.NewDBOverStorage(st, t.TempDir(), 3600, 1000)
+	require.Nil(t, err)
+	defer func() {
+		_ = reopened.Close()
+	}()
+
+	v, err := reopened.Get(key)
+	assert.Nil(t, v)
+	assert.Equal(t, storage.ErrKeyNotFound, err)
+}
+
 func TestDB_Destroy(t *testing.T) {
 	ldb := createLevelDb(t, 10, 1, 10)
 

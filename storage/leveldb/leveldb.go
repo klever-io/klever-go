@@ -56,6 +56,10 @@ func NewDB(path string, batchDelaySeconds int, maxBatchSize int, maxOpenFiles in
 		return nil, fmt.Errorf("%w for path %s", err, path)
 	}
 
+	return newDBFromLevelDB(db, path, batchDelaySeconds, maxBatchSize), nil
+}
+
+func newDBFromLevelDB(db *leveldb.DB, path string, batchDelaySeconds int, maxBatchSize int) *DB {
 	bldb := &baseLevelDb{
 		db: db,
 	}
@@ -77,7 +81,7 @@ func NewDB(path string, batchDelaySeconds int, maxBatchSize int, maxOpenFiles in
 		_ = db.Close()
 	})
 
-	return dbStore, nil
+	return dbStore
 }
 
 func (s *DB) batchTimeoutHandle() {
@@ -199,7 +203,7 @@ func (s *DB) putBatch(dbBatch *batch) error {
 // Close closes the files/resources associated to the storage medium
 func (s *DB) Close() error {
 	s.mutBatch.Lock()
-	_ = s.putBatch(s.batch)
+	flushErr := s.putBatch(s.batch)
 	s.sizeBatch = 0
 	s.mutBatch.Unlock()
 
@@ -208,7 +212,7 @@ func (s *DB) Close() error {
 	default:
 	}
 
-	return s.db.Close()
+	return errors.Join(flushErr, s.db.Close())
 }
 
 // Remove removes the data associated to the given key

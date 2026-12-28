@@ -64,6 +64,10 @@ func newSerialDB(path string, batchDelaySeconds int, maxBatchSize int, maxOpenFi
 		return nil, fmt.Errorf("%w for path %s", err, path)
 	}
 
+	return newSerialDBFromLevelDB(db, path, batchDelaySeconds, maxBatchSize, testHookBeforeBatchSend), nil
+}
+
+func newSerialDBFromLevelDB(db *leveldb.DB, path string, batchDelaySeconds int, maxBatchSize int, testHookBeforeBatchSend func()) *SerialDB {
 	bldb := &baseLevelDb{
 		db: db,
 	}
@@ -90,7 +94,7 @@ func newSerialDB(path string, batchDelaySeconds int, maxBatchSize int, maxOpenFi
 		_ = db.Close()
 	})
 
-	return dbStore, nil
+	return dbStore
 }
 
 func (s *SerialDB) batchTimeoutHandle(ctx context.Context) {
@@ -319,11 +323,11 @@ func (s *SerialDB) Close() error {
 	s.closed = true
 	s.mutClosed.Unlock()
 
-	_ = s.putBatchLocked()
+	flushErr := s.putBatchLocked()
 
 	s.cancel()
 
-	return s.db.Close()
+	return errors.Join(flushErr, s.db.Close())
 }
 
 // Remove removes the data associated to the given key

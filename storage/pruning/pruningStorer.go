@@ -87,12 +87,9 @@ func (pd *persisterData) close() error {
 	}
 
 	err := pd.getPersister().Close()
-	if err != nil {
-		return err
-	}
 	pd.setIsClosed(true)
 
-	return nil
+	return err
 }
 
 // openPersister opens the database at path. A persister that fails to initialize is closed, so

@@ -223,6 +223,29 @@ func TestSerialDB_StoredValueReadsTheSameBeforeAndAfterFlush(t *testing.T) {
 	assert.Nil(t, ldb.Has(key))
 }
 
+func TestSerialDB_CloseReturnsTheErrorOfTheFinalFlush(t *testing.T) {
+	key := []byte("key")
+	st := NewJournalFaultStorage()
+	ldb, err := NewSerialDBOverStorage(st, t.TempDir(), 3600, 1000)
+	assert.Nil(t, err)
+
+	assert.Nil(t, ldb.Put(key, []byte("value")))
+
+	st.FailJournalWrites(true)
+	err = ldb.Close()
+	assert.ErrorIs(t, err, ErrJournalWriteFailed)
+	assert.Nil(t, ldb.Close())
+	st.FailJournalWrites(false)
+
+	reopened, err := NewSerialDBOverStorage(st, t.TempDir(), 3600, 1000)
+	assert.Nil(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+
+	v, err := reopened.Get(key)
+	assert.Nil(t, v)
+	assert.Equal(t, storage.ErrKeyNotFound, err)
+}
+
 func TestSerialDB_LatestWriteSurvivesOlderDetachedFlushAfterRestart(t *testing.T) {
 	dbPath := t.TempDir()
 
