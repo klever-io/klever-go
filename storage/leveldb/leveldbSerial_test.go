@@ -566,25 +566,200 @@ func TestSerialDB_ConcurrentFlushesPreserveReadVisibility(t *testing.T) {
 	}
 }
 
-func TestSerialDB_ReadsDoNotServeEntriesFromFailedFlush(t *testing.T) {
-	ldb := createSerialLevelDb(t, "", 3600, 1000, 10)
+func createSerialDbOverFaultStorage(t *testing.T, batchDelaySeconds int, maxBatchSize int, testHookBeforeBatchSend func()) (*SerialDB, *JournalFaultStorage) {
+	t.Helper()
 
-	key := []byte("undurableKey")
-	assert.Nil(t, ldb.Put(key, []byte("undurableValue")))
+	st := NewJournalFaultStorage()
+	db, err := openLevelDBOverStorage(st)
+	assert.Nil(t, err, "Failed creating leveldb database")
 
-	assert.Nil(t, ldb.db.Close())
+	lvdb := newSerialDBFromLevelDB(db, t.TempDir(), batchDelaySeconds, maxBatchSize, testHookBeforeBatchSend)
+	t.Cleanup(func() { _ = lvdb.Close() })
+	return lvdb, st
+}
 
-	assert.NotNil(t, ldb.putBatch())
+func TestSerialDB_ReadsServeEntriesOfAFailedFlush(t *testing.T) {
+	ldb, st := createSerialDbOverFaultStorage(t, 3600, 1000, nil)
 
-	ldb.mutBatch.RLock()
-	flushing := ldb.flushingBatch
-	ldb.mutBatch.RUnlock()
-	assert.Nil(t, flushing)
+	durableKey, durableVal := []byte("durableKey"), []byte("durableValue")
+	assert.Nil(t, ldb.Put(durableKey, durableVal))
+	assert.Nil(t, ldb.putBatch())
 
-	val, err := ldb.Get(key)
-	assert.Nil(t, val)
-	assert.NotNil(t, err)
-	assert.NotNil(t, ldb.Has(key))
+	key, val := []byte("retainedKey"), []byte("retainedValue")
+	assert.Nil(t, ldb.Put(key, val))
+
+	st.FailJournalWrites(true)
+	assert.ErrorIs(t, ldb.putBatch(), ErrJournalWriteFailed)
+
+	v, err := ldb.Get(key)
+	assert.Nil(t, err)
+	assert.Equal(t, val, v)
+	assert.Nil(t, ldb.Has(key))
+
+	v, err = ldb.Get(durableKey)
+	assert.Nil(t, err)
+	assert.Equal(t, durableVal, v)
+	assert.Nil(t, ldb.Has(durableKey))
+
+	v, err = ldb.Get([]byte("absentKey"))
+	assert.Nil(t, v)
+	assert.Equal(t, storage.ErrKeyNotFound, err)
+	assert.Equal(t, storage.ErrKeyNotFound, ldb.Has([]byte("absentKey")))
+}
+
+func TestSerialDB_RefusesWritesAfterAFailedFlush(t *testing.T) {
+	ldb, st := createSerialDbOverFaultStorage(t, 3600, 1000, nil)
+
+	retainedKey, retainedVal := []byte("retainedKey"), []byte("retainedValue")
+	assert.Nil(t, ldb.Put(retainedKey, retainedVal))
+
+	st.FailJournalWrites(true)
+	assert.ErrorIs(t, ldb.putBatch(), ErrJournalWriteFailed)
+
+	refusedKey := []byte("refusedKey")
+	assert.ErrorIs(t, ldb.Put(refusedKey, []byte("refusedValue")), ErrJournalWriteFailed)
+
+	v, err := ldb.Get(refusedKey)
+	assert.Nil(t, v)
+	assert.Equal(t, storage.ErrKeyNotFound, err)
+	assert.Equal(t, storage.ErrKeyNotFound, ldb.Has(refusedKey))
+
+	assert.ErrorIs(t, ldb.Remove(retainedKey), ErrJournalWriteFailed)
+
+	v, err = ldb.Get(retainedKey)
+	assert.Nil(t, err)
+	assert.Equal(t, retainedVal, v)
+	assert.Nil(t, ldb.Has(retainedKey))
+}
+
+func TestSerialDB_DoesNotWriteAgainAfterAFailedFlush(t *testing.T) {
+	var writeAttempts atomic.Int32
+	ldb, st := createSerialDbOverFaultStorage(t, 3600, 1000, func() { writeAttempts.Add(1) })
+
+	assert.Nil(t, ldb.Put([]byte("key"), []byte("value")))
+
+	st.FailJournalWrites(true)
+	firstErr := ldb.putBatch()
+	assert.ErrorIs(t, firstErr, ErrJournalWriteFailed)
+	assert.Equal(t, int32(1), writeAttempts.Load())
+
+	st.FailJournalWrites(false)
+	assert.Equal(t, firstErr, ldb.putBatch())
+	assert.Equal(t, int32(1), writeAttempts.Load())
+
+	assert.ErrorIs(t, ldb.Close(), ErrJournalWriteFailed)
+	assert.Equal(t, int32(1), writeAttempts.Load())
+	assert.Nil(t, ldb.Close())
+}
+
+func TestSerialDB_TimedFlushFailureKeepsEntriesAndRefusesWrites(t *testing.T) {
+	ldb, st := createSerialDbOverFaultStorage(t, 1, 1000, nil)
+
+	st.FailJournalWrites(true)
+
+	key, val := []byte("key"), []byte("value")
+	assert.Nil(t, ldb.Put(key, val))
+
+	probeKey := []byte("probeKey")
+	assert.Eventually(t, func() bool {
+		return errors.Is(ldb.Put(probeKey, []byte("probeValue")), ErrJournalWriteFailed)
+	}, 15*time.Second, 50*time.Millisecond)
+
+	v, err := ldb.Get(key)
+	assert.Nil(t, err)
+	assert.Equal(t, val, v)
+	assert.Nil(t, ldb.Has(key))
+
+	assert.ErrorIs(t, ldb.Put([]byte("laterKey"), []byte("laterValue")), ErrJournalWriteFailed)
+	assert.ErrorIs(t, ldb.Close(), ErrJournalWriteFailed)
+}
+
+func TestSerialDB_SizeFlushFailureKeepsEntriesAndRefusesWrites(t *testing.T) {
+	ldb, st := createSerialDbOverFaultStorage(t, 3600, 2, nil)
+
+	st.FailJournalWrites(true)
+
+	firstKey, firstVal := []byte("firstKey"), []byte("firstValue")
+	secondKey, secondVal := []byte("secondKey"), []byte("secondValue")
+	assert.Nil(t, ldb.Put(firstKey, firstVal))
+	assert.Nil(t, ldb.Put(secondKey, secondVal))
+
+	v, err := ldb.Get(firstKey)
+	assert.Nil(t, err)
+	assert.Equal(t, firstVal, v)
+	v, err = ldb.Get(secondKey)
+	assert.Nil(t, err)
+	assert.Equal(t, secondVal, v)
+
+	thirdKey := []byte("thirdKey")
+	assert.ErrorIs(t, ldb.Put(thirdKey, []byte("thirdValue")), ErrJournalWriteFailed)
+	v, err = ldb.Get(thirdKey)
+	assert.Nil(t, v)
+	assert.Equal(t, storage.ErrKeyNotFound, err)
+
+	assert.ErrorIs(t, ldb.Close(), ErrJournalWriteFailed)
+}
+
+func TestSerialDB_SizeFlushFailureKeepsTheRemovalAndRefusesWrites(t *testing.T) {
+	ldb, st := createSerialDbOverFaultStorage(t, 3600, 2, nil)
+
+	removedKey := []byte("removedKey")
+	assert.Nil(t, ldb.Put(removedKey, []byte("removedValue")))
+	assert.Nil(t, ldb.putBatch())
+
+	st.FailJournalWrites(true)
+
+	firstKey, firstVal := []byte("firstKey"), []byte("firstValue")
+	assert.Nil(t, ldb.Put(firstKey, firstVal))
+	assert.Nil(t, ldb.Remove(removedKey))
+
+	v, err := ldb.Get(removedKey)
+	assert.Nil(t, v)
+	assert.Equal(t, storage.ErrKeyNotFound, err)
+	assert.Equal(t, storage.ErrKeyNotFound, ldb.Has(removedKey))
+	v, err = ldb.Get(firstKey)
+	assert.Nil(t, err)
+	assert.Equal(t, firstVal, v)
+
+	assert.ErrorIs(t, ldb.Remove(firstKey), ErrJournalWriteFailed)
+	assert.ErrorIs(t, ldb.Close(), ErrJournalWriteFailed)
+}
+
+func TestSerialDB_EntriesAcceptedDuringAFailedFlushTakePrecedence(t *testing.T) {
+	hook := newFlushPauseHook()
+	ldb, st := createSerialDbOverFaultStorage(t, 3600, 1000, hook.pause)
+
+	updatedKey := []byte("updatedKey")
+	removedKey := []byte("removedKey")
+	retainedKey, retainedVal := []byte("retainedKey"), []byte("retainedValue")
+	assert.Nil(t, ldb.Put(updatedKey, []byte("olderValue")))
+	assert.Nil(t, ldb.Put(removedKey, []byte("removedValue")))
+	assert.Nil(t, ldb.Put(retainedKey, retainedVal))
+
+	st.FailJournalWrites(true)
+	flushDone := startPausedFlush(t, ldb, hook)
+
+	newerVal := []byte("newerValue")
+	assert.Nil(t, ldb.Put(updatedKey, newerVal))
+	assert.Nil(t, ldb.Remove(removedKey))
+
+	hook.unpause()
+	assert.ErrorIs(t, <-flushDone, ErrJournalWriteFailed)
+
+	v, err := ldb.Get(updatedKey)
+	assert.Nil(t, err)
+	assert.Equal(t, newerVal, v)
+	assert.Nil(t, ldb.Has(updatedKey))
+
+	v, err = ldb.Get(removedKey)
+	assert.Nil(t, v)
+	assert.Equal(t, storage.ErrKeyNotFound, err)
+	assert.Equal(t, storage.ErrKeyNotFound, ldb.Has(removedKey))
+
+	v, err = ldb.Get(retainedKey)
+	assert.Nil(t, err)
+	assert.Equal(t, retainedVal, v)
+	assert.Nil(t, ldb.Has(retainedKey))
 }
 
 // getHoldingFlushLock is the read path as it would look under the alternative

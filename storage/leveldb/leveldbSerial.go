@@ -25,6 +25,7 @@ type SerialDB struct {
 	sizeBatch               int
 	batch                   *batch
 	flushingBatch           *batch
+	flushErr                error
 	mutBatch                sync.RWMutex
 	mutAccess               sync.RWMutex
 	mutFlush                sync.Mutex
@@ -103,7 +104,7 @@ func (s *SerialDB) batchTimeoutHandle(ctx context.Context) {
 		case <-time.After(time.Duration(s.batchDelaySeconds) * time.Second):
 			err := s.putBatch()
 			if err != nil {
-				log.Warn("leveldb serial putBatch", "error", err.Error())
+				log.Debug("leveldb serial putBatch", "error", err.Error())
 				continue
 			}
 		case <-ctx.Done():
@@ -135,21 +136,28 @@ func (s *SerialDB) Put(key, val []byte) error {
 	}
 
 	s.mutBatch.RLock()
+	if s.flushErr != nil {
+		s.mutBatch.RUnlock()
+		return s.flushErr
+	}
 	err := s.batch.Put(key, val)
 	s.mutBatch.RUnlock()
 	if err != nil {
 		return err
 	}
 
-	return s.updateBatchWithIncrementLocked()
+	_ = s.updateBatchWithIncrementLocked()
+
+	return nil
 }
 
 // getFromBatches looks the key up in the in-memory batches, newest first: the
-// active batch, then the batch currently being handed off to processLoop. Both
-// are read under a single mutBatch.RLock so the swap performed by
-// putBatchLocked is observed atomically and a key can never appear absent from
-// both. A result that is not found means the key is not pending in memory and
-// the caller must fall back to leveldb.
+// active batch, then the batch currently being handed off to processLoop, or the
+// batch whose write failed and is kept as flushingBatch. Both are read under a
+// single mutBatch.RLock so the swap performed by putBatchLocked is observed
+// atomically and a key can never appear absent from both. A result that is not
+// found means the key is not pending in memory and the caller must fall back to
+// leveldb.
 //
 // Lock order is mutAccess -> mutFlush -> mutBatch. Readers take only mutAccess
 // and mutBatch and never mutFlush, so they cannot invert the order or block
@@ -265,14 +273,20 @@ func (s *SerialDB) putBatch() error {
 // The detached batch is published as flushingBatch in the same mutBatch critical
 // section that installs the new empty batch, so readers never observe a window in
 // which an acknowledged entry is neither in a batch nor durable in leveldb. Once
-// the write has returned - successfully, so leveldb now holds every entry, or
-// not, so those entries never became durable - the batch is dropped and readers
-// fall through to leveldb.
+// the write has returned successfully, leveldb holds every entry, so the batch is
+// dropped and readers fall through to leveldb. If the write fails, the batch stays
+// as flushingBatch so readers still see its entries, and the error is kept in
+// flushErr: from then on putBatchLocked returns it without writing again, and Put
+// and Remove refuse new entries with it.
 func (s *SerialDB) putBatchLocked() error {
 	s.mutFlush.Lock()
 	defer s.mutFlush.Unlock()
 
 	s.mutBatch.Lock()
+	if s.flushErr != nil {
+		s.mutBatch.Unlock()
+		return s.flushErr
+	}
 	dbBatch := s.batch
 	s.sizeBatch = 0
 	s.batch = NewBatch()
@@ -294,8 +308,16 @@ func (s *SerialDB) putBatchLocked() error {
 	close(ch)
 
 	s.mutBatch.Lock()
-	s.flushingBatch = nil
+	if result != nil {
+		s.flushErr = result
+	} else {
+		s.flushingBatch = nil
+	}
 	s.mutBatch.Unlock()
+
+	if result != nil {
+		log.Error("leveldb serial batch write failed, refusing further writes", "path", s.path, "error", result.Error())
+	}
 
 	return result
 }
@@ -340,10 +362,16 @@ func (s *SerialDB) Remove(key []byte) error {
 	}
 
 	s.mutBatch.Lock()
+	if s.flushErr != nil {
+		s.mutBatch.Unlock()
+		return s.flushErr
+	}
 	_ = s.batch.Delete(key)
 	s.mutBatch.Unlock()
 
-	return s.updateBatchWithIncrementLocked()
+	_ = s.updateBatchWithIncrementLocked()
+
+	return nil
 }
 
 // Destroy removes the storage medium stored data

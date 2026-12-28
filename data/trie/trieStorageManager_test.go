@@ -1103,7 +1103,7 @@ func TestSnapshotDb_IsRemovedOnce(t *testing.T) {
 		require.Equal(t, 1, db.numCloseCalls)
 	})
 
-	t.Run("a db that does not close keeps its directory, and is tried again", func(t *testing.T) {
+	t.Run("a db whose close fails still has its directory deleted, once", func(t *testing.T) {
 		t.Parallel()
 
 		snapshot, db, dir := newDb(t)
@@ -1113,17 +1113,12 @@ func TestSnapshotDb_IsRemovedOnce(t *testing.T) {
 
 		// The directory is deleted in the background, so its presence alone proves little: the
 		// snapshot db records whether that deletion was started.
-		require.False(t, snapshot.removed)
-		require.True(t, directoryExists(dir))
-
-		db.errClose = nil
-		snapshot.DecreaseNumReferences()
-		require.Equal(t, 2, db.numCloseCalls)
 		require.True(t, snapshot.removed)
 		requireDeleted(t, dir)
 
+		snapshot.MarkForRemoval()
 		snapshot.DecreaseNumReferences()
-		require.Equal(t, 2, db.numCloseCalls)
+		require.Equal(t, 1, db.numCloseCalls)
 	})
 
 	t.Run("a db with no directory of its own is never removed", func(t *testing.T) {

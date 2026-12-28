@@ -475,19 +475,16 @@ func (tsm *trieStorageManager) removeSnapshot() {
 	snapshot.MarkForRemoval()
 }
 
-// removeSnapshot closes the snapshot db and deletes its directory in the background. It returns false,
-// and leaves the directory, when the db does not close.
-func removeSnapshot(db data.DBWriteCacher, path string) bool {
+// removeSnapshot closes the snapshot db and deletes its directory in the background. The directory
+// is deleted even when the db reports a close error, since the snapshot is discarded.
+func removeSnapshot(db data.DBWriteCacher, path string) {
 	err := db.Close()
 	if err != nil {
 		log.Error("trie storage manager: removeSnapshot", "snapshot path", path, "error", err.Error())
-		return false
 	}
 
 	log.Debug("remove trie snapshot db", "snapshot path", path)
 	go removeDirectory(path)
-
-	return true
 }
 
 func removeDirectory(path string) {
