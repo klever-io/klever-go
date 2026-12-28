@@ -210,6 +210,14 @@ var repairs = map[string]func(t *testing.T, bad, good signatureRow, context stri
 	"malformed: hint count above 80": func(t *testing.T, bad, good signatureRow, _ string) bool {
 		return differOnlyIn(t, bad.Signature, good.Signature, 2419, 2420)
 	},
+	"malformed: a hint index repeated": func(t *testing.T, bad, good signatureRow, _ string) bool {
+		signature := unhex(t, bad.Name, fieldSignature, bad.Signature)
+		last := 2336 + int(signature[2419]) - 1
+		repeated := signature[last] == signature[last-1]
+		signature[last] = 0
+		signature[2419]--
+		return repeated && hex.EncodeToString(signature) == good.Signature
+	},
 }
 
 // differOnlyIn reports whether two hex strings differ, and only in the bytes from start to end
