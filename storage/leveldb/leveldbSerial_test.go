@@ -204,6 +204,25 @@ func TestSerialDB_Destroy(t *testing.T) {
 	assert.Nil(t, err, "no error expected but got %s", err)
 }
 
+func TestSerialDB_StoredValueReadsTheSameBeforeAndAfterFlush(t *testing.T) {
+	key, val := []byte("key"), []byte("removed")
+	ldb := createSerialLevelDb(t, "", 3600, 1000, 10)
+
+	assert.Nil(t, ldb.Put(key, val))
+
+	v, err := ldb.Get(key)
+	assert.Nil(t, err)
+	assert.Equal(t, val, v)
+	assert.Nil(t, ldb.Has(key))
+
+	assert.Nil(t, ldb.putBatch())
+
+	v, err = ldb.Get(key)
+	assert.Nil(t, err)
+	assert.Equal(t, val, v)
+	assert.Nil(t, ldb.Has(key))
+}
+
 func TestSerialDB_LatestWriteSurvivesOlderDetachedFlushAfterRestart(t *testing.T) {
 	dbPath := t.TempDir()
 
@@ -391,6 +410,23 @@ func TestSerialDB_ReadsSeeLatestStateDuringFlushHandoff(t *testing.T) {
 			expectedErr: storage.ErrKeyNotFound,
 		},
 		{
+			name: "removed while flushing",
+			before: func(t *testing.T, db *SerialDB) {
+				assert.Nil(t, db.Put(key, []byte("flushingValue")))
+			},
+			whilePaused: func(t *testing.T, db *SerialDB) {
+				assert.Nil(t, db.Remove(key))
+			},
+			expectedErr: storage.ErrKeyNotFound,
+		},
+		{
+			name: "stored value served from the flushing batch",
+			before: func(t *testing.T, db *SerialDB) {
+				assert.Nil(t, db.Put(key, []byte("removed")))
+			},
+			expectedVal: []byte("removed"),
+		},
+		{
 			name: "value emptied while flushing",
 			before: func(t *testing.T, db *SerialDB) {
 				assert.Nil(t, db.Put(key, []byte("flushingValue")))
@@ -545,14 +581,14 @@ func (s *SerialDB) getHoldingFlushLock(key []byte) ([]byte, error) {
 	defer s.mutFlush.Unlock()
 
 	s.mutBatch.RLock()
-	data := s.batch.Get(key)
+	entry, found := s.batch.lookup(key)
 	s.mutBatch.RUnlock()
 
-	if data != nil {
-		if bytes.Equal(data, []byte(removed)) {
+	if found {
+		if entry.removed {
 			return nil, storage.ErrKeyNotFound
 		}
-		return data, nil
+		return entry.value, nil
 	}
 
 	ch := make(chan *pairResult)

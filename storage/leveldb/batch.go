@@ -9,11 +9,14 @@ import (
 
 var _ storage.Batcher = (*batch)(nil)
 
-const removed = "removed"
+type batchEntry struct {
+	value   []byte
+	removed bool
+}
 
 type batch struct {
 	batch      *leveldb.Batch
-	cachedData map[string][]byte
+	cachedData map[string]batchEntry
 	mutBatch   sync.RWMutex
 }
 
@@ -21,7 +24,7 @@ type batch struct {
 func NewBatch() *batch {
 	return &batch{
 		batch:      &leveldb.Batch{},
-		cachedData: make(map[string][]byte),
+		cachedData: make(map[string]batchEntry),
 		mutBatch:   sync.RWMutex{},
 	}
 }
@@ -33,7 +36,7 @@ func (b *batch) Put(key []byte, val []byte) error {
 	}
 	b.mutBatch.Lock()
 	b.batch.Put(key, val)
-	b.cachedData[string(key)] = val
+	b.cachedData[string(key)] = batchEntry{value: val}
 	b.mutBatch.Unlock()
 	return nil
 }
@@ -42,7 +45,7 @@ func (b *batch) Put(key []byte, val []byte) error {
 func (b *batch) Delete(key []byte) error {
 	b.mutBatch.Lock()
 	b.batch.Delete(key)
-	b.cachedData[string(key)] = []byte(removed)
+	b.cachedData[string(key)] = batchEntry{removed: true}
 	b.mutBatch.Unlock()
 	return nil
 }
@@ -51,16 +54,24 @@ func (b *batch) Delete(key []byte) error {
 func (b *batch) Reset() {
 	b.mutBatch.Lock()
 	b.batch.Reset()
-	b.cachedData = make(map[string][]byte)
+	b.cachedData = make(map[string]batchEntry)
 	b.mutBatch.Unlock()
 }
 
 // Get returns the value
 func (b *batch) Get(key []byte) []byte {
+	entry, _ := b.lookup(key)
+
+	return entry.value
+}
+
+func (b *batch) lookup(key []byte) (batchEntry, bool) {
 	b.mutBatch.RLock()
 	defer b.mutBatch.RUnlock()
 
-	return b.cachedData[string(key)]
+	entry, found := b.cachedData[string(key)]
+
+	return entry, found
 }
 
 // IsInterfaceNil returns true if there is no value under the interface

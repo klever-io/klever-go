@@ -1,7 +1,6 @@
 package leveldb
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -24,8 +23,8 @@ type SerialDB struct {
 	maxBatchSize            int
 	batchDelaySeconds       int
 	sizeBatch               int
-	batch                   storage.Batcher
-	flushingBatch           storage.Batcher
+	batch                   *batch
+	flushingBatch           *batch
 	mutBatch                sync.RWMutex
 	mutAccess               sync.RWMutex
 	mutFlush                sync.Mutex
@@ -145,26 +144,26 @@ func (s *SerialDB) Put(key, val []byte) error {
 // active batch, then the batch currently being handed off to processLoop. Both
 // are read under a single mutBatch.RLock so the swap performed by
 // putBatchLocked is observed atomically and a key can never appear absent from
-// both. A nil result means the key is not pending in memory and the caller must
-// fall back to leveldb.
+// both. A result that is not found means the key is not pending in memory and
+// the caller must fall back to leveldb.
 //
 // Lock order is mutAccess -> mutFlush -> mutBatch. Readers take only mutAccess
 // and mutBatch and never mutFlush, so they cannot invert the order or block
 // behind an in-flight flush.
-func (s *SerialDB) getFromBatches(key []byte) []byte {
+func (s *SerialDB) getFromBatches(key []byte) (batchEntry, bool) {
 	s.mutBatch.RLock()
 	defer s.mutBatch.RUnlock()
 
-	data := s.batch.Get(key)
-	if data != nil {
-		return data
+	entry, found := s.batch.lookup(key)
+	if found {
+		return entry, true
 	}
 
 	if s.flushingBatch != nil {
-		return s.flushingBatch.Get(key)
+		return s.flushingBatch.lookup(key)
 	}
 
-	return nil
+	return batchEntry{}, false
 }
 
 // Get returns the value associated to the key
@@ -176,13 +175,13 @@ func (s *SerialDB) Get(key []byte) ([]byte, error) {
 		return nil, storage.ErrSerialDBIsClosed
 	}
 
-	data := s.getFromBatches(key)
+	entry, found := s.getFromBatches(key)
 
-	if data != nil {
-		if bytes.Equal(data, []byte(removed)) {
+	if found {
+		if entry.removed {
 			return nil, storage.ErrKeyNotFound
 		}
-		return data, nil
+		return entry.value, nil
 	}
 
 	ch := make(chan *pairResult)
@@ -214,10 +213,10 @@ func (s *SerialDB) Has(key []byte) error {
 		return storage.ErrSerialDBIsClosed
 	}
 
-	data := s.getFromBatches(key)
+	entry, found := s.getFromBatches(key)
 
-	if data != nil {
-		if bytes.Equal(data, []byte(removed)) {
+	if found {
+		if entry.removed {
 			return storage.ErrKeyNotFound
 		}
 		return nil
@@ -270,11 +269,7 @@ func (s *SerialDB) putBatchLocked() error {
 	defer s.mutFlush.Unlock()
 
 	s.mutBatch.Lock()
-	dbBatch, ok := s.batch.(*batch)
-	if !ok {
-		s.mutBatch.Unlock()
-		return storage.ErrInvalidBatch
-	}
+	dbBatch := s.batch
 	s.sizeBatch = 0
 	s.batch = NewBatch()
 	s.flushingBatch = dbBatch

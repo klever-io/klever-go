@@ -253,6 +253,33 @@ func TestDB_Close(t *testing.T) {
 	assert.Nil(t, err, "no error expected but got %s", err)
 }
 
+func TestDB_StoredValueReadsTheSameBeforeAndAfterClose(t *testing.T) {
+	key, val := []byte("key"), []byte("removed")
+	dir := t.TempDir()
+	ldb, err := leveldb.NewDB(dir, 3600, 1000, 10)
+	require.Nil(t, err)
+
+	require.Nil(t, ldb.Put(key, val))
+
+	v, err := ldb.Get(key)
+	assert.Nil(t, err)
+	assert.Equal(t, val, v)
+	assert.Nil(t, ldb.Has(key))
+
+	require.Nil(t, ldb.Close())
+
+	reopened, err := leveldb.NewDB(dir, 3600, 1000, 10)
+	require.Nil(t, err)
+	defer func() {
+		_ = reopened.Close()
+	}()
+
+	v, err = reopened.Get(key)
+	assert.Nil(t, err)
+	assert.Equal(t, val, v)
+	assert.Nil(t, reopened.Has(key))
+}
+
 func TestDB_Destroy(t *testing.T) {
 	ldb := createLevelDb(t, 10, 1, 10)
 
