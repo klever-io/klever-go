@@ -76,11 +76,13 @@ func FuzzCheckSignatureEnvelope(f *testing.F) {
 // not the signer's, and compares the verifier with a reference written from the rules:
 //   - an envelope is accepted only when every entry is a valid signature of a distinct signer of the
 //     permission, under the algorithm it was registered with and by the key its key id names, the
-//     weights reach the threshold, and no signer is surplus (the others alone still reach it), with
-//     wrapping int64 sums. A signer listed twice counts once, with its first weight;
+//     weights reach the threshold, with wrapping int64 sums. A signer listed twice counts once, with
+//     its first weight;
+//   - a new transaction's envelope is admitted only when it is accepted and no signer is surplus (the
+//     others alone still reach the threshold);
 //   - an accepted envelope reports each entry's signer and weight, in order, and their total;
 //   - the fee charged for the permission (process.PQSignerCount) covers every post-quantum signature
-//     an accepted envelope makes the node verify.
+//     an admitted envelope makes the node verify.
 func FuzzVerifyPermissionEnvelope(f *testing.F) {
 	pool := newFuzzKeyPool(f)
 
@@ -128,6 +130,9 @@ func FuzzVerifyPermissionEnvelope(f *testing.F) {
 		require.Equal(t, referenceAccepts(permission, entries), accepted,
 			"threshold %d, signers %x, envelope %x, position %d, mask %x: verifier error %v",
 			threshold, signerSpec, envelopeSpec, position, mask, err)
+		admitted := accepted && process.CheckNoSurplusSignatures(permission, envelope, forksOn) == nil
+		require.Equal(t, accepted && !referenceHasSurplus(permission, entries), admitted,
+			"threshold %d, signers %x, envelope %x: the rule for a new transaction", threshold, signerSpec, envelopeSpec)
 		if !accepted {
 			return
 		}
@@ -142,6 +147,9 @@ func FuzzVerifyPermissionEnvelope(f *testing.F) {
 			require.Equal(t, uint32(entries[i].key.algorithm), signer.Algorithm) // #nosec G115
 		}
 		require.Equal(t, wantWeight, weight)
+		if !admitted {
+			return
+		}
 
 		pqEntries := 0
 		for _, entry := range envelope {
@@ -341,7 +349,7 @@ func (p *fuzzKeyPool) envelope(spec []byte, position int, mask []byte) ([]*trans
 	return envelope, entries
 }
 
-// referenceAccepts restates the envelope rules without the verifier's code
+// referenceAccepts restates the verifier's rules without its code
 func referenceAccepts(permission *state.Permission, entries []fuzzEntry) bool {
 	if len(entries) == 0 || len(entries) > core.MaxPermissionSigners {
 		return false
@@ -355,7 +363,17 @@ func referenceAccepts(permission *state.Permission, entries []fuzzEntry) bool {
 	for _, weight := range weights {
 		total += weight // wraps, as the chain's sums do
 	}
-	return !hasSurplus(weights, total, permission.Threshold) && total >= permission.Threshold
+	return total >= permission.Threshold
+}
+
+// referenceHasSurplus tells whether an accepted envelope has a signer the threshold doesn't need
+func referenceHasSurplus(permission *state.Permission, entries []fuzzEntry) bool {
+	weights, _ := referenceWeights(permission, entries)
+	var total int64
+	for _, weight := range weights {
+		total += weight
+	}
+	return hasSurplus(weights, total, permission.Threshold)
 }
 
 // referenceWeights is each entry's signer weight, or false when an entry is malformed, repeated,
