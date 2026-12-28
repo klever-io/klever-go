@@ -646,25 +646,29 @@ func (bp *baseProcessor) saveBody(blck *block.Block) {
 	}
 }
 
-func (bp *baseProcessor) saveHeader(header data.HeaderHandler, headerHash []byte, marshalizedHeader []byte) {
+func (bp *baseProcessor) saveHeader(header data.HeaderHandler, headerHash []byte, marshalizedHeader []byte) error {
 	startTime := time.Now()
 
 	nonceToByteSlice := bp.uint64Converter.ToByteSlice(header.GetNonce())
 
-	errNotCritical := bp.store.Put(retriever.HdrNonceHashDataUnit, nonceToByteSlice, headerHash)
-	if errNotCritical != nil {
-		log.Warn("saveHeader.Put -> HdrNonceHashDataUnit", "error", errNotCritical.Error())
+	err := bp.store.Put(retriever.HdrNonceHashDataUnit, nonceToByteSlice, headerHash)
+	if err != nil {
+		log.Error("saveHeader.Put -> HdrNonceHashDataUnit", "error", err.Error())
+		return err
 	}
 
-	errNotCritical = bp.store.Put(retriever.BlockUnit, headerHash, marshalizedHeader)
-	if errNotCritical != nil {
-		log.Warn("saveHeader.Put -> BlockUnit", "error", errNotCritical.Error())
+	err = bp.store.Put(retriever.BlockUnit, headerHash, marshalizedHeader)
+	if err != nil {
+		log.Error("saveHeader.Put -> BlockUnit", "error", err.Error())
+		return err
 	}
 
 	elapsedTime := time.Since(startTime)
 	if elapsedTime >= core.PutInStorerMaxTime {
 		log.Warn("saveHeader", "elapsed time", elapsedTime)
 	}
+
+	return nil
 }
 
 func (bp *baseProcessor) updateStateStorage(

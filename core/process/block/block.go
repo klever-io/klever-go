@@ -864,7 +864,10 @@ func (mp *metaProcessor) CommitBlock(
 	mp.commitEpochStart(header)
 	committing = true
 	headerHash := mp.hasher.Compute(string(marshalizedHeader))
-	mp.saveHeader(header, headerHash, marshalizedBlock)
+	err = mp.saveHeader(header, headerHash, marshalizedBlock)
+	if err != nil {
+		return err
+	}
 
 	mp.saveBody(header)
 
