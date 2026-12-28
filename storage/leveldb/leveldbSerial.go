@@ -136,9 +136,10 @@ func (s *SerialDB) Put(key, val []byte) error {
 	}
 
 	s.mutBatch.RLock()
-	if s.flushErr != nil {
+	flushErr := s.flushErr
+	if flushErr != nil {
 		s.mutBatch.RUnlock()
-		return s.flushErr
+		return flushErr
 	}
 	err := s.batch.Put(key, val)
 	s.mutBatch.RUnlock()
@@ -146,6 +147,8 @@ func (s *SerialDB) Put(key, val []byte) error {
 		return err
 	}
 
+	// an error from Put means the entry was not accepted. This one was, and stays readable even if
+	// the flush it triggers fails: that failure is logged, and returned by the next write and by Close
 	_ = s.updateBatchWithIncrementLocked()
 
 	return nil
@@ -283,9 +286,10 @@ func (s *SerialDB) putBatchLocked() error {
 	defer s.mutFlush.Unlock()
 
 	s.mutBatch.Lock()
-	if s.flushErr != nil {
+	flushErr := s.flushErr
+	if flushErr != nil {
 		s.mutBatch.Unlock()
-		return s.flushErr
+		return flushErr
 	}
 	dbBatch := s.batch
 	s.sizeBatch = 0
@@ -362,13 +366,16 @@ func (s *SerialDB) Remove(key []byte) error {
 	}
 
 	s.mutBatch.Lock()
-	if s.flushErr != nil {
+	flushErr := s.flushErr
+	if flushErr != nil {
 		s.mutBatch.Unlock()
-		return s.flushErr
+		return flushErr
 	}
 	_ = s.batch.Delete(key)
 	s.mutBatch.Unlock()
 
+	// as in Put, the removal was accepted even if the flush it triggers fails: that failure is
+	// logged, and returned by the next write and by Close
 	_ = s.updateBatchWithIncrementLocked()
 
 	return nil
