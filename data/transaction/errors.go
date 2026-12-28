@@ -59,3 +59,6 @@ var (
 	// ErrMinKLVBucketAmountNotFound signals that the minnium KLV bucket amount was not found in active parameters and is required for that operation
 	ErrMinKLVBucketAmountNotFound = errors.New("failed to get minimum KLV bucket amount")
 )
+
+// ErrTooManySignerProofs signals a request with more proofs of possession than an account can store keys
+var ErrTooManySignerProofs = errors.New("too many signer proofs in one request")
