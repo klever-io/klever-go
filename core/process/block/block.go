@@ -163,6 +163,7 @@ func (mp *metaProcessor) ProcessBlock(
 		}
 	}()
 
+	pqWasEnabled := mp.forkController.PQSignaturesV1()
 	mp.epochNotifier.CheckEpoch(headerHandler.GetEpoch())
 	mp.requestHandler.SetEpoch(headerHandler.GetEpoch())
 
@@ -185,6 +186,8 @@ func (mp *metaProcessor) ProcessBlock(
 	if err != nil {
 		return err
 	}
+
+	mp.forgetRefusedRequests(pqWasEnabled)
 
 	// request missing TXs
 	mp.txCoordinator.RequestBlockTransactions(header)
@@ -242,6 +245,18 @@ func (mp *metaProcessor) ProcessBlock(
 	}
 
 	return nil
+}
+
+// forgetRefusedRequests forgets the requests made until now when the block being processed turned
+// PQSignaturesV1 on. A syncing node asks for the transactions of the blocks ahead, and until the fork
+// its interceptor refuses a message that holds a signature envelope, with every other transaction in
+// it. Each one would still count as requested, and could not be requested again until that expires. A
+// block that fails turns the fork off again, so each attempt at it does this. A node that built the
+// block itself has the fork on already and keeps its requests.
+func (mp *metaProcessor) forgetRefusedRequests(wasEnabled bool) {
+	if !wasEnabled && mp.forkController.PQSignaturesV1() {
+		mp.requestHandler.ResetRequests()
+	}
 }
 
 // validateBlockAndRequestMissing wraps checkBlockValidity and, on an
