@@ -148,10 +148,9 @@ func TestEnvelope_ANodeRequestsRefusedTransactionsAgainAtTheFork(t *testing.T) {
 	}
 	for _, n := range l.nodes {
 		require.False(t, n.ForkController.PQSignaturesV1())
-		// what RequestTransaction records
-		n.WhiteListHandler.Add(keys)
+		n.RequestHandler.RequestTransaction(keys)
 		for _, key := range keys {
-			require.NoError(t, n.RequestedItemsHandler.Add(string(key)))
+			require.True(t, n.RequestedItemsHandler.Has(string(key)))
 		}
 		require.ErrorIs(t, deliver(t, n, legacy, envelope), common.ErrNoSignatures)
 	}
@@ -162,9 +161,12 @@ func TestEnvelope_ANodeRequestsRefusedTransactionsAgainAtTheFork(t *testing.T) {
 	for _, key := range keys {
 		require.False(t, validator.RequestedItemsHandler.Has(string(key)), "still counted as requested")
 	}
+	validator.RequestHandler.RequestTransaction(keys)
+	for _, key := range keys {
+		require.True(t, validator.RequestedItemsHandler.Has(string(key)), "requested again")
+	}
 
 	for _, n := range l.nodes {
-		n.WhiteListHandler.Add(keys)
 		gossip(t, n, legacy, envelope)
 		for _, key := range keys {
 			waitInPool(t, n, key)

@@ -4151,8 +4151,7 @@ func TestMetaProcessor_ProcessBlockRestoresEpochStateOnLateFailure(t *testing.T)
 }
 
 // The block that turns PQSignaturesV1 on forgets the requests made before it, whose answers may have
-// been refused, each time it is processed. After a restart past the fork that is the first block the
-// node processes, as the fork flags start off. No other block does.
+// been refused, each time it is processed. No other block does, nor one refused for its epoch.
 func TestMetaProcessor_ProcessBlockForgetsRequestsWhenPQSignaturesActivate(t *testing.T) {
 	const (
 		currentEpoch   = uint32(7)
@@ -4163,15 +4162,14 @@ func TestMetaProcessor_ProcessBlockForgetsRequestsWhenPQSignaturesActivate(t *te
 		name       string
 		forkEpoch  uint32
 		blockEpoch uint32
-		restarted  bool     // no block has set the fork flags yet
+		early      bool     // the block claims the next epoch before it starts, and is refused for it
 		want       []string // over two attempts, as the first one fails and is undone
 	}{
 		{name: "the fork's first block", forkEpoch: currentEpoch + 1, blockEpoch: currentEpoch + 1,
 			want: []string{"forget", "request", "forget", "request"}},
 		{name: "before the fork", forkEpoch: currentEpoch + 2, blockEpoch: currentEpoch + 1, want: []string{"request", "request"}},
 		{name: "after the fork", forkEpoch: currentEpoch, blockEpoch: currentEpoch + 1, want: []string{"request", "request"}},
-		{name: "after the fork, the first block since a restart", forkEpoch: currentEpoch - 1, blockEpoch: currentEpoch, restarted: true,
-			want: []string{"forget", "request", "request"}},
+		{name: "the fork's epoch claimed too early", forkEpoch: currentEpoch + 1, blockEpoch: currentEpoch + 1, early: true},
 		{name: "within an epoch", forkEpoch: currentEpoch + 1, blockEpoch: currentEpoch, want: []string{"request", "request"}},
 	}
 	for _, tc := range tests {
@@ -4182,9 +4180,7 @@ func TestMetaProcessor_ProcessBlockForgetsRequestsWhenPQSignaturesActivate(t *te
 			epochNotifier := notifier.NewGenericEpochNotifier()
 			forkController, err := fork.NewForkController(config.EnableEpochs{PQSignaturesV1: tc.forkEpoch}, epochNotifier)
 			require.NoError(t, err)
-			if !tc.restarted {
-				epochNotifier.CheckEpoch(currentEpoch)
-			}
+			epochNotifier.CheckEpoch(currentEpoch)
 
 			var calls []string
 			requestHandler := &epochAwareRequestHandler{}
@@ -4209,13 +4205,16 @@ func TestMetaProcessor_ProcessBlockForgetsRequestsWhenPQSignaturesActivate(t *te
 			header := &block.Block{Header: &block.BlockHeader{
 				Epoch: tc.blockEpoch, Slot: 111, Nonce: 12, ParentHash: []byte("current-hash"), PrevRandSeed: []byte("seed"),
 			}}
-			if tc.blockEpoch > currentEpoch {
+			wantErr := assert.AnError
+			if tc.early {
+				wantErr = process.ErrEpochDoesNotMatch
+			} else if tc.blockEpoch > currentEpoch {
 				header.Header.Slot = 250
 				header.Header.IsEpochStart = true
 				header.Header.PrevEpochStartSlot = epochStartSlot
 			}
 			for range 2 {
-				require.ErrorIs(t, mp.ProcessBlock(header, haveTime), assert.AnError)
+				require.ErrorIs(t, mp.ProcessBlock(header, haveTime), wantErr)
 				require.Equal(t, currentEpoch >= tc.forkEpoch, forkController.PQSignaturesV1(), "the failed block is undone")
 			}
 			assert.Equal(t, tc.want, calls)
