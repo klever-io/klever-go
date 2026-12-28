@@ -103,7 +103,11 @@ func TestMalformedRows_NeedsAHintItCanBreak(t *testing.T) {
 	_, err := malformedRows(key{row: "no indices"}, nil, signature)
 	assert.ErrorContains(t, err, "no indices")
 
-	signature[hintCounts], signature[mldsa44.SignatureSize-1] = 2, hintSlots
+	signature[hintCounts], signature[mldsa44.SignatureSize-2], signature[mldsa44.SignatureSize-1] = 2, 2, 2
+	_, err = malformedRows(key{row: "none in the last polynomial"}, nil, signature)
+	assert.ErrorContains(t, err, "none in the last polynomial")
+
+	signature[mldsa44.SignatureSize-1] = hintSlots
 	_, err = malformedRows(key{row: "full hint"}, nil, signature)
 	assert.ErrorContains(t, err, "full hint")
 }
