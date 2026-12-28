@@ -34,6 +34,9 @@ func TestCheckPermissionLimits(t *testing.T) {
 	}
 	atMost := update(proven(10), proven(10), proven(storedKeysAtMost-20))
 	broken := json.RawMessage(`{"permissions":1}`)
+	keyOf := func(size int) json.RawMessage {
+		return update(models.PermissionTXRequest{Signers: []models.SignerTXRequest{{PublicKey: strings.Repeat("ab", size), Proof: "ab"}}})
+	}
 
 	cases := map[string]struct {
 		updates []json.RawMessage
@@ -43,6 +46,8 @@ func TestCheckPermissionLimits(t *testing.T) {
 		"as many proofs as stored keys":      {[]json.RawMessage{atMost}, nil},
 		"one proof more in the same update":  {[]json.RawMessage{update(proven(10), proven(10), proven(storedKeysAtMost-19))}, transaction.ErrTooManySignerProofs},
 		"one proof more in another update":   {[]json.RawMessage{atMost, broken, update(proven(1))}, transaction.ErrTooManySignerProofs},
+		"exactly an account's key bytes":     {[]json.RawMessage{keyOf(core.MaxStoredPermissionKeyBytes)}, nil},
+		"one key byte more":                  {[]json.RawMessage{keyOf(core.MaxStoredPermissionKeyBytes + 1)}, transaction.ErrTooManySignerProofs},
 		"keys with no proof to verify":       {[]json.RawMessage{atMost, update(signers(10, ""))}, nil},
 		"an update that doesn't decode":      {[]json.RawMessage{broken}, nil},
 		"as many permissions as an account":  {[]json.RawMessage{update(make([]models.PermissionTXRequest, core.MaxAccountPermission)...)}, nil},
