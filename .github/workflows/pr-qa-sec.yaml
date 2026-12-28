@@ -85,6 +85,31 @@ jobs:
             echo 1 > test-exit-rest.txt
           fi
 
+      # KLC-3289: a release build must use go.mod's exact Go version, which go.mod itself doesn't
+      # enforce: a newer Go would build too. A stand-in go command reports another version.
+      - name: Check that a release build needs the Go version in go.mod
+        if: matrix.shard == 'rest'
+        run: |
+          if ! make -n build-validator RELEASE=1 > /dev/null; then
+            echo "::error::a release build refuses the Go version in go.mod"
+            echo 1 > test-exit-rest.txt
+          fi
+          other="$(mktemp -d)/go"
+          # shellcheck disable=SC2016 # expanded by the stand-in
+          printf '#!/bin/sh\n[ "$*" = "env GOVERSION" ] && echo go1.999.0 || exec go "$@"\n' > "$other"
+          chmod +x "$other"
+          if output=$(make -n build-validator RELEASE=1 GOCMD="$other" 2>&1) || ! grep -qF "but $other is 'go1.999.0'" <<<"$output"; then
+            echo "::error::a release build accepts another Go version"
+            echo 1 > test-exit-rest.txt
+          fi
+          # a toolchain named on make's command line reaches the build, so the check has to see it too
+          # shellcheck disable=SC2016 # expanded by the stand-in
+          printf '#!/bin/sh\n[ "$*" = "env GOVERSION" ] && echo "${GOTOOLCHAIN:-unset}" || exec go "$@"\n' > "$other"
+          if output=$(make -n build-validator RELEASE=1 GOCMD="$other" GOTOOLCHAIN=go1.999.0 2>&1) || ! grep -qF "but $other is 'go1.999.0'" <<<"$output"; then
+            echo "::error::a release build misses the GOTOOLCHAIN on make's command line"
+            echo 1 > test-exit-rest.txt
+          fi
+
       - name: Upload shard results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

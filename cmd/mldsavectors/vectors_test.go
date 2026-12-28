@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klever-io/klever-go/crypto/signing/mldsa44"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -93,6 +94,22 @@ func TestGenerate_RejectsBadInput(t *testing.T) {
 
 	_, err = generate(keyIDVectorsPath, []byte(`{"randomized":[{"name":"`+randomizedRow+`","signature":"00"}]}`))
 	assert.ErrorContains(t, err, "existing randomized row", "a stored signature that no longer verifies")
+}
+
+func TestMalformedRows_NeedsAHintItCanBreak(t *testing.T) {
+	t.Parallel()
+
+	signature := make([]byte, mldsa44.SignatureSize)
+	_, err := malformedRows(key{row: "no indices"}, nil, signature)
+	assert.ErrorContains(t, err, "no indices")
+
+	signature[hintCounts], signature[mldsa44.SignatureSize-2], signature[mldsa44.SignatureSize-1] = 2, 2, 2
+	_, err = malformedRows(key{row: "none in the last polynomial"}, nil, signature)
+	assert.ErrorContains(t, err, "none in the last polynomial")
+
+	signature[mldsa44.SignatureSize-1] = hintSlots
+	_, err = malformedRows(key{row: "full hint"}, nil, signature)
+	assert.ErrorContains(t, err, "full hint")
 }
 
 func TestSHA512OID_IsTheDEREncoding(t *testing.T) {
