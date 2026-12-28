@@ -8,6 +8,8 @@ var ErrKeyNotFound = errors.New("key not found")
 // ErrSerialDBIsClosed is raised when the serialDB is closed
 var ErrSerialDBIsClosed = errors.New("serialDB is closed")
 
+var ErrBatchNotWritten = errors.New("batch was not written to the database")
+
 // ErrInvalidBatch is raised when the used batch is invalid
 var ErrInvalidBatch = errors.New("batch is invalid")
 

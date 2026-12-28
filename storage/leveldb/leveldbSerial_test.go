@@ -234,6 +234,7 @@ func TestSerialDB_CloseReturnsTheErrorOfTheFinalFlush(t *testing.T) {
 	st.FailJournalWrites(true)
 	err = ldb.Close()
 	assert.ErrorIs(t, err, ErrJournalWriteFailed)
+	assert.ErrorIs(t, err, storage.ErrBatchNotWritten)
 	assert.Nil(t, ldb.Close())
 	st.FailJournalWrites(false)
 

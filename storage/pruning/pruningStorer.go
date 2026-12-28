@@ -345,7 +345,8 @@ func (ps *PruningStorer) doPutInPersister(key, data []byte, persister storage.Pe
 	return nil
 }
 
-// PutInEpoch adds data to specified epoch
+// PutInEpoch adds data to specified epoch. A closed epoch is opened for this write alone and closed
+// again, which writes the data to disk: a close error is returned only if that write failed
 func (ps *PruningStorer) PutInEpoch(key, data []byte, epoch uint32) error {
 	ps.cacher.Put(key, data, len(data))
 
@@ -406,7 +407,10 @@ func (ps *PruningStorer) createAndInitPersisterIfClosed(pd *persisterData) (stor
 		}
 		pd.mutOpen.Unlock()
 
-		return errClose
+		if errors.Is(errClose, storage.ErrBatchNotWritten) {
+			return errClose
+		}
+		return nil
 	}
 
 	return persister, closeFunc, nil
@@ -742,7 +746,8 @@ func (ps *PruningStorer) RemoveFromAllActivePersisters(key []byte) error {
 
 // RemoveFromEpoch removes the key from the cache, every active persister and the persister of the
 // given epoch, opening it if it is closed. It reaches data written in an epoch the active window
-// has since left, as after a rollback across an epoch boundary. Returns the first error.
+// has since left, as after a rollback across an epoch boundary. Returns the first error. As in
+// PutInEpoch, an error from closing the epoch again is returned only if the removal was not written.
 func (ps *PruningStorer) RemoveFromEpoch(key []byte, epoch uint32) error {
 	// under the write lock the cache is cleared after the active persisters, so a concurrent Get,
 	// which caches only what it reads from them, cannot re-cache the removed value

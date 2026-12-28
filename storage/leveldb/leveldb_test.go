@@ -291,6 +291,7 @@ func TestDB_CloseReturnsTheErrorOfTheFinalFlush(t *testing.T) {
 	st.FailJournalWrites(true)
 	err = ldb.Close()
 	assert.ErrorIs(t, err, leveldb.ErrJournalWriteFailed)
+	assert.ErrorIs(t, err, storage.ErrBatchNotWritten)
 	st.FailJournalWrites(false)
 
 	reopened, err := leveldb.NewDBOverStorage(st, t.TempDir(), 3600, 1000)

@@ -353,7 +353,7 @@ func (s *SerialDB) Close() error {
 
 	s.cancel()
 
-	return errors.Join(flushErr, s.db.Close())
+	return joinCloseErrors(flushErr, s.db.Close())
 }
 
 // Remove removes the data associated to the given key

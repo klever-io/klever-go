@@ -212,7 +212,15 @@ func (s *DB) Close() error {
 	default:
 	}
 
-	return errors.Join(flushErr, s.db.Close())
+	return joinCloseErrors(flushErr, s.db.Close())
+}
+
+func joinCloseErrors(flushErr error, closeErr error) error {
+	if flushErr != nil {
+		flushErr = fmt.Errorf("%w: %w", storage.ErrBatchNotWritten, flushErr)
+	}
+
+	return errors.Join(flushErr, closeErr)
 }
 
 // Remove removes the data associated to the given key

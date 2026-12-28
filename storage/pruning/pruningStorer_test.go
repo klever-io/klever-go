@@ -1815,30 +1815,49 @@ func TestPruningStorer_OldEpochIsDestroyedWhenClosingAnEpochFails(t *testing.T) 
 	require.True(t, os.IsNotExist(err))
 }
 
-func TestPruningStorer_WriteToAClosedEpochReturnsItsCloseError(t *testing.T) {
+func TestPruningStorer_WriteToAClosedEpochFailsOnlyWhenItsBatchIsNotWritten(t *testing.T) {
 	t.Parallel()
 
 	errClose := errors.New("close failed")
-	args := newLevelDBStorerArgs(t, 1, 6)
-	args.PersisterFactory = closeFailingSerialDBFactory(errClose)
-	ps, err := pruning.NewPruningStorer(args)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = ps.Close() })
+	newStorerWithClosedEpoch := func(t *testing.T, err error) *pruning.PruningStorer {
+		args := newLevelDBStorerArgs(t, 1, 6)
+		args.PersisterFactory = closeFailingSerialDBFactory(err)
+		ps, errNew := pruning.NewPruningStorer(args)
+		require.NoError(t, errNew)
+		t.Cleanup(func() { _ = ps.Close() })
 
-	key0, val0 := []byte(keyEpoch0), []byte(valueEpoch0)
-	putInCurrentEpoch(t, ps, 0, key0, val0)
-	require.ErrorIs(t, ps.ChangeEpochSimple(1), errClose)
-	require.Equal(t, []uint32{1}, ps.GetActivePersistersEpochs())
+		putInCurrentEpoch(t, ps, 0, []byte(keyEpoch0), []byte(valueEpoch0))
+		require.ErrorIs(t, ps.ChangeEpochSimple(1), errClose)
+		require.Equal(t, []uint32{1}, ps.GetActivePersistersEpochs())
 
-	require.ErrorIs(t, ps.PutInEpoch([]byte("key"), []byte("value"), 0), errClose)
-	_, err = ps.Get([]byte("key"))
-	require.Error(t, err)
-	require.ErrorIs(t, ps.RemoveFromEpoch(key0, 0), errClose)
+		return ps
+	}
+	key, val := []byte("key"), []byte("value")
 
-	ps.ClearCache()
-	got, err := ps.GetFromEpoch([]byte("key"), 0)
-	require.NoError(t, err)
-	require.Equal(t, []byte("value"), got)
+	t.Run("the batch is written and the close fails", func(t *testing.T) {
+		t.Parallel()
+
+		ps := newStorerWithClosedEpoch(t, errClose)
+		require.NoError(t, ps.PutInEpoch(key, val, 0))
+		require.NoError(t, ps.RemoveFromEpoch([]byte(keyEpoch0), 0))
+
+		ps.ClearCache()
+		got, err := ps.GetFromEpoch(key, 0)
+		require.NoError(t, err)
+		require.Equal(t, val, got)
+		_, err = ps.GetFromEpoch([]byte(keyEpoch0), 0)
+		require.Error(t, err)
+	})
+
+	t.Run("the batch is not written", func(t *testing.T) {
+		t.Parallel()
+
+		ps := newStorerWithClosedEpoch(t, fmt.Errorf("%w: %w", storage.ErrBatchNotWritten, errClose))
+		require.ErrorIs(t, ps.PutInEpoch(key, val, 0), errClose)
+		_, err := ps.Get(key)
+		require.Error(t, err)
+		require.ErrorIs(t, ps.RemoveFromEpoch([]byte(keyEpoch0), 0), errClose)
+	})
 }
 
 func TestPruningStorer_RemoveRefusedByTheNewestEpochIsReported(t *testing.T) {
