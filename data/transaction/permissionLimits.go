@@ -12,6 +12,7 @@ import (
 // It verifies no proof of possession, so it runs before AddTransaction, which verifies those of one
 // update. updates holds every UpdateAccountPermission contract of the request: an account can't store
 // more than core.MaxStoredPermissionKeyBytes of keys, and the request as a whole can't carry more.
+// That is stricter than the chain on purpose: the chain checks each update on its own.
 // Before PQSignaturesV1 no proof is verified and nothing is refused here.
 func CheckPermissionLimits(updates []json.RawMessage, forkController core.ForkController) error {
 	if check.IfNil(forkController) || !forkController.PQSignaturesV1() {

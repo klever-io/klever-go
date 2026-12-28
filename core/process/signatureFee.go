@@ -67,7 +67,8 @@ func PQSignerCount(permission *state.Permission) int {
 }
 
 // envelopeCandidates returns the signers an envelope can name, and how many of them are not
-// ed25519. It needs no fork: a permission only holds algorithms enabled when it was written.
+// ed25519. It needs no fork: a permission only holds algorithms enabled when it was written. A key id
+// under two algorithms would count twice, but an update that lists one twice in a permission is refused.
 func envelopeCandidates(signers []*state.Key) ([]*state.Key, int) {
 	candidates := make([]*state.Key, 0, len(signers))
 	pq := 0

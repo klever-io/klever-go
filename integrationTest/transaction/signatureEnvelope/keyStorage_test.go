@@ -48,6 +48,8 @@ type failingAccount struct {
 	cacher *failingCacher
 }
 
+// SaveKeyValue counts a failure only when the update's three signers are already set, so the test also
+// fails if an update starts to write its keys before its permissions
 func (a *failingAccount) SaveKeyValue(key []byte, value []byte) error {
 	if a.cacher.writes == 0 {
 		if len(a.GetPermissions()) > 0 && len(a.GetPermissions()[0].Signers) == 3 {
@@ -61,7 +63,9 @@ func (a *failingAccount) SaveKeyValue(key []byte, value []byte) error {
 }
 
 // KLC-3293: an update that fails while it writes its keys, after it set the new permissions and
-// wrote the first key, leaves neither: the transaction fails on every node and the account is as it was
+// wrote the first key, leaves neither: the transaction fails on every node and the account is as it was.
+// Two places undo it, the accounts cacher's reset in the transaction processor and the revert of the
+// accounts in block processing. Either is enough here, so this test fails only when both are broken.
 func TestPQKeys_AFailedKeyWriteLeavesNoPartialUpdate(t *testing.T) {
 	nodes, wallets := setupNodes(t)
 	l := &lifecycle{t: t, nodes: nodes, chain: newChain(), owner: wallets[0], payee: wallets[1]}
