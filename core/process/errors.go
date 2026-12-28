@@ -488,6 +488,9 @@ var ErrLowerNonceInTransaction = errors.New("lower nonce in transaction")
 // ErrWrongTransaction signals that transaction is invalid
 var ErrWrongTransaction = errors.New("invalid transaction")
 
+// ErrPostQuantumSignersNotEnabled signals a new transaction that lists a post-quantum permission signer before PQSignaturesV1
+var ErrPostQuantumSignersNotEnabled = errors.New("post-quantum permission signers are not enabled yet")
+
 // ErrMinKFIStaked signals that minimun KFI staked requirement has not been reached
 var ErrMinKFIStaked = errors.New("min KFI staked unreached")
 

@@ -122,6 +122,9 @@ func (txv *txValidator) CheckTxValidity(interceptedTx process.TxValidatorHandler
 		log.Debug("rejected tx from frozen account", "sender", hex.EncodeToString(senderAddress))
 		return process.ErrWrongTransaction
 	}
+	if !isWhiteListed && txv.listsSignersTooEarly(interceptedTx) {
+		return process.ErrPostQuantumSignersNotEnabled
+	}
 
 	accountHandler, err := txv.accounts.GetExistingAccount(senderAddress)
 	if err != nil {
@@ -160,6 +163,47 @@ func (txv *txValidator) CheckTxValidity(interceptedTx process.TxValidatorHandler
 	}
 
 	return txv.checkSignatures(interceptedTx, txHash, account, !isWhiteListed)
+}
+
+// listsSignersTooEarly reports whether, before PQSignaturesV1, a transaction updates a permission
+// with a post-quantum signer. Block processing ignores the signer's algorithm, key and proof until
+// the fork and stores its key id as an ed25519 signer, which the key can't sign for. Only a new
+// transaction is refused for it, here at admission: block processing still accepts one, and so
+// must a node that requested it for a block. The epoch-start bootstrap has no fork controller.
+func (txv *txValidator) listsSignersTooEarly(interceptedTx process.TxValidatorHandler) bool {
+	forkController := txv.kAppController.GetForkController()
+	if check.IfNil(forkController) || forkController.PQSignaturesV1() {
+		return false
+	}
+
+	for _, contract := range interceptedTx.FeeTransaction().GetRawData().GetContract() {
+		if contract.GetType() != transaction.TXContract_UpdateAccountPermissionContractType {
+			continue
+		}
+		update, err := contract.GetUpdateAccountPermissionContract()
+		if err != nil {
+			continue // not this check's to refuse
+		}
+		if listsPostQuantumSigner(update.GetPermissions()) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// listsPostQuantumSigner reports whether a signer sets any field only a post-quantum one uses
+func listsPostQuantumSigner(permissions []*transaction.AccPermission) bool {
+	for _, permission := range permissions {
+		for _, signer := range permission.GetSigners() {
+			if signer.GetAlgorithm() != transaction.SignatureAlgorithm_SigEd25519 ||
+				len(signer.GetPublicKey()) > 0 || len(signer.GetProof()) > 0 {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 func (txv *txValidator) checkNonceAndBalance(
