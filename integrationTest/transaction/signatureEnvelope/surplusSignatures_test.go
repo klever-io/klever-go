@@ -98,6 +98,31 @@ func TestEnvelope_ALoweredThresholdKeepsAnAdmittedTransaction(t *testing.T) {
 	}
 }
 
+// A block runs a transaction that carries more post-quantum signatures than its fee pays for. The
+// proposer holds it with one and the validators with two, and both charge it the same.
+func TestEnvelope_ABlockTakesMorePostQuantumSignaturesThanTheFeePaysFor(t *testing.T) {
+	nodes, wallets := setupNodes(t)
+	l := &lifecycle{t: t, nodes: nodes, chain: newChain(), owner: wallets[0], payee: wallets[1]}
+	a, b := newMLDSAKey(t, 1), newMLDSAKey(t, 2)
+	register, _ := updatePermissionTx(t, l.nodes[0], l.owner, ownerPermission(1, a.withProof(1), b.withProof(1)))
+	l.runBlock(register)
+	l.settled++
+
+	tx, _ := l.transfer()
+	paid := l.signedBy(a, tx, computedFee(t, l.nodes[0], tx)+defaultFeePerPQSignature)
+	requireAdmitted(t, l.nodes[0], paid)
+	hash := hashOf(t, l.nodes[0], paid)
+	surplus := envelopeOnly(proto.Clone(paid).(*transaction.Transaction), a.sign(t, hash), b.sign(t, hash))
+
+	l.placeForms(paid, surplus, process.ErrSurplusSignatures)
+	require.NoError(t, l.proposeBlock())
+	l.settled++
+	for _, n := range l.nodes {
+		require.Equal(t, l.settled, nonce(n, l.owner))
+		require.Equal(t, l.stateOf(l.nodes[0]), l.stateOf(n))
+	}
+}
+
 func requireAdmitted(t *testing.T, node *processorNode.ProcessorNode, tx *transaction.Transaction) {
 	t.Helper()
 	interceptor, validator, err := node.AdmissionVerdicts(tx)

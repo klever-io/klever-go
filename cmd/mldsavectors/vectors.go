@@ -253,11 +253,12 @@ const (
 )
 
 // malformedRows are signatures of the right size that hold a response above FIPS 204's bound or a hint
-// it refuses to decode. Each changes one field of a good signature.
+// it refuses to decode, each made from a good signature. The response and hint count rows also fail
+// the challenge hash, so they don't prove that a verifier checks those two bounds.
 func malformedRows(k key, message, good []byte) ([]vector, error) {
 	first, used := int(good[hintCounts]), int(good[mldsa44.SignatureSize-1])
-	if first < 2 || used >= hintSlots {
-		return nil, fmt.Errorf("row %q: the signature's hint has no two indices to swap or no free slot", k.row)
+	if first < 2 || used == int(good[mldsa44.SignatureSize-2]) || used >= hintSlots {
+		return nil, fmt.Errorf("row %q: the signature's hint has no two indices to swap, none to repeat or no free slot", k.row)
 	}
 
 	largeResponse := bytes.Clone(good)
@@ -273,11 +274,16 @@ func malformedRows(k key, message, good []byte) ([]vector, error) {
 	overCount := bytes.Clone(good)
 	overCount[mldsa44.SignatureSize-1] = hintSlots + 1
 
+	repeated := bytes.Clone(good)
+	repeated[hintStart+used] = good[hintStart+used-1]
+	repeated[mldsa44.SignatureSize-1]++
+
 	return []vector{
 		row("malformed: a response coefficient out of range", k, message, largeResponse, errSignature),
 		row("malformed: hint indices out of order", k, message, unordered, errSignature),
 		row("malformed: an unused hint slot is not zero", k, message, usedPadding, errSignature),
 		row("malformed: hint count above 80", k, message, overCount, errSignature),
+		row("malformed: a hint index repeated", k, message, repeated, errSignature),
 	}, nil
 }
 
@@ -427,7 +433,8 @@ func generate(keyIDPath string, existing []byte) ([]byte, error) {
 		InvalidNote: "Each must fail. error is the class: invalid_signature (wrong context, altered bytes, " +
 			"wrong size, wrong key, HashML-DSA, malformed signature) or invalid_public_key (wrong size). The HashML-DSA row " +
 			"signs SHA-512 of the message (FIPS 204 Algorithm 4); a verifier must never accept it. The malformed rows have " +
-			"the right size but hold a response above FIPS 204's bound or a hint it refuses to decode.",
+			"the right size but hold a response above FIPS 204's bound or a hint it refuses to decode. The response and " +
+			"hint count rows also fail the challenge hash, so refusing them doesn't prove that a verifier checks those bounds.",
 		Invalid: invalid,
 		PossessNote: "Proofs of possession, carried in AccKey.proof when an UpdateAccountPermission adds the key. " +
 			"message is keyid.PossessionMessage(keyId) = BLAKE2b-256(\"" + keyid.PossessionDomain + "\" ‖ keyId); " +
