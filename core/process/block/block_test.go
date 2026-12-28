@@ -2280,6 +2280,11 @@ func TestMetaProcessor_CommitBlockStorageFailsForHeaderShouldErr(t *testing.T) {
 			assert.Zero(t, stateCommits)
 			assert.Zero(t, headersAdded)
 			assert.Contains(t, recreatedRoots, headRoot)
+
+			nonceKey := arguments.Uint64Converter.ToByteSlice(createMetaBlockHeader().GetNonce())
+			if unit == retriever.BlockUnit {
+				assert.Error(t, store.Has(retriever.HdrNonceHashDataUnit, nonceKey))
+			}
 		})
 	}
 }

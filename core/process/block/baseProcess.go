@@ -651,15 +651,15 @@ func (bp *baseProcessor) saveHeader(header data.HeaderHandler, headerHash []byte
 
 	nonceToByteSlice := bp.uint64Converter.ToByteSlice(header.GetNonce())
 
-	err := bp.store.Put(retriever.HdrNonceHashDataUnit, nonceToByteSlice, headerHash)
+	err := bp.store.Put(retriever.BlockUnit, headerHash, marshalizedHeader)
 	if err != nil {
-		log.Error("saveHeader.Put -> HdrNonceHashDataUnit", "error", err.Error())
+		log.Error("saveHeader.Put -> BlockUnit", "error", err.Error())
 		return err
 	}
 
-	err = bp.store.Put(retriever.BlockUnit, headerHash, marshalizedHeader)
+	err = bp.store.Put(retriever.HdrNonceHashDataUnit, nonceToByteSlice, headerHash)
 	if err != nil {
-		log.Error("saveHeader.Put -> BlockUnit", "error", err.Error())
+		log.Error("saveHeader.Put -> HdrNonceHashDataUnit", "error", err.Error())
 		return err
 	}
 
