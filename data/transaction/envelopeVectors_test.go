@@ -1,6 +1,7 @@
 package transaction_test
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -33,6 +34,7 @@ type envelopeVectorFile struct {
 		Weight    int64  `json:"weight"`
 		Algorithm uint32 `json:"algorithm"`
 		PublicKey string `json:"publicKey"`
+		Proof     string `json:"proof"`
 		Encoded   string `json:"encoded"`
 	} `json:"accKeys"`
 }
@@ -114,8 +116,16 @@ func TestEnvelopeVectors_NodeEncoding(t *testing.T) {
 		require.Equal(t, v.Algorithm, uint32(key.GetAlgorithm()), v.Name)
 		require.Equal(t, mustHex(t, v.PublicKey), append([]byte{}, key.GetPublicKey()...), v.Name)
 
-		stored := &state.Key{}
-		decodeAndReencode(t, stored, encoded)
-		require.Equal(t, v.Algorithm, stored.GetAlgorithm(), "%s: state Key reads the same algorithm", v.Name)
+		require.Equal(t, mustHex(t, v.Proof), append([]byte{}, key.GetProof()...), v.Name)
+
+		// the leaf keeps the address, weight and algorithm, encoded as in the AccKey
+		stored, err := (&marshal.ProtoMarshalizer{}).Marshal(
+			&state.Key{Address: key.GetAddress(), Weight: key.GetWeight(), Algorithm: v.Algorithm})
+		require.NoError(t, err)
+		key.PublicKey, key.Proof = nil, nil
+		withoutKeyBytes, err := (&marshal.ProtoMarshalizer{}).Marshal(key)
+		require.NoError(t, err)
+		require.Equal(t, withoutKeyBytes, stored, v.Name)
+		require.True(t, bytes.HasPrefix(encoded, stored), v.Name)
 	}
 }

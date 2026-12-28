@@ -3,8 +3,11 @@ package accounts
 import (
 	"bytes"
 	"crypto/mldsa"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"testing"
 
 	commonMock "github.com/klever-io/klever-go/common/mock"
@@ -16,6 +19,7 @@ import (
 	"github.com/klever-io/klever-go/data/transaction"
 	integrationMock "github.com/klever-io/klever-go/integrationTest/mock"
 	"github.com/klever-io/klever-go/kapps"
+	"github.com/klever-io/klever-go/tools/marshal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -234,6 +238,41 @@ func TestUpdatePermission_RegistersAnMLDSA44Key(t *testing.T) {
 	assert.Equal(t, uint32(0), acc.signer(0, 0).Algorithm)
 	assert.Equal(t, key.publicKey, acc.storedKey(key.id))
 	assert.Len(t, acc.storage, 1)
+}
+
+// The shared AccKey rows are what wallets build registrations from, so the chain must accept them
+func TestUpdatePermission_AcceptsTheSharedAccKeyVectors(t *testing.T) {
+	t.Parallel()
+
+	data, err := os.ReadFile("../../../crypto/signing/keyid/testdata/envelope_vectors.json")
+	require.NoError(t, err)
+	var vectors struct {
+		AccKeys []struct{ Name, Encoded string }
+	}
+	require.NoError(t, json.Unmarshal(data, &vectors))
+
+	registered := 0
+	for _, row := range vectors.AccKeys {
+		encoded, err := hex.DecodeString(row.Encoded)
+		require.NoError(t, err, row.Name)
+		signer := &transaction.AccKey{}
+		require.NoError(t, (&marshal.ProtoMarshalizer{}).Unmarshal(signer, encoded), row.Name)
+
+		acc := newPQAccount()
+		code, err := newPQAccountsKapp(t, acc, true).UpdatePermission(pqOwnerAddress, pqOwnerAddress,
+			update(ownerPermission(1, signer)))
+		require.NoError(t, err, row.Name)
+		require.Equal(t, transaction.Transaction_Ok, code, row.Name)
+
+		assert.Equal(t, signer.GetAddress(), acc.signer(0, 0).Address, row.Name)
+		if signerAlgorithm(signer) == keyid.Ed25519 {
+			assert.Empty(t, acc.storage, row.Name)
+			continue
+		}
+		assert.Equal(t, signer.GetPublicKey(), acc.storedKey(signer.GetAddress()), row.Name)
+		registered++
+	}
+	assert.Equal(t, 1, registered, "the file has one row that registers a post-quantum key")
 }
 
 func TestUpdatePermission_RefusesBadNewKeys(t *testing.T) {
