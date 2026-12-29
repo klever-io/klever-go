@@ -115,7 +115,7 @@ func (ewl *evictionWaitingList) Evict(rootHash []byte) (data.ModifiedHashes, err
 
 	err = ewl.db.Remove(rootHash)
 	if err != nil {
-		return nil, err
+		log.Warn("trie eviction waiting list entry not removed from its database", "error", err.Error())
 	}
 
 	return hashes, nil

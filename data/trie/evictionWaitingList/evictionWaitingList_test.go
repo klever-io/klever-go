@@ -123,6 +123,10 @@ func (p *persisterRefusingWrites) Put(_, _ []byte) error {
 	return storage.ErrWriteRefused
 }
 
+func (p *persisterRefusingWrites) Remove(_ []byte) error {
+	return storage.ErrWriteRefused
+}
+
 func TestEvictionWaitingList_PutKeepsHashesInMemoryWhenDbRefusesWrites(t *testing.T) {
 	t.Parallel()
 
@@ -202,6 +206,30 @@ func TestEvictionWaitingList_EvictFromDB(t *testing.T) {
 
 	val, _ = ec.db.Get(roots[2])
 	assert.Nil(t, val)
+}
+
+func TestEvictionWaitingList_EvictFromDBReturnsHashesWhenDbRefusesWrites(t *testing.T) {
+	t.Parallel()
+
+	_, db, marsh := getDefaultParameters()
+	ec, _ := NewEvictionWaitingList(1, db, marsh)
+
+	hashesMap := data.ModifiedHashes{
+		"hash0": {},
+		"hash1": {},
+	}
+	assert.Nil(t, ec.Put([]byte("root0"), hashesMap))
+	assert.Nil(t, ec.Put([]byte("root1"), hashesMap))
+
+	ec.db = &persisterRefusingWrites{Persister: db}
+
+	hashes, err := ec.Evict([]byte("root1"))
+	assert.Nil(t, err)
+	assert.Equal(t, hashesMap, hashes)
+
+	hashes, err = ec.Evict([]byte("root1"))
+	assert.Nil(t, err)
+	assert.Nil(t, hashes)
 }
 
 func TestEvictionWaitingList_ShouldKeepHash(t *testing.T) {
