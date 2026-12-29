@@ -705,23 +705,7 @@ func (boot *baseBootstrap) doJobOnSyncBlockFail(headerHandler data.HeaderHandler
 		return
 	}
 
-	// The header is only early against the local chronology, so rolling back here would
-	// revert an honest block whenever the chronology steps back a slot (KLR-39), and it
-	// is not counted as a sync failure either. It stays queued however far ahead it is:
-	// dropping it would only get it requested again, and a header dated after the current
-	// slot is never confirmed as received, so that wait would time out and be counted
-	// towards the rollback this avoids. Kept in the pool it costs one cheap failed check
-	// per slot, and any header for the same nonce that arrives later is picked over it.
-	if errors.Is(err, process.ErrSlotAheadOfChronology) && !check.IfNil(headerHandler) {
-		boot.postponeSync(slotIndex, headerHandler.GetNonce())
-		return
-	}
-
-	if isStorageRefusingWrites(err) && !check.IfNil(headerHandler) {
-		log.Warn("sync block postponed, the storage does not accept writes",
-			"nonce", headerHandler.GetNonce(),
-			"error", err.Error())
-		boot.postponeSync(slotIndex, headerHandler.GetNonce())
+	if boot.postponeIfNotCausedByBlock(headerHandler, err, slotIndex) {
 		return
 	}
 
@@ -759,6 +743,34 @@ func (boot *baseBootstrap) doJobOnSyncBlockFail(headerHandler data.HeaderHandler
 			boot.removeHeadersHigherThanNonceFromPool(boot.getNonceForCurrentBlock())
 		}
 	}
+}
+
+func (boot *baseBootstrap) postponeIfNotCausedByBlock(headerHandler data.HeaderHandler, err error, slotIndex int64) bool {
+	if check.IfNil(headerHandler) {
+		return false
+	}
+
+	// The header is only early against the local chronology, so rolling back here would
+	// revert an honest block whenever the chronology steps back a slot (KLR-39), and it
+	// is not counted as a sync failure either. It stays queued however far ahead it is:
+	// dropping it would only get it requested again, and a header dated after the current
+	// slot is never confirmed as received, so that wait would time out and be counted
+	// towards the rollback this avoids. Kept in the pool it costs one cheap failed check
+	// per slot, and any header for the same nonce that arrives later is picked over it.
+	if errors.Is(err, process.ErrSlotAheadOfChronology) {
+		boot.postponeSync(slotIndex, headerHandler.GetNonce())
+		return true
+	}
+
+	if isStorageRefusingWrites(err) {
+		log.Warn("sync block postponed, the storage does not accept writes",
+			"nonce", headerHandler.GetNonce(),
+			"error", err.Error())
+		boot.postponeSync(slotIndex, headerHandler.GetNonce())
+		return true
+	}
+
+	return false
 }
 
 // isNotCountedAsFailure returns true if a failed attempt says nothing against the committed blocks
