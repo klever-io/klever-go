@@ -115,6 +115,44 @@ func TestEvictionWaitingList_PutMultiple(t *testing.T) {
 	}
 }
 
+type persisterRefusingWrites struct {
+	storage.Persister
+}
+
+func (p *persisterRefusingWrites) Put(_, _ []byte) error {
+	return storage.ErrWriteRefused
+}
+
+func TestEvictionWaitingList_PutKeepsHashesInMemoryWhenDbRefusesWrites(t *testing.T) {
+	t.Parallel()
+
+	_, db, marsh := getDefaultParameters()
+	ec, _ := NewEvictionWaitingList(1, &persisterRefusingWrites{Persister: db}, marsh)
+
+	hashesMap := data.ModifiedHashes{
+		"hash0": {},
+		"hash1": {},
+	}
+	roots := [][]byte{
+		[]byte("root0"),
+		[]byte("root1"),
+	}
+	for i := range roots {
+		assert.Nil(t, ec.Put(roots[i], hashesMap))
+	}
+
+	keep, err := ec.ShouldKeepHash("hash1", data.NewRoot)
+	assert.Nil(t, err)
+	assert.True(t, keep)
+
+	for i := range roots {
+		hashes, errEvict := ec.Evict(roots[i])
+		assert.Nil(t, errEvict)
+		assert.Equal(t, hashesMap, hashes)
+	}
+	assert.Equal(t, 0, len(ec.cache))
+}
+
 func TestEvictionWaitingList_Evict(t *testing.T) {
 	t.Parallel()
 
