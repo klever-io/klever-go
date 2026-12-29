@@ -1041,7 +1041,7 @@ func startNode(ctx *cli.Context, log logger.Logger, version string) error {
 		// KLC-3001: stop the warm-up worker before the stores and tries it reads are closed. A nil
 		// warmer (warm-up off) is a nil closer, which closeAllComponents skips.
 		processComponents.CompiledCodeWarmer,
-		importSyncCloser(currentNode, esIndexer, importDBConfigs.IsImportDBMode),
+		syncCloser(currentNode, esIndexer),
 	}
 
 	log.Trace("creating klever node facade")
@@ -1134,16 +1134,12 @@ type syncStopper interface {
 	StopSyncing(ctx context.Context) error
 }
 
-// importSyncCloser returns a closer that waits for the block an import is working on. An import
+// syncCloser returns a closer that waits for the block the sync loop is working on. An import
 // commits blocks without a pause, so one is nearly always under way. If the wait is not enough the
 // block is most likely waiting for room in the queue of the indexer, for example because
-// Elasticsearch does not answer, so the indexer is closed to let it finish. Outside import mode it
-// returns nil, which closeAllComponents skips.
-func importSyncCloser(stopper syncStopper, indexer io.Closer, isInImportMode bool) io.Closer {
-	if !isInImportMode {
-		return nil
-	}
-
+// Elasticsearch does not answer, so the indexer is closed to let it finish. A block that consensus
+// is committing is not waited for.
+func syncCloser(stopper syncStopper, indexer io.Closer) io.Closer {
 	return closerFunc(func() error {
 		err := stopSyncing(stopper, maxTimeToStopSyncing)
 		if err == nil {
@@ -1390,7 +1386,7 @@ func parseEpochStartCheckpoint(value string, hashSize int) (*config.EpochStartCh
 	}, nil
 }
 
-// closeBackground closes the background goroutines. It returns an error if an import was still
+// closeBackground closes the background goroutines. It returns an error if the sync loop was still
 // working on a block afterwards.
 func closeBackground(log logger.Logger, closers []io.Closer) error {
 	var errStillSyncing error

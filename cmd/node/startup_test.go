@@ -366,14 +366,8 @@ func TestFinishImport_ASignalEndsTheWaitWithAnError(t *testing.T) {
 	})
 }
 
-func TestImportSyncCloser(t *testing.T) {
+func TestSyncCloser(t *testing.T) {
 	t.Parallel()
-
-	t.Run("outside import mode there is nothing to close", func(t *testing.T) {
-		t.Parallel()
-
-		require.Nil(t, importSyncCloser(syncStopperStub(waitForContext), closerFunc(nil), false))
-	})
 
 	t.Run("a loop that ends leaves the indexer open", func(t *testing.T) {
 		t.Parallel()
@@ -388,7 +382,7 @@ func TestImportSyncCloser(t *testing.T) {
 			t.Error("the indexer was closed")
 			return nil
 		})
-		require.NoError(t, importSyncCloser(stopper, indexer, true).Close())
+		require.NoError(t, syncCloser(stopper, indexer).Close())
 	})
 
 	t.Run("a loop that waits for the indexer ends once that is closed", func(t *testing.T) {
@@ -405,7 +399,7 @@ func TestImportSyncCloser(t *testing.T) {
 			closed = true
 			return nil
 		})
-		require.NoError(t, importSyncCloser(stopper, indexer, true).Close())
+		require.NoError(t, syncCloser(stopper, indexer).Close())
 	})
 
 	t.Run("a loop that does not end is reported", func(t *testing.T) {
@@ -413,7 +407,7 @@ func TestImportSyncCloser(t *testing.T) {
 
 		stopper := syncStopperStub(func(context.Context) error { return processSync.ErrSyncNotStopped })
 		indexer := closerFunc(func() error { return nil })
-		require.ErrorIs(t, importSyncCloser(stopper, indexer, true).Close(), processSync.ErrSyncNotStopped)
+		require.ErrorIs(t, syncCloser(stopper, indexer).Close(), processSync.ErrSyncNotStopped)
 	})
 }
 
