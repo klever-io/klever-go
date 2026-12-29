@@ -10,7 +10,7 @@ import (
 // the hot signature-collection path (JobDone / SetJobDone) from contending
 // against ConsensusGroup() reads called from every consensus check:
 //   - mutElected protects electedNodes
-//   - mutConsensusGroup protects consensusGroup
+//   - mutConsensusGroup protects consensusGroup and consensusGroupSlot
 //   - mut           protects validatorSlotStates
 //
 // SetConsensusGroup installs consensusGroup and validatorSlotStates in two
@@ -23,6 +23,7 @@ type slotConsensus struct {
 	electedNodes        map[string]struct{}
 	mutElected          sync.RWMutex
 	consensusGroup      []string
+	consensusGroupSlot  int64
 	mutConsensusGroup   sync.RWMutex
 	consensusGroupSize  int
 	selfPubKey          string
@@ -77,8 +78,20 @@ func (rcns *slotConsensus) ConsensusGroup() []string {
 	return cg
 }
 
-// SetConsensusGroup sets the consensus group ID's
-func (rcns *slotConsensus) SetConsensusGroup(consensusGroup []string) {
+// leaderForSlot returns the leader of the given slot, or false when the installed group belongs to another slot
+func (rcns *slotConsensus) leaderForSlot(slotIndex int64) (string, bool) {
+	rcns.mutConsensusGroup.RLock()
+	defer rcns.mutConsensusGroup.RUnlock()
+
+	if rcns.consensusGroupSlot != slotIndex || len(rcns.consensusGroup) == 0 {
+		return "", false
+	}
+
+	return rcns.consensusGroup[0], true
+}
+
+// SetConsensusGroup sets the consensus group ID's together with the slot the group was computed for
+func (rcns *slotConsensus) SetConsensusGroup(consensusGroup []string, slotIndex int64) {
 	// update elected nodes
 	rcns.mutElected.Lock()
 	rcns.electedNodes = make(map[string]struct{})
@@ -101,6 +114,7 @@ func (rcns *slotConsensus) SetConsensusGroup(consensusGroup []string) {
 	// without deadlock; never reverse.
 	rcns.mutConsensusGroup.Lock()
 	rcns.consensusGroup = consensusGroup
+	rcns.consensusGroupSlot = slotIndex
 	rcns.mutConsensusGroup.Unlock()
 
 	rcns.mut.Lock()

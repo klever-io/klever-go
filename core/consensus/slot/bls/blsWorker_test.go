@@ -33,7 +33,7 @@ func initConsensusState() *slot.ConsensusState {
 		consensusGroupSize,
 		eligibleList[indexLeader])
 
-	rcns.SetConsensusGroup(eligibleList)
+	rcns.SetConsensusGroup(eligibleList, 0)
 	rcns.ResetSlotState()
 
 	pBFTThreshold := consensusGroupSize*2/3 + 1

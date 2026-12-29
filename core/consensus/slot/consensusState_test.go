@@ -27,7 +27,7 @@ func internalInitConsensusState() *slot.ConsensusState {
 		3,
 		"2")
 
-	rcns.SetConsensusGroup(eligibleList)
+	rcns.SetConsensusGroup(eligibleList, 0)
 	rcns.ResetSlotState()
 
 	rthr := slot.NewSlotThreshold()
@@ -74,7 +74,7 @@ func TestConsensusState_IsNodeLeaderInCurrentSlotShouldReturnFalseWhenGetLeaderE
 
 	cns := internalInitConsensusState()
 
-	cns.SetConsensusGroup(nil)
+	cns.SetConsensusGroup(nil, 0)
 	assert.Equal(t, false, cns.IsNodeLeaderInCurrentSlot("1"))
 }
 
@@ -115,7 +115,7 @@ func TestConsensusState_GetLeaderShoudErrNilConsensusGroup(t *testing.T) {
 
 	cns := internalInitConsensusState()
 
-	cns.SetConsensusGroup(nil)
+	cns.SetConsensusGroup(nil, 0)
 
 	_, err := cns.GetLeader()
 	assert.Equal(t, slot.ErrNilConsensusGroup, err)
@@ -126,7 +126,7 @@ func TestConsensusState_GetLeaderShouldErrEmptyConsensusGroup(t *testing.T) {
 
 	cns := internalInitConsensusState()
 
-	cns.SetConsensusGroup(make([]string, 0))
+	cns.SetConsensusGroup(make([]string, 0), 0)
 
 	_, err := cns.GetLeader()
 	assert.Equal(t, slot.ErrEmptyConsensusGroup, err)

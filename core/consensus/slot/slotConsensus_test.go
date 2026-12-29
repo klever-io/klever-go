@@ -21,7 +21,7 @@ func initSlotConsensus() *slot.SlotConsensus {
 		len(eligibleNodes),
 		"2")
 
-	rcns.SetConsensusGroup(pubKeys)
+	rcns.SetConsensusGroup(pubKeys, 0)
 
 	rcns.ResetSlotState()
 
@@ -50,7 +50,7 @@ func TestSlotConsensus_ConsensusGroupIndexFound(t *testing.T) {
 	}
 
 	rcns := slot.NewSlotConsensus(eligibleNodes, 3, "key3")
-	rcns.SetConsensusGroup(pubKeys)
+	rcns.SetConsensusGroup(pubKeys, 0)
 	index, err := rcns.ConsensusGroupIndex("key3")
 
 	assert.Equal(t, 2, index)
@@ -68,7 +68,7 @@ func TestSlotConsensus_ConsensusGroupIndexNotFound(t *testing.T) {
 	}
 
 	rcns := slot.NewSlotConsensus(eligibleNodes, 3, "key4")
-	rcns.SetConsensusGroup(pubKeys)
+	rcns.SetConsensusGroup(pubKeys, 0)
 	index, err := rcns.ConsensusGroupIndex("key4")
 
 	assert.Zero(t, index)
@@ -86,7 +86,7 @@ func TestSlotConsensus_IndexSelfConsensusGroupInConsesus(t *testing.T) {
 	}
 
 	rcns := slot.NewSlotConsensus(eligibleNodes, 3, "key2")
-	rcns.SetConsensusGroup(pubKeys)
+	rcns.SetConsensusGroup(pubKeys, 0)
 	index, err := rcns.SelfConsensusGroupIndex()
 
 	assert.Equal(t, 1, index)
@@ -104,7 +104,7 @@ func TestSlotConsensus_IndexSelfConsensusGroupNotFound(t *testing.T) {
 	}
 
 	rcns := slot.NewSlotConsensus(eligibleNodes, 3, "key4")
-	rcns.SetConsensusGroup(pubKeys)
+	rcns.SetConsensusGroup(pubKeys, 0)
 	index, err := rcns.SelfConsensusGroupIndex()
 
 	assert.Zero(t, index)
@@ -116,7 +116,7 @@ func TestSlotConsensus_SetConsensusGroupShouldChangeTheConsensusGroup(t *testing
 
 	rcns := *initSlotConsensus()
 
-	rcns.SetConsensusGroup([]string{"4", "5", "6"})
+	rcns.SetConsensusGroup([]string{"4", "5", "6"}, 0)
 
 	assert.Equal(t, "4", rcns.ConsensusGroup()[0])
 	assert.Equal(t, "5", rcns.ConsensusGroup()[1])
@@ -148,7 +148,7 @@ func TestSlotConsensus_GetJobDoneShouldReturnsFalseWhenValidatorIsNotInTheConsen
 	rcns := *initSlotConsensus()
 
 	_ = rcns.SetJobDone("3", bls.SrBlock, true)
-	rcns.SetConsensusGroup([]string{"1", "2"})
+	rcns.SetConsensusGroup([]string{"1", "2"}, 0)
 	isJobDone, _ := rcns.JobDone("3", bls.SrBlock)
 	assert.False(t, isJobDone)
 }

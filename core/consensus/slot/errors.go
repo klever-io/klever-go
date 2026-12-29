@@ -172,3 +172,9 @@ var ErrOriginatorMismatch = errors.New("consensus message originator mismatch")
 
 // ErrNilSubslot is raised when a valid subslot is expected but nil used
 var ErrNilSubslot = errors.New("subslot is nil")
+
+// ErrNodeIsNotLeader signals that a leader-only message was sent by a node which is not the slot's leader
+var ErrNodeIsNotLeader = errors.New("node is not the leader of the slot")
+
+// ErrHeaderSlotMismatch signals that the header slot differs from the slot of the message carrying it
+var ErrHeaderSlotMismatch = errors.New("header slot does not match the consensus message slot")
