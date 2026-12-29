@@ -228,7 +228,7 @@ func (sr *subslotStartSlot) generateNextConsensusGroup(slotIndex int64) error {
 		log.Trace(tools.GetTrimmedPk(hex.EncodeToString([]byte(nextConsensusGroup[i]))), "index", i)
 	}
 
-	sr.SetConsensusGroup(nextConsensusGroup)
+	sr.SetConsensusGroup(nextConsensusGroup, currentSlotIndex)
 
 	return nil
 }

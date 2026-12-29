@@ -358,6 +358,7 @@ func (n *Node) StartConsensus() error {
 		SignatureSize:            n.validatorSignatureSize,
 		PublicKeySize:            n.publicKeySize,
 		NodeRedundancyHandler:    n.nodeRedundancyHandler,
+		PeerHonestyHandler:       n.peerHonestyHandler,
 		ConsensusMonitorList:     n.consensusMonitorList,
 
 		NetworkDegradedThreshold:     n.networkDegradedThreshold,

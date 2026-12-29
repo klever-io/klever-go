@@ -164,9 +164,32 @@ func (cmv *consensusMessageValidator) checkConsensusMessageValidity(cnsMsg *cons
 			ErrOriginatorMismatch, p2p.PeerIDToShortString(originator), p2p.PeerIDToShortString(cnsMsgOriginator))
 	}
 
+	// counted before the leader check, so that a non-leader's repeats also reach the limit
 	cmv.addMessageTypeToPublicKey(cnsMsg.PubKey, cnsMsg.SlotIndex, msgType)
 
-	return nil
+	return cmv.checkSenderIsLeader(cnsMsg)
+}
+
+// checkSenderIsLeader rejects header and final-info messages not sent by the slot's leader. While the group of
+// the message's slot is not installed yet the leader is unknown, so the check is left to the subslot handlers.
+// A node whose current block is stale may compute another leader; it then rejects, and does not relay, the real one.
+func (cmv *consensusMessageValidator) checkSenderIsLeader(cnsMsg *consensus.Message) error {
+	msgType := consensus.MessageType(cnsMsg.MsgType)
+	isLeaderOnlyMessage := cmv.consensusService.IsMessageWithBlockHeader(msgType) ||
+		cmv.consensusService.IsMessageWithFinalInfo(msgType)
+	if !isLeaderOnlyMessage {
+		return nil
+	}
+
+	leader, isKnown := cmv.consensusState.leaderForSlot(cnsMsg.SlotIndex)
+	if !isKnown || leader == string(cnsMsg.PubKey) {
+		return nil
+	}
+
+	return fmt.Errorf("%w : received message type %s from consensus topic has the public key: %s",
+		ErrNodeIsNotLeader,
+		cmv.consensusService.GetStringValue(msgType),
+		logger.DisplayByteSlice(cnsMsg.PubKey))
 }
 
 // checkRedundancyResetAuthenticity checks that a message was really sent by its key's owner, without the

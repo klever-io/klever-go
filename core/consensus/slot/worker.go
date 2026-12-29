@@ -34,6 +34,8 @@ var _ closing.Closer = (*Worker)(nil)
 // sleepTime defines the time in milliseconds between each iteration made in checkChannels method
 const sleepTime = 5 * time.Millisecond
 
+const logKeyHeaderHash = "header hash"
+
 // Worker defines the data needed by spos to communicate between nodes which are in the validators group
 type Worker struct {
 	consensusService        ConsensusService
@@ -77,6 +79,7 @@ type Worker struct {
 	cancelFunc                func()
 	consensusMessageValidator *consensusMessageValidator
 	nodeRedundancyHandler     consensus.NodeRedundancyHandler
+	peerHonestyHandler        consensus.PeerHonestyHandler
 
 	consensusMonitorList         []string
 	lastNetworkDegradedAlertSlot int64
@@ -108,6 +111,7 @@ type WorkerArgs struct {
 	SignatureSize            int
 	PublicKeySize            int
 	NodeRedundancyHandler    consensus.NodeRedundancyHandler
+	PeerHonestyHandler       consensus.PeerHonestyHandler
 	ConsensusMonitorList     []string
 
 	NetworkDegradedThreshold     uint32
@@ -157,6 +161,7 @@ func NewWorker(args *WorkerArgs) (*Worker, error) {
 		txPool:                   args.TXPool,
 		onRequestTransactionTo:   args.OnRequestTransactionTo,
 		nodeRedundancyHandler:    args.NodeRedundancyHandler,
+		peerHonestyHandler:       args.PeerHonestyHandler,
 		consensusMonitorList:     args.ConsensusMonitorList,
 
 		networkDegradedThreshold:     args.NetworkDegradedThreshold,
@@ -219,6 +224,11 @@ func checkNewWorkerParams(args *WorkerArgs) error {
 	if check.IfNil(args.Hasher) {
 		return ErrNilHasher
 	}
+
+	return checkNewWorkerNetworkParams(args)
+}
+
+func checkNewWorkerNetworkParams(args *WorkerArgs) error {
 	if check.IfNil(args.SlotManager) {
 		return ErrNilSlotManager
 	}
@@ -251,6 +261,9 @@ func checkNewWorkerParams(args *WorkerArgs) error {
 	}
 	if check.IfNil(args.NodeRedundancyHandler) {
 		return ErrNilNodeRedundancyHandler
+	}
+	if check.IfNil(args.PeerHonestyHandler) {
+		return ErrNilPeerHonestyHandler
 	}
 
 	return nil
@@ -373,13 +386,14 @@ func (wrk *Worker) ProcessReceivedMessage(message p2p.MessageP2P, fromConnectedP
 	log.Trace("received message from consensus topic",
 		"msg type", wrk.consensusService.GetStringValue(msgType),
 		"from", cnsMsg.PubKey,
-		"header hash", cnsMsg.BlockHeaderHash,
+		logKeyHeaderHash, cnsMsg.BlockHeaderHash,
 		"slot", cnsMsg.SlotIndex,
 		"size", len(message.Data()),
 	)
 
 	err = wrk.consensusMessageValidator.checkConsensusMessageValidity(cnsMsg, message.Peer())
 	if err != nil {
+		wrk.handleNonLeaderRejection(cnsMsg, err)
 		return err
 	}
 
@@ -388,24 +402,9 @@ func (wrk *Worker) ProcessReceivedMessage(message p2p.MessageP2P, fromConnectedP
 	wrk.consensusState.RUnlockSlotState()
 
 	if cnsMsg.SlotIndex > currentSlotIndex {
-		// Future-slot messages carrying a block header are cached and dispatched once the slot
-		// starts. That optimized path skips doJobOnMessageWithHeader, so enforce the same pure
-		// header-validation invariant here before caching. Otherwise a next-slot leader could send
-		// a header one slot early with malformed integrity fields or an invalid rand seed and have
-		// honest validators process/sign it from the cache without ever validating it.
-		if wrk.consensusService.IsMessageWithBlockHeader(msgType) {
-			if _, err = wrk.validateMessageWithHeader(cnsMsg); err != nil {
-				return err
-			}
-		}
-
-		log.Trace("storing consensus message due to slot mismatch",
-			"wrk.consensusState.SlotIndex", currentSlotIndex,
-			"cnsDta.SlotIndex", cnsMsg.SlotIndex,
-		)
-		wrk.storeMessage(cnsMsg)
-
-		return nil
+		// assigned to err, not only returned, because the deferred blacklist check reads it
+		err = wrk.cacheFutureSlotMessage(cnsMsg, currentSlotIndex)
+		return err
 	}
 
 	wrk.updateNetworkShardingVals(message, cnsMsg)
@@ -432,6 +431,71 @@ func (wrk *Worker) ProcessReceivedMessage(message p2p.MessageP2P, fromConnectedP
 	go wrk.executeReceivedMessages(cnsMsg)
 
 	return nil
+}
+
+// cacheFutureSlotMessage stores a message which arrived before its slot started.
+// Future-slot messages carrying a block header are cached and dispatched once the slot
+// starts. That optimized path skips doJobOnMessageWithHeader, so enforce the same pure
+// header-validation invariant here before caching. Otherwise a next-slot leader could send
+// a header one slot early with malformed integrity fields or an invalid rand seed and have
+// honest validators process/sign it from the cache without ever validating it.
+func (wrk *Worker) cacheFutureSlotMessage(cnsMsg *consensus.Message, currentSlotIndex int64) error {
+	if wrk.consensusService.IsMessageWithBlockHeader(consensus.MessageType(cnsMsg.MsgType)) {
+		if _, err := wrk.validateMessageWithHeader(cnsMsg); err != nil {
+			return err
+		}
+	}
+
+	log.Trace("storing consensus message due to slot mismatch",
+		"wrk.consensusState.SlotIndex", currentSlotIndex,
+		"cnsDta.SlotIndex", cnsMsg.SlotIndex,
+	)
+	wrk.storeMessage(cnsMsg)
+
+	return nil
+}
+
+// handleNonLeaderRejection logs and penalizes a message refused with ErrNodeIsNotLeader; other errors are ignored.
+// The node's nonce tells a real non-leader from a leader refused because this node's current block is stale.
+func (wrk *Worker) handleNonLeaderRejection(cnsMsg *consensus.Message, err error) {
+	if !errors.Is(err, ErrNodeIsNotLeader) {
+		return
+	}
+
+	currentNonce := uint64(0)
+	currentHeader := wrk.blockChain.GetCurrentBlockHeader()
+	if !check.IfNil(currentHeader) {
+		currentNonce = currentHeader.GetNonce()
+	}
+	log.Debug("rejected leader-only consensus message from a non-leader",
+		"msg type", wrk.consensusService.GetStringValue(consensus.MessageType(cnsMsg.MsgType)),
+		"from", tools.GetTrimmedPk(hex.EncodeToString(cnsMsg.PubKey)),
+		logKeyHeaderHash, cnsMsg.BlockHeaderHash,
+		"slot", cnsMsg.SlotIndex,
+		"current nonce", currentNonce,
+	)
+
+	wrk.decreaseNonLeaderHonesty(cnsMsg)
+}
+
+// decreaseNonLeaderHonesty applies the subslot handlers' non-leader penalty, only when they could run: a standby
+// backup never penalizes, a header counts only before the slot's proposal is set and a final info only after it.
+func (wrk *Worker) decreaseNonLeaderHonesty(cnsMsg *consensus.Message) {
+	if wrk.checkSelfState(cnsMsg) != nil {
+		return
+	}
+
+	msgType := consensus.MessageType(cnsMsg.MsgType)
+	if !wrk.consensusService.CanProceed(wrk.consensusState, msgType) {
+		return
+	}
+
+	isHeader := wrk.consensusService.IsMessageWithBlockHeader(msgType)
+	if isHeader == wrk.consensusState.IsConsensusDataSet() {
+		return
+	}
+
+	wrk.peerHonestyHandler.ChangeScore(string(cnsMsg.PubKey), common.ConsensusTopic, LeaderPeerHonestyDecreaseFactor)
 }
 
 // resetRedundancyInactivityIfNeeded lets a backup see its main as alive. It runs before full validation so the
@@ -466,6 +530,8 @@ func (wrk *Worker) shouldBlacklistPeer(err error) bool {
 		errors.Is(err, ErrMessageForPastSlot) ||
 		errors.Is(err, ErrMessageForFutureSlot) ||
 		errors.Is(err, ErrNodeIsNotInConsensusGroup) ||
+		errors.Is(err, ErrNodeIsNotLeader) ||
+		errors.Is(err, ErrHeaderSlotMismatch) ||
 		errors.Is(err, crypto.ErrPIDMismatch) ||
 		errors.Is(err, crypto.ErrSignatureMismatch) ||
 		errors.Is(err, sharding.ErrEpochNodesConfigDoesNotExist) ||
@@ -479,9 +545,10 @@ func (wrk *Worker) shouldBlacklistPeer(err error) bool {
 // validateMessageWithHeader enforces the pure header-validation invariant that must hold for every
 // MtBlockHeader message regardless of whether it is processed on the current-slot path or replayed
 // from the future-slot cache: it decodes the header, recomputes and compares the header hash, runs
-// header-integrity validation and verifies the rand-seed signature. It deliberately performs no side
-// effects (metrics, fork-detector insertion, missing-tx requests) so it can be safely reused both
-// before caching a future-slot header and inside the current-slot processing path.
+// header-integrity validation, verifies the rand-seed signature and binds the header slot to the
+// message slot. It deliberately performs no side effects (metrics, fork-detector insertion,
+// missing-tx requests) so it can be safely reused both before caching a future-slot header and
+// inside the current-slot processing path.
 func (wrk *Worker) validateMessageWithHeader(cnsMsg *consensus.Message) (data.HeaderHandler, error) {
 	headerHash := cnsMsg.BlockHeaderHash
 
@@ -513,6 +580,12 @@ func (wrk *Worker) validateMessageWithHeader(cnsMsg *consensus.Message) (data.He
 			err)
 	}
 
+	// kept last: a wrong slot must not hide the blacklisting error of a malformed header
+	if header.GetSlot() != tools.SafeI64ToU64(cnsMsg.SlotIndex) {
+		return nil, fmt.Errorf("%w : header slot %d, message slot %d",
+			ErrHeaderSlotMismatch, header.GetSlot(), cnsMsg.SlotIndex)
+	}
+
 	return header, nil
 }
 
@@ -526,7 +599,7 @@ func (wrk *Worker) doJobOnMessageWithHeader(cnsMsg *consensus.Message) error {
 
 	log.Debug("received proposed block",
 		"from", tools.GetTrimmedPk(hex.EncodeToString(cnsMsg.PubKey)),
-		"header hash", cnsMsg.BlockHeaderHash,
+		logKeyHeaderHash, cnsMsg.BlockHeaderHash,
 		"epoch", header.GetEpoch(),
 		"slot", header.GetSlot(),
 		"nonce", header.GetNonce(),

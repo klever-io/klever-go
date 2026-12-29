@@ -52,6 +52,9 @@ func createDefaultWorkerArgs() *slot.WorkerArgs {
 				GetParentHashCalled: func() []byte {
 					return make([]byte, 0)
 				},
+				GetSlotCalled: func() uint64 {
+					return 0
+				},
 			}
 		},
 		RevertStateToSnapshotCalled: func(header data.HeaderHandler) {
@@ -106,6 +109,7 @@ func createDefaultWorkerArgs() *slot.WorkerArgs {
 		SignatureSize:         SignatureSize,
 		PublicKeySize:         PublicKeySize,
 		NodeRedundancyHandler: &mock.NodeRedundancyHandlerStub{},
+		PeerHonestyHandler:    &cMock.PeerHonestyHandlerStub{},
 	}
 
 	return workerArgs
@@ -156,6 +160,17 @@ func TestWorker_NewWorkerConsensusServiceNilShouldFail(t *testing.T) {
 
 	assert.Nil(t, wrk)
 	assert.Equal(t, slot.ErrNilConsensusService, err)
+}
+
+func TestWorker_NewWorkerPeerHonestyHandlerNilShouldFail(t *testing.T) {
+	t.Parallel()
+
+	workerArgs := createDefaultWorkerArgs()
+	workerArgs.PeerHonestyHandler = nil
+	wrk, err := slot.NewWorker(workerArgs)
+
+	assert.Nil(t, wrk)
+	assert.Equal(t, slot.ErrNilPeerHonestyHandler, err)
 }
 
 func TestWorker_NewWorkerBlockChainNilShouldFail(t *testing.T) {
@@ -601,6 +616,7 @@ func TestWorker_ProcessReceivedMessageRedundancyNodeOriginatorMismatchShouldNotR
 func TestWorker_ProcessReceivedMessageRedundancyNodeValidMessageFromMainShouldResetInactivity(t *testing.T) {
 	t.Parallel()
 	wrk := *initWorker()
+	wrk.ConsensusState().SetSelfPubKey(wrk.ConsensusState().ConsensusGroup()[0])
 	var gotSelfPubKey, gotMsgPubKey string
 	var gotPeerID core.PeerID
 	wrk.SetNodeRedundancyHandler(&mock.NodeRedundancyHandlerStub{
@@ -626,6 +642,7 @@ func TestWorker_ProcessReceivedMessageRedundancyNodeValidMessageFromMainShouldRe
 func TestWorker_ProcessReceivedMessageRedundancyNodeMainMessageOverTypeLimitShouldResetInactivity(t *testing.T) {
 	t.Parallel()
 	wrk := *initWorker()
+	wrk.ConsensusState().SetSelfPubKey(wrk.ConsensusState().ConsensusGroup()[0])
 	resets := countRedundancyResets(&wrk)
 	msg := selfKeyHeaderMessage(&wrk, chainID, currentPid, currentPid)
 
@@ -974,6 +991,7 @@ func TestWorker_ProcessReceivedMessageInvalidSignatureShouldErr(t *testing.T) {
 func TestWorker_ProcessReceivedMessageReceivedMessageIsFromSelfShouldRetNilAndNotProcess(t *testing.T) {
 	t.Parallel()
 	wrk := *initWorker()
+	wrk.ConsensusState().SetSelfPubKey(wrk.ConsensusState().ConsensusGroup()[0])
 	hdr := &block.Block{Header: &block.BlockHeader{ChainID: chainID}}
 	hdrHash, _ := tools.CalculateHash(mock.MarshalizerMock{}, cMock.HasherMock{}, hdr.GetBlockHeader())
 	hdrStr, _ := mock.MarshalizerMock{}.Marshal(hdr)
@@ -1151,6 +1169,7 @@ func TestWorker_ProcessReceivedMessageOkValsShouldWork(t *testing.T) {
 					GetBlockHeaderCalled: func() interface{} {
 						return hdr.Header
 					},
+					GetSlotCalled: hdr.Header.GetSlot,
 				}
 			},
 			RevertStateToSnapshotCalled: func(header data.HeaderHandler) {
@@ -1883,7 +1902,7 @@ func TestWorker_ProcessReceivedMessageOneSlotAheadValidHeaderShouldCache(t *test
 	t.Parallel()
 
 	wrk := *initWorker()
-	hdr := &block.Block{Header: &block.BlockHeader{ChainID: chainID}}
+	hdr := &block.Block{Header: &block.BlockHeader{ChainID: chainID, Slot: 1}}
 	hdrHash, _ := tools.CalculateHash(mock.MarshalizerMock{}, cMock.HasherMock{}, hdr.GetBlockHeader())
 	hdrStr, _ := mock.MarshalizerMock{}.Marshal(hdr)
 	wrk.NewBlockProcessor(hdr.GetBlockHeader())

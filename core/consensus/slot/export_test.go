@@ -40,6 +40,12 @@ func (wrk *Worker) NewBlockProcessor(obj interface{}) {
 				GetBlockHeaderCalled: func() interface{} {
 					return obj
 				},
+				GetSlotCalled: func() uint64 {
+					if header, ok := obj.(interface{ GetSlot() uint64 }); ok {
+						return header.GetSlot()
+					}
+					return 0
+				},
 			}
 		},
 	}
@@ -118,6 +124,14 @@ func (wrk *Worker) ReceivedMessages() map[consensus.MessageType][]*consensus.Mes
 	defer wrk.mutReceivedMessages.RUnlock()
 
 	return wrk.receivedMessages
+}
+
+// NumReceivedMessages counts under the lock, so it is safe while the worker is running
+func (wrk *Worker) NumReceivedMessages(messageType consensus.MessageType) int {
+	wrk.mutReceivedMessages.RLock()
+	defer wrk.mutReceivedMessages.RUnlock()
+
+	return len(wrk.receivedMessages[messageType])
 }
 
 func (wrk *Worker) SetReceivedMessages(messageType consensus.MessageType, cnsDta []*consensus.Message) {
