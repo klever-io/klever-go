@@ -840,6 +840,9 @@ func (mp *metaProcessor) CommitBlock(
 
 	if bootStorerErr := mp.bootStorerErr.Load(); bootStorerErr != nil {
 		err = *bootStorerErr
+		log.Error("commit block refused",
+			"nonce", headerHandler.GetNonce(),
+			"error", err.Error())
 		return err
 	}
 
