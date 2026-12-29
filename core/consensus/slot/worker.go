@@ -222,6 +222,11 @@ func checkNewWorkerParams(args *WorkerArgs) error {
 	if check.IfNil(args.Hasher) {
 		return ErrNilHasher
 	}
+
+	return checkNewWorkerNetworkParams(args)
+}
+
+func checkNewWorkerNetworkParams(args *WorkerArgs) error {
 	if check.IfNil(args.SlotManager) {
 		return ErrNilSlotManager
 	}
@@ -386,9 +391,7 @@ func (wrk *Worker) ProcessReceivedMessage(message p2p.MessageP2P, fromConnectedP
 
 	err = wrk.consensusMessageValidator.checkConsensusMessageValidity(cnsMsg, message.Peer())
 	if err != nil {
-		if errors.Is(err, ErrNodeIsNotLeader) {
-			wrk.decreaseNonLeaderHonesty(cnsMsg)
-		}
+		wrk.handleNonLeaderRejection(cnsMsg, err)
 		return err
 	}
 
@@ -397,24 +400,9 @@ func (wrk *Worker) ProcessReceivedMessage(message p2p.MessageP2P, fromConnectedP
 	wrk.consensusState.RUnlockSlotState()
 
 	if cnsMsg.SlotIndex > currentSlotIndex {
-		// Future-slot messages carrying a block header are cached and dispatched once the slot
-		// starts. That optimized path skips doJobOnMessageWithHeader, so enforce the same pure
-		// header-validation invariant here before caching. Otherwise a next-slot leader could send
-		// a header one slot early with malformed integrity fields or an invalid rand seed and have
-		// honest validators process/sign it from the cache without ever validating it.
-		if wrk.consensusService.IsMessageWithBlockHeader(msgType) {
-			if _, err = wrk.validateMessageWithHeader(cnsMsg); err != nil {
-				return err
-			}
-		}
-
-		log.Trace("storing consensus message due to slot mismatch",
-			"wrk.consensusState.SlotIndex", currentSlotIndex,
-			"cnsDta.SlotIndex", cnsMsg.SlotIndex,
-		)
-		wrk.storeMessage(cnsMsg)
-
-		return nil
+		// assigned to err, not only returned, because the deferred blacklist check reads it
+		err = wrk.cacheFutureSlotMessage(cnsMsg, currentSlotIndex)
+		return err
 	}
 
 	wrk.updateNetworkShardingVals(message, cnsMsg)
@@ -441,6 +429,51 @@ func (wrk *Worker) ProcessReceivedMessage(message p2p.MessageP2P, fromConnectedP
 	go wrk.executeReceivedMessages(cnsMsg)
 
 	return nil
+}
+
+// cacheFutureSlotMessage stores a message which arrived before its slot started.
+// Future-slot messages carrying a block header are cached and dispatched once the slot
+// starts. That optimized path skips doJobOnMessageWithHeader, so enforce the same pure
+// header-validation invariant here before caching. Otherwise a next-slot leader could send
+// a header one slot early with malformed integrity fields or an invalid rand seed and have
+// honest validators process/sign it from the cache without ever validating it.
+func (wrk *Worker) cacheFutureSlotMessage(cnsMsg *consensus.Message, currentSlotIndex int64) error {
+	if wrk.consensusService.IsMessageWithBlockHeader(consensus.MessageType(cnsMsg.MsgType)) {
+		if _, err := wrk.validateMessageWithHeader(cnsMsg); err != nil {
+			return err
+		}
+	}
+
+	log.Trace("storing consensus message due to slot mismatch",
+		"wrk.consensusState.SlotIndex", currentSlotIndex,
+		"cnsDta.SlotIndex", cnsMsg.SlotIndex,
+	)
+	wrk.storeMessage(cnsMsg)
+
+	return nil
+}
+
+// handleNonLeaderRejection logs and penalizes a message refused with ErrNodeIsNotLeader; other errors are ignored.
+// The node's nonce tells a real non-leader from a leader refused because this node's current block is stale.
+func (wrk *Worker) handleNonLeaderRejection(cnsMsg *consensus.Message, err error) {
+	if !errors.Is(err, ErrNodeIsNotLeader) {
+		return
+	}
+
+	currentNonce := uint64(0)
+	currentHeader := wrk.blockChain.GetCurrentBlockHeader()
+	if !check.IfNil(currentHeader) {
+		currentNonce = currentHeader.GetNonce()
+	}
+	log.Debug("rejected leader-only consensus message from a non-leader",
+		"msg type", wrk.consensusService.GetStringValue(consensus.MessageType(cnsMsg.MsgType)),
+		"from", tools.GetTrimmedPk(hex.EncodeToString(cnsMsg.PubKey)),
+		"header hash", cnsMsg.BlockHeaderHash,
+		"slot", cnsMsg.SlotIndex,
+		"current nonce", currentNonce,
+	)
+
+	wrk.decreaseNonLeaderHonesty(cnsMsg)
 }
 
 // decreaseNonLeaderHonesty applies the subslot handlers' non-leader penalty, only when they could run: a standby
