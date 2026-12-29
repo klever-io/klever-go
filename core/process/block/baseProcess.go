@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	logger "github.com/klever-io/klever-go-logger"
@@ -23,6 +24,7 @@ import (
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/kapps"
 	"github.com/klever-io/klever-go/sharding"
+	"github.com/klever-io/klever-go/storage"
 	"github.com/klever-io/klever-go/tools"
 	"github.com/klever-io/klever-go/tools/check"
 	"github.com/klever-io/klever-go/tools/display"
@@ -51,6 +53,7 @@ type baseProcessor struct {
 	epochStartTrigger            process.EpochStartTriggerHandler
 	slotManager                  consensus.SlotManager
 	bootStorer                   process.BootStorer
+	bootStorerErr                atomic.Pointer[error]
 	requestHandler               process.RequestHandler
 	dataPool                     retriever.PoolsHolder
 	blockChain                   data.ChainHandler
@@ -600,8 +603,10 @@ func (bp *baseProcessor) prepareDataForBootStorer(args *bootStorerDataArgs) {
 
 	err := bp.bootStorer.Put(tools.SafeU64ToI64(args.slot), bootData)
 	if err != nil {
-		log.Warn("cannot save boot data in storage",
+		log.Error("cannot save boot data in storage, refusing further commits",
 			"error", err.Error())
+		err = fmt.Errorf("boot data was not saved: %w: %w", storage.ErrWriteRefused, err)
+		bp.bootStorerErr.Store(&err)
 	}
 
 	elapsedTime := time.Since(startTime)
@@ -646,25 +651,29 @@ func (bp *baseProcessor) saveBody(blck *block.Block) {
 	}
 }
 
-func (bp *baseProcessor) saveHeader(header data.HeaderHandler, headerHash []byte, marshalizedHeader []byte) {
+func (bp *baseProcessor) saveHeader(header data.HeaderHandler, headerHash []byte, marshalizedHeader []byte) error {
 	startTime := time.Now()
 
 	nonceToByteSlice := bp.uint64Converter.ToByteSlice(header.GetNonce())
 
-	errNotCritical := bp.store.Put(retriever.HdrNonceHashDataUnit, nonceToByteSlice, headerHash)
-	if errNotCritical != nil {
-		log.Warn("saveHeader.Put -> HdrNonceHashDataUnit", "error", errNotCritical.Error())
+	err := bp.store.Put(retriever.BlockUnit, headerHash, marshalizedHeader)
+	if err != nil {
+		log.Error("saveHeader.Put -> BlockUnit", "error", err.Error())
+		return err
 	}
 
-	errNotCritical = bp.store.Put(retriever.BlockUnit, headerHash, marshalizedHeader)
-	if errNotCritical != nil {
-		log.Warn("saveHeader.Put -> BlockUnit", "error", errNotCritical.Error())
+	err = bp.store.Put(retriever.HdrNonceHashDataUnit, nonceToByteSlice, headerHash)
+	if err != nil {
+		log.Error("saveHeader.Put -> HdrNonceHashDataUnit", "error", err.Error())
+		return err
 	}
 
 	elapsedTime := time.Since(startTime)
 	if elapsedTime >= core.PutInStorerMaxTime {
 		log.Warn("saveHeader", "elapsed time", elapsedTime)
 	}
+
+	return nil
 }
 
 func (bp *baseProcessor) updateStateStorage(

@@ -2227,70 +2227,140 @@ func TestMetaProcessor_CommitBlockWithNilHeaderShouldErr(t *testing.T) {
 func TestMetaProcessor_CommitBlockStorageFailsForHeaderShouldErr(t *testing.T) {
 	t.Parallel()
 
-	wasCalled := false
-	errPersister := errors.New("failure")
-	marshalizer := &mock.MarshalizerMock{}
+	for _, unit := range []retriever.UnitType{retriever.HdrNonceHashDataUnit, retriever.BlockUnit} {
+		t.Run(unit.String(), func(t *testing.T) {
+			t.Parallel()
+
+			errPersister := errors.New("failure")
+			stateCommits := 0
+			var recreatedRoots [][]byte
+			accounts := &mock.AccountsStub{
+				CommitCalled: func() ([]byte, error) {
+					stateCommits++
+					return nil, nil
+				},
+				RecreateTrieCalled: func(rootHash []byte) error {
+					recreatedRoots = append(recreatedRoots, rootHash)
+					return nil
+				},
+			}
+			headersAdded := 0
+
+			store := initStore()
+			store.AddStorer(unit, &mock.StorerStub{
+				PutCalled: func(_, _ []byte) error {
+					return errPersister
+				},
+			})
+			arguments := createMockMetaArguments()
+			arguments.AccountsDB[state.UserAccountsState] = accounts
+			arguments.AccountsDB[state.PeerAccountsState] = accounts
+			arguments.Store = store
+			arguments.ForkDetector = &mock.ForkDetectorMock{
+				AddHeaderCalled: func(_ data.HeaderHandler, _ []byte, _ process.BlockHeaderState, _ []data.HeaderHandler, _ [][]byte) error {
+					headersAdded++
+					return nil
+				},
+				GetHighestFinalBlockNonceCalled: func() uint64 {
+					return 0
+				},
+			}
+
+			headRoot := []byte("headRoot")
+			blkc := blockchain.NewBlockChain()
+			require.NoError(t, blkc.SetGenesisHeader(&block.Block{
+				Header: &block.BlockHeader{Nonce: 0, TrieRoot: headRoot},
+			}))
+			arguments.BlockChain = blkc
+			mp, err := blproc.NewMetaProcessor(arguments)
+			require.NoError(t, err)
+
+			require.ErrorIs(t, mp.CommitBlock(createMetaBlockHeader()), errPersister)
+			assert.Nil(t, blkc.GetCurrentBlockHeader())
+			assert.Zero(t, stateCommits)
+			assert.Zero(t, headersAdded)
+			assert.Contains(t, recreatedRoots, headRoot)
+
+			nonceKey := arguments.Uint64Converter.ToByteSlice(createMetaBlockHeader().GetNonce())
+			if unit == retriever.BlockUnit {
+				assert.Error(t, store.Has(retriever.HdrNonceHashDataUnit, nonceKey))
+			}
+		})
+	}
+}
+
+func TestMetaProcessor_CommitBlockIsRefusedAfterBootDataWasNotSaved(t *testing.T) {
+	t.Parallel()
+
+	head := &block.Block{Header: &block.BlockHeader{Nonce: 0, TrieRoot: []byte("headRoot")}}
+	blkc := blockchain.NewBlockChain()
+	require.NoError(t, blkc.SetGenesisHeader(head))
+
+	stateCommits, stateReverts := 0, 0
 	accounts := &mock.AccountsStub{
-		CommitCalled: func() (i []byte, e error) {
+		CommitCalled: func() ([]byte, error) {
+			stateCommits++
 			return nil, nil
 		},
-	}
-	hdr := createMetaBlockHeader()
-	wg := sync.WaitGroup{}
-	wg.Add(1)
-	hdrUnit := &mock.StorerStub{
-		PutCalled: func(key, data []byte) error {
-			wasCalled = true
-			wg.Done()
-			return errPersister
-		},
-		GetCalled: func(key []byte) (i []byte, e error) {
-			hdrBuff, _ := marshalizer.Marshal(&block.Block{})
-			return hdrBuff, nil
+		RevertToSnapshotCalled: func(_ int) error {
+			stateReverts++
+			return nil
 		},
 	}
 
-	store := initStore()
-	store.AddStorer(retriever.BlockUnit, hdrUnit)
+	errBootStorer := errors.New("boot storer failure")
+	bootPuts := 0
 	arguments := createMockMetaArguments()
-	arguments.Marshalizer = &mock.MarshalizerStub{
-		MarshalCalled: func(obj interface{}) (i []byte, e error) {
-			hdrBuff, _ := marshalizer.Marshal(hdr)
-			return hdrBuff, nil
-		},
-		UnmarshalCalled: func(obj interface{}, buff []byte) error {
-			return nil
-		},
+	arguments.AccountsDB = map[state.AccountsDbIdentifier]state.AccountsAdapter{
+		state.UserAccountsState: accounts,
+		state.PeerAccountsState: arguments.AccountsDB[state.PeerAccountsState],
+		state.KAppAccountsState: arguments.AccountsDB[state.KAppAccountsState],
 	}
-	arguments.Hasher = &mock.HasherStub{
-		ComputeCalled: func(s string) []byte {
-			return nil
-		},
-	}
-	arguments.AccountsDB[state.UserAccountsState] = accounts
-	arguments.AccountsDB[state.PeerAccountsState] = accounts
+	arguments.BlockChain = blkc
+	arguments.Hasher = &sha256.Sha256{}
+	store := initStore()
 	arguments.Store = store
 	arguments.ForkDetector = &mock.ForkDetectorMock{
-		AddHeaderCalled: func(header data.HeaderHandler, hash []byte, state process.BlockHeaderState, selfNotarizedHeaders []data.HeaderHandler, selfNotarizedHeadersHashes [][]byte) error {
+		AddHeaderCalled: func(_ data.HeaderHandler, _ []byte, _ process.BlockHeaderState, _ []data.HeaderHandler, _ [][]byte) error {
 			return nil
 		},
 		GetHighestFinalBlockNonceCalled: func() uint64 {
 			return 0
 		},
 	}
-
-	blkc := blockchain.NewBlockChain()
-	_ = blkc.SetGenesisHeader(&block.Block{
-		Header: &block.BlockHeader{Nonce: 0},
-	})
-	arguments.BlockChain = blkc
+	arguments.BootStorer = &mock.BoostrapStorerMock{
+		PutCalled: func(_ int64, _ *bootstrapStorage.BootstrapData) error {
+			bootPuts++
+			return errBootStorer
+		},
+	}
 	mp, err := blproc.NewMetaProcessor(arguments)
 	require.NoError(t, err)
+	controller, err := kapps.NewProposalController(arguments.ForkController)
+	require.NoError(t, err)
+	require.NoError(t, mp.SetProposalController(controller))
 
-	err = mp.CommitBlock(hdr)
-	wg.Wait()
-	assert.True(t, wasCalled)
-	assert.Nil(t, err)
+	first := createMetaBlockHeader()
+	first.Header.ParentHash = blkc.GetGenesisHeaderHash()
+	require.NoError(t, mp.CommitBlock(first))
+	require.Equal(t, uint64(1), blkc.GetCurrentBlockHeader().GetNonce())
+	require.Equal(t, 1, stateCommits)
+	require.Equal(t, 1, bootPuts)
+
+	second := createMetaBlockHeader()
+	second.Header.Nonce = 2
+	second.Header.Slot = 2
+	second.Header.ParentHash = blkc.GetCurrentBlockHeaderHash()
+	for i := 1; i <= 2; i++ {
+		commitErr := mp.CommitBlock(second)
+		require.ErrorIs(t, commitErr, errBootStorer)
+		require.ErrorIs(t, commitErr, storage.ErrWriteRefused)
+		assert.Equal(t, uint64(1), blkc.GetCurrentBlockHeader().GetNonce())
+		assert.Equal(t, 1, stateCommits)
+		assert.Equal(t, i, stateReverts)
+		assert.Equal(t, 1, bootPuts)
+		assert.Error(t, store.Has(retriever.HdrNonceHashDataUnit, arguments.Uint64Converter.ToByteSlice(2)))
+	}
 }
 
 func TestMetaProcessor_CommitBlockOkValsShouldWork(t *testing.T) {
@@ -4264,6 +4334,7 @@ type epochStartRevertNode struct {
 	requestHandler *epochAwareRequestHandler
 	hookHeader     data.HeaderHandler
 	peerHeader     data.HeaderHandler
+	store          *retriever.ChainStorer
 }
 
 // the smart contract fork activates at epoch 1, so the epoch start block merges its defaults
@@ -4305,6 +4376,8 @@ func newEpochStartRevertNode(t *testing.T, head *block.Block, headHash []byte, s
 	arguments.ValidatorStatisticsProcessor = &mock.ValidatorStatisticsProcessorStub{
 		RevertPeerStateCalled: func(hdr data.HeaderHandler) error { node.peerHeader = hdr; return nil },
 	}
+	node.store = initStore()
+	arguments.Store = node.store
 	node.trigger = newEpochStartTriggerForProcessBlock(t, arguments.ForkController, arguments.Hasher, head.GetEpoch(), 0, slotsPerEpoch)
 	arguments.EpochStartTrigger = node.trigger
 
@@ -4505,6 +4578,33 @@ func TestMetaProcessor_RevertStateToSnapshotUndoesAnUncommittedEpochStart(t *tes
 		require.NoError(t, validator.mp.CommitBlock(hdr))
 		assertSettledEpochStart(t, validator)
 	})
+
+	for _, unit := range []retriever.UnitType{retriever.HdrNonceHashDataUnit, retriever.BlockUnit} {
+		t.Run("a refused header write restores the committed epoch: "+unit.String(), func(t *testing.T) {
+			t.Parallel()
+
+			_, hdr := proposeEpochStart(t)
+			validator := newRollbackNode(t, slotsPerEpoch)
+			storer := validator.store.GetStorer(unit)
+			validator.store.AddStorer(unit, &mock.StorerStub{
+				PutCalled: func(_, _ []byte) error { return assert.AnError },
+			})
+
+			for i := 0; i < 2; i++ {
+				require.NoError(t, validator.mp.ProcessBlock(hdr, haveTime))
+				requireAdvanced(t, validator)
+				require.ErrorIs(t, validator.mp.CommitBlock(hdr), assert.AnError)
+				assertCommittedEpochState(t, validator)
+				assert.Same(t, validator.head, validator.peerHeader)
+			}
+
+			validator.store.AddStorer(unit, storer)
+			require.NoError(t, validator.mp.ProcessBlock(hdr, haveTime))
+			requireAdvanced(t, validator)
+			require.NoError(t, validator.mp.CommitBlock(hdr))
+			assertSettledEpochStart(t, validator)
+		})
+	}
 
 	// RevertStateToBlock returns before its own KApp recreate, Peer revert and reload: the
 	// failed-commit path must still put the KApp and Peer tries and the live parameters back on the head

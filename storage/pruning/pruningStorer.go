@@ -87,12 +87,9 @@ func (pd *persisterData) close() error {
 	}
 
 	err := pd.getPersister().Close()
-	if err != nil {
-		return err
-	}
 	pd.setIsClosed(true)
 
-	return nil
+	return err
 }
 
 // openPersister opens the database at path. A persister that fails to initialize is closed, so
@@ -348,7 +345,8 @@ func (ps *PruningStorer) doPutInPersister(key, data []byte, persister storage.Pe
 	return nil
 }
 
-// PutInEpoch adds data to specified epoch
+// PutInEpoch adds data to specified epoch. A closed epoch is opened for this write alone and closed
+// again, which writes the data to disk: a close error is returned only if that write failed
 func (ps *PruningStorer) PutInEpoch(key, data []byte, epoch uint32) error {
 	ps.cacher.Put(key, data, len(data))
 
@@ -371,21 +369,27 @@ func (ps *PruningStorer) PutInEpoch(key, data []byte, epoch uint32) error {
 	if err != nil {
 		return err
 	}
-	defer closePersister()
 
-	return ps.doPutInPersister(key, data, persister)
+	err = ps.doPutInPersister(key, data, persister)
+	errClose := closePersister()
+	if errClose != nil {
+		ps.cacher.Remove(key)
+		return errors.Join(err, errClose)
+	}
+
+	return err
 }
 
 // createAndInitPersisterIfClosed returns the persister of the epoch and the function that ends its
 // use. A closed epoch is opened for this use alone and closed by that function; until then no other
 // caller can open or reopen it, since a database cannot be opened twice.
-func (ps *PruningStorer) createAndInitPersisterIfClosed(pd *persisterData) (storage.Persister, func(), error) {
+func (ps *PruningStorer) createAndInitPersisterIfClosed(pd *persisterData) (storage.Persister, func() error, error) {
 	pd.mutOpen.Lock()
 	if !pd.getIsClosed() {
 		persister := pd.getPersister()
 		pd.mutOpen.Unlock()
 
-		noopClose := func() {}
+		noopClose := func() error { return nil }
 		return persister, noopClose, nil
 	}
 
@@ -396,12 +400,17 @@ func (ps *PruningStorer) createAndInitPersisterIfClosed(pd *persisterData) (stor
 		return nil, nil, err
 	}
 
-	closeFunc := func() {
+	closeFunc := func() error {
 		errClose := persister.Close()
 		if errClose != nil {
 			log.Warn("createAndInitPersisterIfClosed(): persister.Close()", "epoch", pd.epoch, "error", errClose.Error())
 		}
 		pd.mutOpen.Unlock()
+
+		if errors.Is(errClose, storage.ErrBatchNotWritten) {
+			return errClose
+		}
+		return nil
 	}
 
 	return persister, closeFunc, nil
@@ -504,7 +513,7 @@ func (ps *PruningStorer) GetFromEpoch(key []byte, epoch uint32) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
-	defer closePersister()
+	defer func() { _ = closePersister() }()
 
 	res, err := persister.Get(key)
 	if err == nil {
@@ -538,7 +547,7 @@ func (ps *PruningStorer) GetBulkFromEpoch(keys [][]byte, epoch uint32) (map[stri
 	if err != nil {
 		return nil, err
 	}
-	defer closePersister()
+	defer func() { _ = closePersister() }()
 
 	returnMap := make(map[string][]byte)
 	for _, key := range keys {
@@ -690,7 +699,7 @@ func (ps *PruningStorer) HasInEpoch(key []byte, epoch uint32) error {
 		if err != nil {
 			return err
 		}
-		defer closePersister()
+		defer func() { _ = closePersister() }()
 
 		return persister.Has(key)
 	}
@@ -714,8 +723,8 @@ func (ps *PruningStorer) Remove(key []byte) error {
 	defer ps.lock.RUnlock()
 	for _, pd := range ps.activePersisters {
 		err = pd.getPersister().Remove(key)
-		if err == nil {
-			return nil
+		if !errors.Is(err, storage.ErrSerialDBIsClosed) {
+			return err
 		}
 	}
 
@@ -723,7 +732,7 @@ func (ps *PruningStorer) Remove(key []byte) error {
 }
 
 // RemoveFromAllActivePersisters removes the key from the cache and from every active persister,
-// since Remove stops at the first persister that reports no error; returns the first error
+// since Remove stops at the first persister that is not closed; returns the first error
 func (ps *PruningStorer) RemoveFromAllActivePersisters(key []byte) error {
 	// write lock and cache cleared last, so a concurrent Get cannot re-cache the removed value
 	ps.lock.Lock()
@@ -737,7 +746,8 @@ func (ps *PruningStorer) RemoveFromAllActivePersisters(key []byte) error {
 
 // RemoveFromEpoch removes the key from the cache, every active persister and the persister of the
 // given epoch, opening it if it is closed. It reaches data written in an epoch the active window
-// has since left, as after a rollback across an epoch boundary. Returns the first error.
+// has since left, as after a rollback across an epoch boundary. Returns the first error. As in
+// PutInEpoch, an error from closing the epoch again is returned only if the removal was not written.
 func (ps *PruningStorer) RemoveFromEpoch(key []byte, epoch uint32) error {
 	// under the write lock the cache is cleared after the active persisters, so a concurrent Get,
 	// which caches only what it reads from them, cannot re-cache the removed value
@@ -763,7 +773,10 @@ func (ps *PruningStorer) RemoveFromEpoch(key []byte, epoch uint32) error {
 	persister, closePersister, err := ps.createAndInitPersisterIfClosed(pd)
 	if err == nil {
 		err = persister.Remove(key)
-		closePersister()
+		errClose := closePersister()
+		if errClose != nil {
+			err = errors.Join(err, errClose)
+		}
 	}
 
 	// while the lock was released the epoch may have become active again, and a Get may have cached
@@ -1142,20 +1155,17 @@ func (ps *PruningStorer) closeAndDestroyPersisters(epoch uint32) error {
 	}
 	ps.lock.Unlock()
 
-	err := ps.closePersisters(persistersToClose)
-	if err != nil {
-		return err
-	}
+	errClose := ps.closePersisters(persistersToClose)
 
 	for _, p := range persistersToDestroy {
-		err = p.getPersister().DestroyClosed()
+		err := p.getPersister().DestroyClosed()
 		if err != nil {
-			return err
+			return errors.Join(errClose, err)
 		}
 		removeDirectoryIfEmpty(p.path)
 	}
 
-	return nil
+	return errClose
 }
 
 // RangeKeys does nothing as it is unable to iterate over multiple persisters

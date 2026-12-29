@@ -31,9 +31,8 @@ func (s *snapshotDb) DecreaseNumReferences() {
 }
 
 // removeIfUnused removes the db when it is marked for removal and nobody uses it: it closes the db
-// and, if that worked, has its directory deleted in the background, once. A db that did not close is
-// not removed, and is tried again the next time it is released or marked. A db with no
-// directory of its own, such as the one that wraps the main database, is never removed. The caller
+// and has its directory deleted in the background, once, even when the close reports an error. A db
+// with no directory of its own, such as the one that wraps the main database, is never removed. The caller
 // holds the mutex.
 func (s *snapshotDb) removeIfUnused() {
 	if !s.shouldBeRemoved || s.removed || s.numReferences > 0 {
@@ -43,7 +42,8 @@ func (s *snapshotDb) removeIfUnused() {
 		return
 	}
 
-	s.removed = removeSnapshot(s.DBWriteCacher, s.path)
+	removeSnapshot(s.DBWriteCacher, s.path)
+	s.removed = true
 }
 
 // IncreaseNumReferences increases the num references counter

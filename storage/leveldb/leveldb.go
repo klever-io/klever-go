@@ -1,7 +1,6 @@
 package leveldb
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -29,7 +28,7 @@ type DB struct {
 	maxBatchSize      int
 	batchDelaySeconds int
 	sizeBatch         int
-	batch             storage.Batcher
+	batch             *batch
 	mutBatch          sync.RWMutex
 	dbClosed          chan struct{}
 }
@@ -57,6 +56,10 @@ func NewDB(path string, batchDelaySeconds int, maxBatchSize int, maxOpenFiles in
 		return nil, fmt.Errorf("%w for path %s", err, path)
 	}
 
+	return newDBFromLevelDB(db, path, batchDelaySeconds, maxBatchSize), nil
+}
+
+func newDBFromLevelDB(db *leveldb.DB, path string, batchDelaySeconds int, maxBatchSize int) *DB {
 	bldb := &baseLevelDb{
 		db: db,
 	}
@@ -78,7 +81,7 @@ func NewDB(path string, batchDelaySeconds int, maxBatchSize int, maxOpenFiles in
 		_ = db.Close()
 	})
 
-	return dbStore, nil
+	return dbStore
 }
 
 func (s *DB) batchTimeoutHandle() {
@@ -136,12 +139,12 @@ func (s *DB) Put(key, val []byte) error {
 
 // Get returns the value associated to the key
 func (s *DB) Get(key []byte) ([]byte, error) {
-	data := s.batch.Get(key)
-	if data != nil {
-		if bytes.Equal(data, []byte(removed)) {
+	entry, found := s.batch.lookup(key)
+	if found {
+		if entry.removed {
 			return nil, storage.ErrKeyNotFound
 		}
-		return data, nil
+		return entry.value, nil
 	}
 
 	data, err := s.db.Get(key, nil)
@@ -157,9 +160,9 @@ func (s *DB) Get(key []byte) ([]byte, error) {
 
 // Has returns nil if the given key is present in the persistence medium
 func (s *DB) Has(key []byte) error {
-	data := s.batch.Get(key)
-	if data != nil {
-		if bytes.Equal(data, []byte(removed)) {
+	entry, found := s.batch.lookup(key)
+	if found {
+		if entry.removed {
 			return storage.ErrKeyNotFound
 		}
 		return nil
@@ -184,17 +187,12 @@ func (s *DB) Init() error {
 }
 
 // CreateBatch returns a batcher to be used for batch writing data to the database
-func (s *DB) createBatch() storage.Batcher {
+func (s *DB) createBatch() *batch {
 	return NewBatch()
 }
 
 // putBatch writes the Batch data into the database
-func (s *DB) putBatch(b storage.Batcher) error {
-	dbBatch, ok := b.(*batch)
-	if !ok {
-		return storage.ErrInvalidBatch
-	}
-
+func (s *DB) putBatch(dbBatch *batch) error {
 	wopt := &opt.WriteOptions{
 		Sync: true,
 	}
@@ -205,7 +203,7 @@ func (s *DB) putBatch(b storage.Batcher) error {
 // Close closes the files/resources associated to the storage medium
 func (s *DB) Close() error {
 	s.mutBatch.Lock()
-	_ = s.putBatch(s.batch)
+	flushErr := s.putBatch(s.batch)
 	s.sizeBatch = 0
 	s.mutBatch.Unlock()
 
@@ -214,7 +212,15 @@ func (s *DB) Close() error {
 	default:
 	}
 
-	return s.db.Close()
+	return joinCloseErrors(flushErr, s.db.Close())
+}
+
+func joinCloseErrors(flushErr error, closeErr error) error {
+	if flushErr != nil {
+		flushErr = fmt.Errorf("%w: %w", storage.ErrBatchNotWritten, flushErr)
+	}
+
+	return errors.Join(flushErr, closeErr)
 }
 
 // Remove removes the data associated to the given key

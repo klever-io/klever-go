@@ -15,7 +15,8 @@ import (
 var log = logger.GetOrCreate("trie")
 
 // evictionWaitingList is a structure that caches keys that need to be removed from a certain database.
-// If the cache is full, the keys will be stored in the underlying database. Writing at the same key in
+// If the cache is full, the keys will be stored in the underlying database, or kept in the cache if that
+// database does not accept them. Writing at the same key in
 // cacher and db will overwrite the previous values.
 type evictionWaitingList struct {
 	cache       map[string]data.ModifiedHashes
@@ -70,7 +71,9 @@ func (ewl *evictionWaitingList) Put(rootHash []byte, hashes data.ModifiedHashes)
 
 	err = ewl.db.Put(rootHash, marshalizedHashes)
 	if err != nil {
-		return err
+		log.Warn("trie eviction waiting list not saved, keeping the hashes in memory", "error", err.Error())
+		ewl.cache[string(rootHash)] = hashes
+		return nil
 	}
 	ewl.cache[string(rootHash)] = nil
 
@@ -112,7 +115,7 @@ func (ewl *evictionWaitingList) Evict(rootHash []byte) (data.ModifiedHashes, err
 
 	err = ewl.db.Remove(rootHash)
 	if err != nil {
-		return nil, err
+		log.Warn("trie eviction waiting list entry not removed from its database", "error", err.Error())
 	}
 
 	return hashes, nil

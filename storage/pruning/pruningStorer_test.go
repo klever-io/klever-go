@@ -1024,6 +1024,37 @@ func (ip *initFailingPersister) Init() error {
 	return ip.err
 }
 
+type closeFailingPersister struct {
+	storage.Persister
+	err error
+}
+
+func (cfp *closeFailingPersister) Close() error {
+	return errors.Join(cfp.Persister.Close(), cfp.err)
+}
+
+func closeFailingSerialDBFactory(errClose error) *mock.PersisterFactoryStub {
+	return &mock.PersisterFactoryStub{
+		CreateCalled: func(path string) (storage.Persister, error) {
+			db, err := leveldb.NewSerialDB(path, 1, 20, 10)
+			if err != nil {
+				return nil, err
+			}
+
+			return &closeFailingPersister{Persister: db, err: errClose}, nil
+		},
+	}
+}
+
+type removeFailingPersister struct {
+	storage.Persister
+	err error
+}
+
+func (rfp *removeFailingPersister) Remove(_ []byte) error {
+	return rfp.err
+}
+
 // newImportSourceStorerArgs mirrors the pruning storers import-db opens over the
 // import source: numOfActivePersisters forced equal to numOfEpochsToKeep, opened
 // at an epoch that already has older epochs on disk.
@@ -1738,6 +1769,128 @@ func TestPruningStorer_ExtendingTheActiveWindowReopensTheClosedEpoch(t *testing.
 	got, err = ps.GetFromEpoch(key0, 0)
 	require.NoError(t, err)
 	require.Equal(t, val0, got)
+}
+
+func TestPruningStorer_EpochWithAFailedCloseIsReadByOpeningItAgain(t *testing.T) {
+	t.Parallel()
+
+	errClose := errors.New("close failed")
+	args := newLevelDBStorerArgs(t, 1, 6)
+	args.PersisterFactory = closeFailingSerialDBFactory(errClose)
+	ps, err := pruning.NewPruningStorer(args)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ps.Close() })
+
+	key0, val0 := []byte(keyEpoch0), []byte(valueEpoch0)
+	putInCurrentEpoch(t, ps, 0, key0, val0)
+	require.ErrorIs(t, ps.ChangeEpochSimple(1), errClose)
+	require.Equal(t, []uint32{1}, ps.GetActivePersistersEpochs())
+	ps.ClearCache()
+
+	got, err := ps.GetFromEpoch(key0, 0)
+	require.NoError(t, err)
+	require.Equal(t, val0, got)
+}
+
+func TestPruningStorer_OldEpochIsDestroyedWhenClosingAnEpochFails(t *testing.T) {
+	t.Parallel()
+
+	errClose := errors.New("close failed")
+	args := newLevelDBStorerArgs(t, 1, 2)
+	args.CleanOldEpochsData = true
+	args.PersisterFactory = closeFailingSerialDBFactory(errClose)
+	ps, err := pruning.NewPruningStorer(args)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ps.Close() })
+
+	putInCurrentEpoch(t, ps, 0, []byte(keyEpoch0), []byte(valueEpoch0))
+	require.ErrorIs(t, ps.ChangeEpochSimple(1), errClose)
+	epoch0Path := args.PathManager.PathForEpoch(0, args.Identifier)
+	_, err = os.Stat(epoch0Path)
+	require.NoError(t, err)
+
+	require.ErrorIs(t, ps.ChangeEpochSimple(2), errClose)
+	require.Equal(t, []uint32{2}, ps.GetActivePersistersEpochs())
+	_, err = os.Stat(epoch0Path)
+	require.True(t, os.IsNotExist(err))
+}
+
+func TestPruningStorer_WriteToAClosedEpochFailsOnlyWhenItsBatchIsNotWritten(t *testing.T) {
+	t.Parallel()
+
+	errClose := errors.New("close failed")
+	newStorerWithClosedEpoch := func(t *testing.T, err error) *pruning.PruningStorer {
+		args := newLevelDBStorerArgs(t, 1, 6)
+		args.PersisterFactory = closeFailingSerialDBFactory(err)
+		ps, errNew := pruning.NewPruningStorer(args)
+		require.NoError(t, errNew)
+		t.Cleanup(func() { _ = ps.Close() })
+
+		putInCurrentEpoch(t, ps, 0, []byte(keyEpoch0), []byte(valueEpoch0))
+		require.ErrorIs(t, ps.ChangeEpochSimple(1), errClose)
+		require.Equal(t, []uint32{1}, ps.GetActivePersistersEpochs())
+
+		return ps
+	}
+	key, val := []byte("key"), []byte("value")
+
+	t.Run("the batch is written and the close fails", func(t *testing.T) {
+		t.Parallel()
+
+		ps := newStorerWithClosedEpoch(t, errClose)
+		require.NoError(t, ps.PutInEpoch(key, val, 0))
+		require.NoError(t, ps.RemoveFromEpoch([]byte(keyEpoch0), 0))
+
+		ps.ClearCache()
+		got, err := ps.GetFromEpoch(key, 0)
+		require.NoError(t, err)
+		require.Equal(t, val, got)
+		_, err = ps.GetFromEpoch([]byte(keyEpoch0), 0)
+		require.Error(t, err)
+	})
+
+	t.Run("the batch is not written", func(t *testing.T) {
+		t.Parallel()
+
+		ps := newStorerWithClosedEpoch(t, fmt.Errorf("%w: %w", storage.ErrBatchNotWritten, errClose))
+		require.ErrorIs(t, ps.PutInEpoch(key, val, 0), errClose)
+		_, err := ps.Get(key)
+		require.Error(t, err)
+		require.ErrorIs(t, ps.RemoveFromEpoch([]byte(keyEpoch0), 0), errClose)
+	})
+}
+
+func TestPruningStorer_RemoveRefusedByTheNewestEpochIsReported(t *testing.T) {
+	t.Parallel()
+
+	errRemove := errors.New("remove refused")
+	args := getDefaultArgs()
+	args.PathManager = &mock.PathManagerStub{PathForEpochCalled: func(epoch uint32, identifier string) string {
+		return filepath.Join(fmt.Sprintf(epochPathFormat, epoch), identifier)
+	}}
+	newestEpochPath := args.PathManager.PathForEpoch(1, args.Identifier)
+	args.PersisterFactory = &mock.PersisterFactoryStub{
+		CreateCalled: func(path string) (storage.Persister, error) {
+			if path == newestEpochPath {
+				return &removeFailingPersister{Persister: memorydb.New(), err: errRemove}, nil
+			}
+
+			return memorydb.New(), nil
+		},
+	}
+	ps, err := pruning.NewPruningStorer(args)
+	require.NoError(t, err)
+	require.NoError(t, ps.ChangeEpochSimple(1))
+	require.Equal(t, []uint32{1, 0}, ps.GetActivePersistersEpochs())
+
+	key, val := []byte("key"), []byte("value")
+	putInCurrentEpoch(t, ps, 1, key, val)
+
+	require.ErrorIs(t, ps.Remove(key), errRemove)
+	ps.ClearCache()
+	got, err := ps.Get(key)
+	require.NoError(t, err)
+	require.Equal(t, val, got)
 }
 
 // A rollback that cannot open the epoch it puts back in the window fails, and leaves the active

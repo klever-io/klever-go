@@ -253,6 +253,58 @@ func TestDB_Close(t *testing.T) {
 	assert.Nil(t, err, "no error expected but got %s", err)
 }
 
+func TestDB_StoredValueReadsTheSameBeforeAndAfterClose(t *testing.T) {
+	key, val := []byte("key"), []byte("removed")
+	dir := t.TempDir()
+	ldb, err := leveldb.NewDB(dir, 3600, 1000, 10)
+	require.Nil(t, err)
+
+	require.Nil(t, ldb.Put(key, val))
+
+	v, err := ldb.Get(key)
+	assert.Nil(t, err)
+	assert.Equal(t, val, v)
+	assert.Nil(t, ldb.Has(key))
+
+	require.Nil(t, ldb.Close())
+
+	reopened, err := leveldb.NewDB(dir, 3600, 1000, 10)
+	require.Nil(t, err)
+	defer func() {
+		_ = reopened.Close()
+	}()
+
+	v, err = reopened.Get(key)
+	assert.Nil(t, err)
+	assert.Equal(t, val, v)
+	assert.Nil(t, reopened.Has(key))
+}
+
+func TestDB_CloseReturnsTheErrorOfTheFinalFlush(t *testing.T) {
+	key := []byte("key")
+	st := leveldb.NewJournalFaultStorage()
+	ldb, err := leveldb.NewDBOverStorage(st, t.TempDir(), 3600, 1000)
+	require.Nil(t, err)
+
+	require.Nil(t, ldb.Put(key, []byte("value")))
+
+	st.FailJournalWrites(true)
+	err = ldb.Close()
+	assert.ErrorIs(t, err, leveldb.ErrJournalWriteFailed)
+	assert.ErrorIs(t, err, storage.ErrBatchNotWritten)
+	st.FailJournalWrites(false)
+
+	reopened, err := leveldb.NewDBOverStorage(st, t.TempDir(), 3600, 1000)
+	require.Nil(t, err)
+	defer func() {
+		_ = reopened.Close()
+	}()
+
+	v, err := reopened.Get(key)
+	assert.Nil(t, v)
+	assert.Equal(t, storage.ErrKeyNotFound, err)
+}
+
 func TestDB_Destroy(t *testing.T) {
 	ldb := createLevelDb(t, 10, 1, 10)
 

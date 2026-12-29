@@ -8,6 +8,9 @@ var ErrKeyNotFound = errors.New("key not found")
 // ErrSerialDBIsClosed is raised when the serialDB is closed
 var ErrSerialDBIsClosed = errors.New("serialDB is closed")
 
+// ErrBatchNotWritten is raised when a database closes without writing its pending entries to disk
+var ErrBatchNotWritten = errors.New("batch was not written to the database")
+
 // ErrInvalidBatch is raised when the used batch is invalid
 var ErrInvalidBatch = errors.New("batch is invalid")
 
@@ -103,6 +106,9 @@ var ErrCannotComputeStorageOldestEpoch = errors.New("could not compute the oldes
 
 // ErrInvalidDatabasePath signals that an invalid database path has been provided
 var ErrInvalidDatabasePath = errors.New("invalid database path")
+
+// ErrWriteRefused is raised when a write is not accepted because an earlier one could not be saved
+var ErrWriteRefused = errors.New("write refused after an earlier write failure")
 
 // ErrDBIsClosed is raised when the DB is closed
 var ErrDBIsClosed = errors.New("DB is closed")
