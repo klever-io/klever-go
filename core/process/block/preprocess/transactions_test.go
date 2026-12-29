@@ -566,6 +566,53 @@ func TestTransactionPreprocessor_GetAllTxsFromBlockShouldWork(t *testing.T) {
 	}
 }
 
+func TestTransactionPreprocessor_SaveTxsToStorageTriesEveryTxAndReturnsTheFirstError(t *testing.T) {
+	t.Parallel()
+
+	dataPool := commonMock.NewPoolsHolderMock()
+	txHashes := [][]byte{[]byte("txHash0"), []byte("txHash1"), []byte("txHash2"), []byte("txHash3")}
+	for i, txHash := range txHashes {
+		tx := &transaction.Transaction{RawData: &transaction.Transaction_Raw{Nonce: uint64(i)}}
+		dataPool.Transactions().AddData(txHash, tx, tx.GetSize(), "0")
+	}
+
+	errFirst := errors.New("first storage error")
+	errSecond := errors.New("second storage error")
+	putErrors := map[string]error{"txHash1": errFirst, "txHash2": errSecond}
+	var triedHashes [][]byte
+	store := &commonMock.ChainStorerMock{
+		PutCalled: func(_ retriever.UnitType, key []byte, _ []byte) error {
+			triedHashes = append(triedHashes, key)
+			return putErrors[string(key)]
+		},
+	}
+
+	preprocessor, err := preprocess.NewTransactionPreprocessor(
+		dataPool.Transactions(),
+		store,
+		&commonMock.HasherMock{},
+		&commonMock.MarshalizerMock{},
+		&mock.TxProcessorMock{},
+		&commonMock.AccountsStub{},
+		&commonMock.AccountsStub{},
+		&commonMock.AccountsStub{},
+		func(_ [][]byte) {},
+		&commonMock.FeeHandlerStub{},
+		createMockPubkeyConverter(),
+		newForkController(),
+	)
+	require.NoError(t, err)
+
+	bl := &block.Block{TxHashes: txHashes}
+	preprocessor.RequestBlockTransactions(bl)
+
+	assert.Equal(t, errFirst, preprocessor.SaveTxsToStorage(bl))
+	assert.Equal(t, txHashes, triedHashes)
+
+	putErrors = nil
+	assert.NoError(t, preprocessor.SaveTxsToStorage(bl))
+}
+
 func haveTime() time.Duration {
 	return 2000 * time.Millisecond
 }

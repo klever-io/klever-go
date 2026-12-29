@@ -242,8 +242,10 @@ func (txs *transactions) RestoreBlockDataIntoPools(blk *block.Block) (int, error
 	return txsRestored, nil
 }
 
-// SaveTxsToStorage saves transactions from body into storage
+// SaveTxsToStorage saves transactions from body into storage. If the storage does not accept some of
+// them, the others are still saved and the first error is returned
 func (txs *transactions) SaveTxsToStorage(blk *block.Block) error {
+	var firstStorageErr error
 	for i := 0; i < len(blk.TxHashes); i++ {
 		txHash := blk.TxHashes[i]
 
@@ -267,10 +269,13 @@ func (txs *transactions) SaveTxsToStorage(blk *block.Block) error {
 				"error", errNotCritical.Error(),
 				"dataUnit", retriever.TransactionUnit,
 			)
+			if firstStorageErr == nil {
+				firstStorageErr = errNotCritical
+			}
 		}
 	}
 
-	return nil
+	return firstStorageErr
 }
 
 // CreateBlockStarted cleans the local cache map for processed/created transactions at this slot
