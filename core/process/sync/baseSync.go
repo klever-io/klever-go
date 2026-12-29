@@ -767,10 +767,26 @@ func (boot *baseBootstrap) postponeIfNotCausedByBlock(headerHandler data.HeaderH
 			"nonce", headerHandler.GetNonce(),
 			"error", err.Error())
 		boot.postponeSync(slotIndex, headerHandler.GetNonce())
+		boot.endImportAsFailed(err)
 		return true
 	}
 
 	return false
+}
+
+func (boot *baseBootstrap) endImportAsFailed(err error) {
+	if !boot.isInImportMode {
+		return
+	}
+
+	select {
+	case boot.chanStopNodeProcess <- endProcess.ArgEndProcess{
+		Reason:      core.ImportFailed,
+		Description: "import stopped: " + err.Error(),
+	}:
+	default:
+		log.Debug("endImportAsFailed: the node was already told to stop")
+	}
 }
 
 // isNotCountedAsFailure returns true if a failed attempt says nothing against the committed blocks

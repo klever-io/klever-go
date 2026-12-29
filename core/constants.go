@@ -111,6 +111,7 @@ const InvalidMessageBlacklistDuration = time.Second * 3600
 const ImportComplete = "importComplete"
 
 // ImportFailed signals that the import stopped because the import source could not be read
+// or the storage of the node refused a write
 const ImportFailed = "importFailed"
 
 // MaxUserNameLength represents the maximum number of bytes a UserName can have
