@@ -382,6 +382,36 @@ func TestSyncBlock_ChronologyStepsBackBeforeCommitShouldRetryWithoutRollBack(t *
 	assert.Equal(t, uint64(6), sim.currentHeader().GetNonce())
 }
 
+func TestSyncBlock_CommitRefusedByStorageShouldKeepTheHeadAndRetryOncePerSlot(t *testing.T) {
+	for _, storageErr := range []error{storage.ErrWriteRefused, storage.ErrSerialDBIsClosed} {
+		t.Run(storageErr.Error(), func(t *testing.T) {
+			sim, boot := newSyncSim(t)
+
+			blockProcessor, ok := boot.blockProcessor.(*consensusMock.BlockProcessorMock)
+			require.True(t, ok)
+			acceptingCommit := blockProcessor.CommitBlockCalled
+			numCommits := 0
+			blockProcessor.CommitBlockCalled = func(_ data.HeaderHandler) error {
+				numCommits++
+				return fmt.Errorf("commit: %w", storageErr)
+			}
+
+			for slot := int64(11); slot <= 13; slot++ {
+				sim.setSlot(slot)
+				require.ErrorIs(t, boot.syncBlock(), storageErr)
+				require.NoError(t, boot.syncBlock())
+				assertNothingDiscarded(t, sim, boot)
+			}
+			assert.Equal(t, 3, numCommits)
+
+			blockProcessor.CommitBlockCalled = acceptingCommit
+			sim.setSlot(14)
+			require.NoError(t, boot.syncBlock())
+			assert.Equal(t, uint64(6), sim.currentHeader().GetNonce())
+		})
+	}
+}
+
 func TestSyncBlock_InvalidHeaderShouldStillRollBack(t *testing.T) {
 	sim, boot := newSyncSim(t)
 

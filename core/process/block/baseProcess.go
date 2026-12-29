@@ -24,6 +24,7 @@ import (
 	"github.com/klever-io/klever-go/data/state"
 	"github.com/klever-io/klever-go/kapps"
 	"github.com/klever-io/klever-go/sharding"
+	"github.com/klever-io/klever-go/storage"
 	"github.com/klever-io/klever-go/tools"
 	"github.com/klever-io/klever-go/tools/check"
 	"github.com/klever-io/klever-go/tools/display"
@@ -604,7 +605,7 @@ func (bp *baseProcessor) prepareDataForBootStorer(args *bootStorerDataArgs) {
 	if err != nil {
 		log.Error("cannot save boot data in storage, refusing further commits",
 			"error", err.Error())
-		err = fmt.Errorf("boot data was not saved: %w", err)
+		err = fmt.Errorf("boot data was not saved: %w: %w", storage.ErrWriteRefused, err)
 		bp.bootStorerErr.Store(&err)
 	}
 

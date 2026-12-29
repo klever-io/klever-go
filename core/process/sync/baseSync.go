@@ -717,6 +717,14 @@ func (boot *baseBootstrap) doJobOnSyncBlockFail(headerHandler data.HeaderHandler
 		return
 	}
 
+	if isStorageRefusingWrites(err) && !check.IfNil(headerHandler) {
+		log.Warn("sync block postponed, the storage does not accept writes",
+			"nonce", headerHandler.GetNonce(),
+			"error", err.Error())
+		boot.postponeSync(slotIndex, headerHandler.GetNonce())
+		return
+	}
+
 	if isBlockBodyRejected(err) && !check.IfNil(headerHandler) {
 		log.Debug("block body was rejected, dropping it from the pool",
 			"nonce", headerHandler.GetNonce(),
@@ -786,6 +794,10 @@ func rollBackErrorLogLevel(err error) logger.LogLevel {
 	return logger.LogWarning
 }
 
+func isStorageRefusingWrites(err error) bool {
+	return errors.Is(err, storage.ErrWriteRefused) || errors.Is(err, storage.ErrSerialDBIsClosed)
+}
+
 func isBlockBodyRejected(err error) bool {
 	return errors.Is(err, process.ErrBlockBodyNotMatchingHeader) ||
 		errors.Is(err, process.ErrTransactionResultMismatch) ||
@@ -798,7 +810,7 @@ func isBlockBodyRejected(err error) bool {
 // the one the attempt ran at, not the current one, so a slot that ticked over in
 // the meantime is still tried.
 func (boot *baseBootstrap) postponeSync(slotIndex int64, nonce uint64) {
-	log.Debug("sync block postponed until the chronology catches up",
+	log.Debug("sync block postponed until the slot or the chain changes",
 		"nonce", nonce,
 		"current slot", slotIndex)
 

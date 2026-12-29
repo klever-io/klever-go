@@ -139,7 +139,7 @@ func (s *SerialDB) Put(key, val []byte) error {
 	flushErr := s.flushErr
 	if flushErr != nil {
 		s.mutBatch.RUnlock()
-		return flushErr
+		return fmt.Errorf("%w: %w", storage.ErrWriteRefused, flushErr)
 	}
 	err := s.batch.Put(key, val)
 	s.mutBatch.RUnlock()
@@ -369,7 +369,7 @@ func (s *SerialDB) Remove(key []byte) error {
 	flushErr := s.flushErr
 	if flushErr != nil {
 		s.mutBatch.Unlock()
-		return flushErr
+		return fmt.Errorf("%w: %w", storage.ErrWriteRefused, flushErr)
 	}
 	_ = s.batch.Delete(key)
 	s.mutBatch.Unlock()

@@ -2352,7 +2352,9 @@ func TestMetaProcessor_CommitBlockIsRefusedAfterBootDataWasNotSaved(t *testing.T
 	second.Header.Slot = 2
 	second.Header.ParentHash = blkc.GetCurrentBlockHeaderHash()
 	for i := 1; i <= 2; i++ {
-		require.ErrorIs(t, mp.CommitBlock(second), errBootStorer)
+		commitErr := mp.CommitBlock(second)
+		require.ErrorIs(t, commitErr, errBootStorer)
+		require.ErrorIs(t, commitErr, storage.ErrWriteRefused)
 		assert.Equal(t, uint64(1), blkc.GetCurrentBlockHeader().GetNonce())
 		assert.Equal(t, 1, stateCommits)
 		assert.Equal(t, i, stateReverts)

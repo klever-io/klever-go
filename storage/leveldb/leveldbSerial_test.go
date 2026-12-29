@@ -625,7 +625,9 @@ func TestSerialDB_RefusesWritesAfterAFailedFlush(t *testing.T) {
 	assert.Equal(t, storage.ErrKeyNotFound, err)
 	assert.Equal(t, storage.ErrKeyNotFound, ldb.Has(refusedKey))
 
+	assert.ErrorIs(t, ldb.Put(refusedKey, []byte("refusedValue")), storage.ErrWriteRefused)
 	assert.ErrorIs(t, ldb.Remove(retainedKey), ErrJournalWriteFailed)
+	assert.ErrorIs(t, ldb.Remove(retainedKey), storage.ErrWriteRefused)
 
 	v, err = ldb.Get(retainedKey)
 	assert.Nil(t, err)
