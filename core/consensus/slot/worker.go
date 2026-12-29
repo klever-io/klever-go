@@ -34,6 +34,8 @@ var _ closing.Closer = (*Worker)(nil)
 // sleepTime defines the time in milliseconds between each iteration made in checkChannels method
 const sleepTime = 5 * time.Millisecond
 
+const logKeyHeaderHash = "header hash"
+
 // Worker defines the data needed by spos to communicate between nodes which are in the validators group
 type Worker struct {
 	consensusService        ConsensusService
@@ -384,7 +386,7 @@ func (wrk *Worker) ProcessReceivedMessage(message p2p.MessageP2P, fromConnectedP
 	log.Trace("received message from consensus topic",
 		"msg type", wrk.consensusService.GetStringValue(msgType),
 		"from", cnsMsg.PubKey,
-		"header hash", cnsMsg.BlockHeaderHash,
+		logKeyHeaderHash, cnsMsg.BlockHeaderHash,
 		"slot", cnsMsg.SlotIndex,
 		"size", len(message.Data()),
 	)
@@ -468,7 +470,7 @@ func (wrk *Worker) handleNonLeaderRejection(cnsMsg *consensus.Message, err error
 	log.Debug("rejected leader-only consensus message from a non-leader",
 		"msg type", wrk.consensusService.GetStringValue(consensus.MessageType(cnsMsg.MsgType)),
 		"from", tools.GetTrimmedPk(hex.EncodeToString(cnsMsg.PubKey)),
-		"header hash", cnsMsg.BlockHeaderHash,
+		logKeyHeaderHash, cnsMsg.BlockHeaderHash,
 		"slot", cnsMsg.SlotIndex,
 		"current nonce", currentNonce,
 	)
@@ -597,7 +599,7 @@ func (wrk *Worker) doJobOnMessageWithHeader(cnsMsg *consensus.Message) error {
 
 	log.Debug("received proposed block",
 		"from", tools.GetTrimmedPk(hex.EncodeToString(cnsMsg.PubKey)),
-		"header hash", cnsMsg.BlockHeaderHash,
+		logKeyHeaderHash, cnsMsg.BlockHeaderHash,
 		"epoch", header.GetEpoch(),
 		"slot", header.GetSlot(),
 		"nonce", header.GetNonce(),
