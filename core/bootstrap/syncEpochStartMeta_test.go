@@ -15,6 +15,7 @@ import (
 	"github.com/klever-io/klever-go/data/block"
 	"github.com/klever-io/klever-go/network/p2p"
 	"github.com/klever-io/klever-go/network/p2p/libp2p"
+	p2pMock "github.com/klever-io/klever-go/network/p2p/mock"
 	"github.com/klever-io/klever-go/tools/check"
 	"github.com/libp2p/go-libp2p/core/peer"
 	mocknet "github.com/libp2p/go-libp2p/p2p/net/mock"
@@ -215,6 +216,8 @@ func runEpochStartGossipScenario(t *testing.T, numHonest int, numSilent int, num
 	_ = createPeers(numSilent, syncing)
 	sybils := createPeers(numSybils, relay)
 	require.NoError(t, relay.CreateTopic(common.BlocksTopic, true))
+	// the relay accepts everything: a messenger forwards nothing without a processor
+	require.NoError(t, relay.RegisterMessageProcessor(common.BlocksTopic, &p2pMock.MessageProcessorStub{}))
 
 	marshalizer := &mock.ProtoMarshalizerMock{}
 	processor, err := NewEpochStartBlockProcessor(
@@ -294,6 +297,57 @@ func TestEpochStartMetaSyncer_ConnectedPeersMajorityShouldReachConsensus(t *test
 	require.NoError(t, err)
 	require.NotNil(t, mb)
 	assert.Equal(t, uint32(10), mb.GetEpoch())
+}
+
+// After the epoch start sync the blocks topic stays joined with no processor until the interceptors
+// are created: the node must not forward what it can not validate in the meantime.
+func TestEpochStartMetaSyncer_ShouldNotForwardBlocksAfterTheSync(t *testing.T) {
+	t.Parallel()
+
+	netw := mocknet.New()
+	sender := createMockNetMessenger(t, netw)
+	syncing := createMockNetMessenger(t, netw)
+	receiver := createMockNetMessenger(t, netw)
+
+	args := getEpochStartSyncerArgs()
+	args.Messenger = syncing
+	syncer, err := NewEpochStartMetaSyncer(args)
+	require.NoError(t, err)
+	_, err = syncer.SyncEpochStartMeta(time.Second)
+	require.NoError(t, err)
+	require.True(t, syncing.HasTopic(common.BlocksTopic))
+	require.False(t, syncing.HasTopicValidator(common.BlocksTopic))
+
+	var fromSender, fromSyncing atomic.Int32
+	require.NoError(t, sender.CreateTopic(common.BlocksTopic, true))
+	require.NoError(t, receiver.CreateTopic(common.BlocksTopic, true))
+	require.NoError(t, receiver.RegisterMessageProcessor(common.BlocksTopic, &p2pMock.MessageProcessorStub{
+		ProcessMessageCalled: func(message p2p.MessageP2P, _ core.PeerID) error {
+			switch message.Peer() {
+			case sender.ID():
+				fromSender.Add(1)
+			case syncing.ID():
+				fromSyncing.Add(1)
+			}
+			return nil
+		},
+	}))
+	linkMockNetPeers(t, netw, sender, syncing)
+	linkMockNetPeers(t, netw, syncing, receiver)
+
+	broadcast := func(received *atomic.Int32) func() bool {
+		return func() bool {
+			sender.Broadcast(common.BlocksTopic, []byte("block"))
+			syncing.Broadcast(common.BlocksTopic, []byte("own"))
+			return received.Load() > 0
+		}
+	}
+	require.Eventually(t, broadcast(&fromSyncing), 10*time.Second, 50*time.Millisecond)
+	assert.Never(t, broadcast(&fromSender), time.Second, 50*time.Millisecond)
+
+	// with a processor the same path delivers, so the silence above was the guard's
+	require.NoError(t, syncing.RegisterMessageProcessor(common.BlocksTopic, &p2pMock.MessageProcessorStub{}))
+	require.Eventually(t, broadcast(&fromSender), 10*time.Second, 50*time.Millisecond)
 }
 
 type prevEpochSyncerStub struct {

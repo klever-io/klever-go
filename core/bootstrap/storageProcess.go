@@ -312,11 +312,6 @@ func (sesb *storageEpochStartBootstrap) requestAndProcessFromStorage() (Paramete
 	}
 	log.Debug("start in epoch bootstrap: processNodesConfig")
 
-	err = sesb.messenger.CreateTopic(common.ConsensusTopic, true)
-	if err != nil {
-		return Parameters{}, err
-	}
-
 	storageHandlerComponent, err := NewMetaStorageHandler(
 		sesb.generalConfig,
 		sesb.pathManager,

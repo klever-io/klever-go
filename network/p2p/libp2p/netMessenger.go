@@ -98,20 +98,24 @@ func init() {
 }
 
 type networkMessenger struct {
-	ctx                 context.Context
-	cancelFunc          context.CancelFunc
-	p2pHost             ConnectableHost
-	pb                  *pubsub.PubSub
-	ds                  p2p.DirectSender
-	connMonitor         ConnectionMonitor
-	connMonitorWrapper  p2p.ConnectionMonitorWrapper
-	peerDiscoverer      p2p.PeerDiscoverer
-	sharder             p2p.CommonSharder
-	mutPeerResolver     sync.RWMutex
-	peerShardResolver   p2p.PeerShardResolver
-	peerProtector       *peerProtector
-	mutTopics           sync.RWMutex
+	ctx                context.Context
+	cancelFunc         context.CancelFunc
+	p2pHost            ConnectableHost
+	pb                 *pubsub.PubSub
+	ds                 p2p.DirectSender
+	connMonitor        ConnectionMonitor
+	connMonitorWrapper p2p.ConnectionMonitorWrapper
+	peerDiscoverer     p2p.PeerDiscoverer
+	sharder            p2p.CommonSharder
+	mutPeerResolver    sync.RWMutex
+	peerShardResolver  p2p.PeerShardResolver
+	peerProtector      *peerProtector
+	mutTopics          sync.RWMutex
+	// mutProcessors is never held across a pubsub call: topic validators take it while pubsub holds
+	// the topic's own lock, which closing a topic under mutTopics waits for
+	mutProcessors       sync.RWMutex
 	processors          map[string]p2p.MessageProcessor
+	validatedTopics     map[string]struct{} // topics with the permanent pubsub validator installed
 	topics              map[string]*pubsub.Topic
 	subscriptions       map[string]*pubsub.Subscription
 	outgoingPLB         p2p.ChannelLoadBalancer
@@ -122,6 +126,7 @@ type networkMessenger struct {
 	marshalizer         p2p.Marshalizer
 	syncTimer           p2p.SyncTimer
 	inboundGater        *inboundCapGater
+	invalidDeliveries   *invalidDeliveries
 }
 
 // ArgsNetworkMessenger defines the options used to create a p2p wrapper
@@ -305,12 +310,14 @@ func createMessenger(
 		cancelFunc:        cancelFunc,
 		p2pHost:           NewConnectableHost(p2pHost),
 		processors:        make(map[string]p2p.MessageProcessor),
+		validatedTopics:   make(map[string]struct{}),
 		topics:            make(map[string]*pubsub.Topic),
 		subscriptions:     make(map[string]*pubsub.Subscription),
 		outgoingPLB:       loadBalancer.NewOutgoingChannelLoadBalancer(),
 		peerShardResolver: &unknownPeerShardResolver{},
 		marshalizer:       args.Marshalizer,
 		syncTimer:         args.SyncTimer,
+		invalidDeliveries: newInvalidDeliveries(maxInvalidDeliveriesPeers, time.Now),
 	}
 	netMes.debugger = p2pDebug.NewP2PDebugger(core.PeerID(p2pHost.ID()))
 
@@ -783,13 +790,20 @@ func (netMes *networkMessenger) ConnectedPeersOnTopic(topic string) []core.PeerI
 	return netMes.poc.ConnectedPeersOnChannel(topic)
 }
 
-// CreateTopic opens a new topic using pubsub infrastructure
+// CreateTopic opens a new topic using pubsub infrastructure. Until a message processor is registered
+// on it, messages received from other peers are dropped and not forwarded.
 func (netMes *networkMessenger) CreateTopic(name string, createChannelForTopic bool) error {
 	netMes.mutTopics.Lock()
 	defer netMes.mutTopics.Unlock()
 	_, found := netMes.topics[name]
 	if found {
 		return nil
+	}
+
+	// before Subscribe, so there is no moment in which pubsub forwards unvalidated messages
+	err := netMes.ensureTopicValidator(name)
+	if err != nil {
+		return err
 	}
 
 	topic, err := netMes.pb.Join(name)
@@ -835,13 +849,10 @@ func (netMes *networkMessenger) HasTopic(name string) bool {
 	return found
 }
 
-// HasTopicValidator returns true if the topic has a validator set
+// HasTopicValidator returns true if a message processor is registered on the topic. The permanent
+// pubsub validator every created topic has does not count.
 func (netMes *networkMessenger) HasTopicValidator(name string) bool {
-	netMes.mutTopics.RLock()
-	validator := netMes.processors[name]
-	netMes.mutTopics.RUnlock()
-
-	return validator != nil
+	return netMes.hasTopicProcessor(name)
 }
 
 // BroadcastOnChannelBlocking tries to send a byte buffer onto a topic using provided channel
@@ -902,6 +913,15 @@ func (netMes *networkMessenger) RegisterMessageProcessor(topic string, handler p
 
 	netMes.mutTopics.Lock()
 	defer netMes.mutTopics.Unlock()
+
+	err := netMes.ensureTopicValidator(topic)
+	if err != nil {
+		return err
+	}
+
+	netMes.mutProcessors.Lock()
+	defer netMes.mutProcessors.Unlock()
+
 	validator := netMes.processors[topic]
 	if !check.IfNil(validator) {
 		return fmt.Errorf("%w, operation RegisterMessageProcessor, topic %s",
@@ -910,13 +930,49 @@ func (netMes *networkMessenger) RegisterMessageProcessor(topic string, handler p
 		)
 	}
 
-	err := netMes.pb.RegisterTopicValidator(topic, netMes.pubsubCallback(handler, topic))
+	netMes.processors[topic] = handler
+	return nil
+}
+
+// ensureTopicValidator installs the pubsub validator of a topic, once for the messenger's lifetime.
+// It is never removed: pubsub forwards everything on a subscribed topic without a validator, and the
+// peers receiving a malformed message hold the forwarder responsible too. Registering and
+// unregistering message processors only changes what the validator dispatches to.
+// Must be called under mutTopics.
+func (netMes *networkMessenger) ensureTopicValidator(topic string) error {
+	_, found := netMes.validatedTopics[topic]
+	if found {
+		return nil
+	}
+
+	err := netMes.pb.RegisterTopicValidator(topic, netMes.topicValidator(topic))
 	if err != nil {
 		return err
 	}
 
-	netMes.processors[topic] = handler
+	netMes.validatedTopics[topic] = struct{}{}
 	return nil
+}
+
+func (netMes *networkMessenger) topicValidator(topic string) pubsub.ValidatorEx {
+	return func(ctx context.Context, pid peer.ID, message *pubsub.Message) pubsub.ValidationResult {
+		processor := netMes.topicProcessor(topic)
+		if check.IfNil(processor) {
+			// pubsub also validates what this node publishes, which needs no processor
+			if core.PeerID(pid) == netMes.ID() {
+				return pubsub.ValidationAccept
+			}
+
+			// nothing can tell if the message is valid: neither forward it nor blame the sender
+			return pubsub.ValidationIgnore
+		}
+
+		if netMes.pubsubCallback(processor, topic)(ctx, pid, message) {
+			return pubsub.ValidationAccept
+		}
+
+		return pubsub.ValidationReject
+	}
 }
 
 func (netMes *networkMessenger) pubsubCallback(handler p2p.MessageProcessor, topic string) func(ctx context.Context, pid peer.ID, message *pubsub.Message) bool {
@@ -962,7 +1018,7 @@ func (netMes *networkMessenger) pubsubCallback(handler p2p.MessageProcessor, top
 }
 
 // recoverFromMessagePanic logs a recovered panic from processing an untrusted p2p
-// message and blacklists both the connected peer and the originator, using nil-safe
+// message and penalizes its originator and the connected peer, using nil-safe
 // accessors. Shared by the gossip and direct-send receive paths (GHSA-rm5c-5x2p-48wr).
 func (netMes *networkMessenger) recoverFromMessagePanic(r interface{}, topic string, fromConnectedPeer core.PeerID, message *pubsub.Message) {
 	var originator core.PeerID
@@ -977,18 +1033,35 @@ func (netMes *networkMessenger) recoverFromMessagePanic(r interface{}, topic str
 		"panic", fmt.Sprintf("%v", r),
 		"stack", string(debug.Stack()),
 	)
-	netMes.blacklistPid(fromConnectedPeer, core.WrongP2PMessageBlacklistDuration)
-	netMes.blacklistPid(originator, core.WrongP2PMessageBlacklistDuration)
+	netMes.penalizeInvalidMessage(originator, fromConnectedPeer)
+}
+
+// penalizeInvalidMessage blacklists the originator of a malformed message. The originator is
+// authenticated: by the pubsub signature on gossip, by the connection itself on direct sends. A
+// connected peer that only delivered the message is blacklisted after repeated deliveries.
+func (netMes *networkMessenger) penalizeInvalidMessage(originator core.PeerID, fromConnectedPeer core.PeerID) {
+	netMes.blacklistPid(originator, core.WrongP2PMessageBlacklistDuration, "originated a malformed message")
+
+	if fromConnectedPeer == originator || len(fromConnectedPeer) == 0 {
+		return
+	}
+	if netMes.invalidDeliveries.strike(fromConnectedPeer) {
+		netMes.blacklistPid(fromConnectedPeer, core.WrongP2PMessageBlacklistDuration, "repeatedly delivered malformed messages")
+		return
+	}
+
+	log.Trace("peer delivered a malformed message of another originator",
+		"pid", fromConnectedPeer.Pretty(),
+		"originator", originator.Pretty(),
+	)
 }
 
 func (netMes *networkMessenger) transformAndCheckMessage(pbMsg *pubsub.Message, pid core.PeerID, topic string) (p2p.MessageP2P, error) {
 	msg, errUnmarshal := NewMessage(pbMsg, netMes.marshalizer)
 	if errUnmarshal != nil {
-		//this error is so severe that will need to blacklist both the originator and the connected peer as there is
-		// no way this node can communicate with them
-		pidFrom := core.PeerID(pbMsg.From)
-		netMes.blacklistPid(pid, core.WrongP2PMessageBlacklistDuration)
-		netMes.blacklistPid(pidFrom, core.WrongP2PMessageBlacklistDuration)
+		//this error is so severe that will need to blacklist the originator as there is no way this node can
+		// communicate with it
+		netMes.penalizeInvalidMessage(core.PeerID(pbMsg.From), pid)
 
 		return nil, errUnmarshal
 	}
@@ -1011,7 +1084,7 @@ func (netMes *networkMessenger) transformAndCheckMessage(pbMsg *pubsub.Message, 
 	return msg, nil
 }
 
-func (netMes *networkMessenger) blacklistPid(pid core.PeerID, banDuration time.Duration) {
+func (netMes *networkMessenger) blacklistPid(pid core.PeerID, banDuration time.Duration, reason string) {
 	if netMes.connMonitorWrapper.PeerDenialEvaluator().IsDenied(pid) {
 		return
 	}
@@ -1021,6 +1094,7 @@ func (netMes *networkMessenger) blacklistPid(pid core.PeerID, banDuration time.D
 
 	log.Debug("blacklisted due to incompatible p2p message",
 		"pid", pid.Pretty(),
+		"reason", reason,
 		"time", banDuration,
 	)
 
@@ -1062,21 +1136,11 @@ func (netMes *networkMessenger) processDebugMessage(topic string, fromConnectedP
 
 // UnregisterAllMessageProcessors will unregister all message processors for topics
 func (netMes *networkMessenger) UnregisterAllMessageProcessors() error {
-	netMes.mutTopics.Lock()
-	defer netMes.mutTopics.Unlock()
+	netMes.mutProcessors.Lock()
+	defer netMes.mutProcessors.Unlock()
 
-	for topic, validator := range netMes.processors {
-		if check.IfNil(validator) {
-			continue
-		}
+	netMes.processors = make(map[string]p2p.MessageProcessor)
 
-		err := netMes.pb.UnregisterTopicValidator(topic)
-		if err != nil {
-			return err
-		}
-
-		delete(netMes.processors, topic)
-	}
 	return nil
 }
 
@@ -1109,20 +1173,11 @@ func (netMes *networkMessenger) UnjoinAllTopics() error {
 
 // UnregisterMessageProcessor unregisters a message processes on a topic
 func (netMes *networkMessenger) UnregisterMessageProcessor(topic string) error {
-	netMes.mutTopics.Lock()
-	defer netMes.mutTopics.Unlock()
+	netMes.mutProcessors.Lock()
+	defer netMes.mutProcessors.Unlock()
 
-	validator := netMes.processors[topic]
-	if check.IfNil(validator) {
-		return nil
-	}
+	delete(netMes.processors, topic)
 
-	err := netMes.pb.UnregisterTopicValidator(topic)
-	if err != nil {
-		return err
-	}
-
-	netMes.processors[topic] = nil
 	return nil
 }
 
@@ -1163,10 +1218,14 @@ func (netMes *networkMessenger) sendDirectToSelf(topic string, buff []byte) erro
 }
 
 func (netMes *networkMessenger) hasTopicProcessor(topic string) bool {
-	netMes.mutTopics.RLock()
-	defer netMes.mutTopics.RUnlock()
+	return netMes.topicProcessor(topic) != nil
+}
 
-	return netMes.processors[topic] != nil
+func (netMes *networkMessenger) topicProcessor(topic string) p2p.MessageProcessor {
+	netMes.mutProcessors.RLock()
+	defer netMes.mutProcessors.RUnlock()
+
+	return netMes.processors[topic]
 }
 
 func (netMes *networkMessenger) directMessageHandler(message *pubsub.Message, fromConnectedPeer core.PeerID) (err error) {
@@ -1198,10 +1257,7 @@ func (netMes *networkMessenger) directMessageHandler(message *pubsub.Message, fr
 		return err
 	}
 
-	netMes.mutTopics.RLock()
-	processor = netMes.processors[topic]
-	netMes.mutTopics.RUnlock()
-
+	processor = netMes.topicProcessor(topic)
 	if processor == nil {
 		return fmt.Errorf("%w on directMessageHandler for topic %s", p2p.ErrNilValidator, topic)
 	}

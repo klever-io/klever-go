@@ -354,8 +354,8 @@ func (ds *directSender) validateDirectMessage(message *pubsubPb.Message, fromCon
 	}
 	// A frame on a topic no processor serves cannot be dispatched, so it must not consume a
 	// replay-cache entry. It still has to reach the handler though: directMessageHandler
-	// unmarshals before it looks the processor up, and that unmarshal is what blacklists both
-	// identities on a malformed payload. Rejecting here instead would let a peer emit malformed
+	// unmarshals before it looks the processor up, and that unmarshal is what blacklists the
+	// sender of a malformed payload. Rejecting here instead would let a peer emit malformed
 	// frames on an unserved topic forever without ever earning a denial.
 	if ds.hasTopicProcessor(*message.Topic) && ds.checkAndSetSeenMessage(fromConnectedPeer, message) {
 		return p2p.ErrAlreadySeenMessage

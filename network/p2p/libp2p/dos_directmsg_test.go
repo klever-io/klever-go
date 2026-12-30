@@ -178,25 +178,7 @@ func TestDirectSender_SinglePeerManyStreams_ExcessStreamsReset(t *testing.T) {
 	require.Greater(t, len(opened), libp2p.MaxInboundDirectStreamsPerPeer,
 		"the attacker opened no more streams than the per-peer cap, so the cap was never exercised")
 
-	streamEnded := make(chan error, len(opened))
-	for _, s := range opened {
-		go func(st network.Stream) {
-			_, errRead := st.Read(make([]byte, 1))
-			streamEnded <- errRead
-		}(s)
-	}
-
-	excess := len(opened) - libp2p.MaxInboundDirectStreamsPerPeer
-	for i := 0; i < excess; i++ {
-		select {
-		case errEnded := <-streamEnded:
-			require.ErrorIs(t, errEnded, network.ErrReset,
-				"an excess inbound direct-send stream ended for a reason other than being reset")
-		case <-time.After(20 * time.Second):
-			t.Fatalf("only %d of the %d excess streams were reset: the per-peer cap is not enforced",
-				i, excess)
-		}
-	}
+	requireExcessStreamsReset(t, opened, libp2p.MaxInboundDirectStreamsPerPeer)
 
 	countInbound := func() int {
 		n := 0
@@ -219,6 +201,31 @@ func TestDirectSender_SinglePeerManyStreams_ExcessStreamsReset(t *testing.T) {
 	require.Equal(t, libp2p.MaxInboundDirectStreamsPerPeer, countInbound(),
 		"a single peer must hold exactly the per-peer cap of inbound direct-send streams: "+
 			"more means the cap is not enforced, fewer means legitimate streams were reset")
+}
+
+// requireExcessStreamsReset waits until the receiver has reset every opened stream above limit.
+func requireExcessStreamsReset(t *testing.T, opened []network.Stream, limit int) {
+	t.Helper()
+
+	streamEnded := make(chan error, len(opened))
+	for _, s := range opened {
+		go func(st network.Stream) {
+			_, errRead := st.Read(make([]byte, 1))
+			streamEnded <- errRead
+		}(s)
+	}
+
+	timeout := time.After(20 * time.Second)
+	excess := len(opened) - limit
+	for i := 0; i < excess; i++ {
+		select {
+		case errEnded := <-streamEnded:
+			require.ErrorIs(t, errEnded, network.ErrReset,
+				"an excess inbound direct-send stream ended for a reason other than being reset")
+		case <-timeout:
+			t.Fatalf("only %d of the %d excess streams were reset: the cap is not enforced", i, excess)
+		}
+	}
 }
 
 // TestDirectSender_ManyPeersManyStreams_GlobalCapBoundsTotal guards the Sybil residual of
@@ -256,6 +263,7 @@ func TestDirectSender_ManyPeersManyStreams_GlobalCapBoundsTotal(t *testing.T) {
 	require.NotNil(t, receiverHost)
 
 	topic := "test"
+	opened := make([]network.Stream, 0, attackerPeers*libp2p.MaxInboundDirectStreamsPerPeer)
 	for ai, a := range attackers {
 		_, errC := netw.ConnectPeers(a.ID(), receiverHost.ID())
 		require.Nil(t, errC)
@@ -274,8 +282,15 @@ func TestDirectSender_ManyPeersManyStreams_GlobalCapBoundsTotal(t *testing.T) {
 				Seqno: []byte{0, 0, 0, 0, 0, 0, byte(ai), byte(i)},
 				Topic: &topic,
 			})
+			opened = append(opened, s)
 		}
 	}
+	require.Greater(t, len(opened), globalCap,
+		"the attackers opened no more streams than the global cap, so the cap was never exercised")
+
+	// Counting alone is not enough: the total can pass through the cap while the handlers of the
+	// excess streams have not run yet.
+	requireExcessStreamsReset(t, opened, globalCap)
 
 	countTotal := func() int {
 		n := 0
@@ -292,8 +307,8 @@ func TestDirectSender_ManyPeersManyStreams_GlobalCapBoundsTotal(t *testing.T) {
 	}
 
 	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) && countTotal() != globalCap {
-		time.Sleep(20 * time.Millisecond)
+	for time.Now().Before(deadline) && countTotal() > globalCap {
+		time.Sleep(time.Millisecond)
 	}
 	require.Equal(t, globalCap, countTotal(),
 		"total inbound direct-send streams must converge to the global cap: more means the cap "+

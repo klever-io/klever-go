@@ -1762,7 +1762,7 @@ func TestNetworkMessenger_PubsubCallbackNotMessageNotValidShouldNotCallHandler(t
 
 	assert.False(t, callBackFunc(ctx, pid, msg))
 	assert.Equal(t, uint32(0), atomic.LoadUint32(&numCalled))
-	assert.Equal(t, int32(2), atomic.LoadInt32(&numUpserts))
+	assert.Equal(t, int32(1), atomic.LoadInt32(&numUpserts), "only the originator is blacklisted")
 
 	_ = mes.Close()
 }
@@ -1830,7 +1830,7 @@ func TestNetworkMessenger_PubsubCallbackReturnsFalseIfHandlerErrors(t *testing.T
 }
 
 // Regression test for GHSA-rm5c-5x2p-48wr: a panic while processing a gossip message
-// must be recovered (no node crash), reject the message, and blacklist both peers.
+// must be recovered (no node crash), reject the message, and blacklist its originator.
 func TestNetworkMessenger_PubsubCallbackRecoversFromHandlerPanic(t *testing.T) {
 	args := libp2p.ArgsNetworkMessenger{
 		Marshalizer:   &commonMock.ProtoMarshalizerMock{},
@@ -1852,7 +1852,7 @@ func TestNetworkMessenger_PubsubCallbackRecoversFromHandlerPanic(t *testing.T) {
 
 	mes, _ := libp2p.NewNetworkMessenger(args)
 
-	// Distinct ids so we can assert BOTH get blacklisted. The originator must be a
+	// Distinct ids so we can tell which one gets blacklisted. The originator must be a
 	// valid peer id so the message reaches the panicking handler.
 	connectedPeer := peer.ID("connected-peer-id")
 	originator := []byte(mes.ID())
@@ -1915,7 +1915,7 @@ func TestNetworkMessenger_PubsubCallbackRecoversFromHandlerPanic(t *testing.T) {
 	_, connectedBlacklisted := blacklisted[string(connectedPeer)]
 	_, originatorBlacklisted := blacklisted[string(originator)]
 	mutBlacklisted.Unlock()
-	assert.True(t, connectedBlacklisted, "connected peer should be blacklisted on panic")
+	assert.False(t, connectedBlacklisted, "a peer that only delivered the message should not be blacklisted")
 	assert.True(t, originatorBlacklisted, "originator should be blacklisted on panic")
 
 	_ = mes.Close()
