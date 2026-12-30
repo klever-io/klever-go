@@ -689,11 +689,6 @@ func (e *epochStartBootstrap) requestAndProcess() ([]*state.ValidatorInfo, []*st
 		return nil, nil, err
 	}
 
-	err = e.messenger.CreateTopic(common.ConsensusTopic, true)
-	if err != nil {
-		return nil, nil, err
-	}
-
 	storageHandlerComponent, err := NewMetaStorageHandler(
 		e.generalConfig,
 		e.pathManager,

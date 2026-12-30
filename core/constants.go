@@ -88,7 +88,7 @@ const MetachainName = "meta"
 
 // WrongP2PMessageBlacklistDuration represents the time to keep a peer id in the blacklist if it sends a message that
 // do not follow this protocol
-const WrongP2PMessageBlacklistDuration = time.Second * 7200
+const WrongP2PMessageBlacklistDuration = time.Second * 3600
 
 // DefaultLogProfileIdentifier represents the default log profile used when the logviewer/connector applications do not
 // need to change the current logging profile

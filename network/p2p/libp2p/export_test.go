@@ -27,6 +27,7 @@ var AcceptMessagesInAdvanceDuration = acceptMessagesInAdvanceDuration
 var ScaledLimits = scaledLimits
 
 const CurrentTopicMessageVersion = currentTopicMessageVersion
+const MaxInvalidDeliveries = maxInvalidDeliveries
 
 var MaxInboundDirectStreamsPerPeer = maxInboundDirectStreamsPerPeer
 
