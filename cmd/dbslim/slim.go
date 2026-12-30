@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -400,17 +401,19 @@ func (s *slimmer) copyMetrics(output string, latestNonce uint64) (err error) {
 
 // copyState copies the state of the latest block, which must be complete, and of the blocks before it that
 // the source still holds in full. It returns the hashes of the nodes it wrote.
-func (s *slimmer) copyState(in trie.NodeReader, output string, blocks []recentBlock) (copied map[string]struct{}, err error) {
+func (s *slimmer) copyState(in trie.NodeReader, output string, blocks []recentBlock) (copied *stateNodes, err error) {
 	out, err := leveldb.NewSerialDB(output, writeBatchDelay, writeBatchSize, writeMaxOpenFiles)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { err = errors.Join(err, out.Close()) }()
 
-	copied = make(map[string]struct{})
-	err = s.walkState(blocks[0].root, in, copied, func(n trie.StoredNode) error {
-		if len(copied)%500000 == 0 {
-			s.logf("copied %d state nodes", len(copied))
+	copied = newStateNodes()
+	written := 0
+	err = s.walkState(blocks[0].root, in, newStateNodes(), copied, func(n trie.StoredNode) error {
+		written++
+		if written%500000 == 0 {
+			s.logf("copied %d state nodes", written)
 		}
 		return out.Put(n.Hash, n.Encoded)
 	})
@@ -422,8 +425,8 @@ func (s *slimmer) copyState(in trie.NodeReader, output string, blocks []recentBl
 	for _, older := range blocks[1:] {
 		// buffered, so an incomplete state leaves nothing behind
 		added := make([]trie.StoredNode, 0)
-		visited := &layeredSet{base: copied, added: make(map[string]struct{})}
-		err = s.walkStateIn(older.root, in, visited, func(n trie.StoredNode) error {
+		visited := newStateNodes()
+		err = s.walkState(older.root, in, copied, visited, func(n trie.StoredNode) error {
 			added = append(added, n)
 			return nil
 		})
@@ -440,11 +443,11 @@ func (s *slimmer) copyState(in trie.NodeReader, output string, blocks []recentBl
 			if err != nil {
 				return nil, err
 			}
-			copied[string(n.Hash)] = struct{}{}
 		}
+		copied.addAll(visited)
 		kept++
 	}
-	s.logf("kept the state of %d recent roots, %d nodes", kept, len(copied))
+	s.logf("kept the state of %d recent roots, %d nodes", kept, copied.count())
 	s.logf("walked %d account data tries, %d leaves that are not accounts", s.dataTries, s.codeLeaves)
 
 	return copied, nil
@@ -452,7 +455,7 @@ func (s *slimmer) copyState(in trie.NodeReader, output string, blocks []recentBl
 
 // verifyState reads the whole output back. It must hold exactly the copied nodes, each matching its hash: the
 // copy followed every child of every one of them, so the kept states are then complete.
-func (s *slimmer) verifyState(path string, copied map[string]struct{}) error {
+func (s *slimmer) verifyState(path string, copied *stateNodes) error {
 	out, err := leveldb.NewReadOnlyDB(path, readMaxOpenFiles)
 	if err != nil {
 		return err
@@ -461,8 +464,7 @@ func (s *slimmer) verifyState(path string, copied map[string]struct{}) error {
 
 	verified := 0
 	out.RangeKeys(func(key []byte, value []byte) bool {
-		_, isCopied := copied[string(key)]
-		if !isCopied || !bytes.Equal(s.hasher.Compute(string(value)), key) {
+		if !copied.has(key) || !bytes.Equal(s.hasher.Compute(string(value)), key) {
 			err = fmt.Errorf("%w: node %x", errVerifyMismatch, key)
 			return false
 		}
@@ -474,27 +476,23 @@ func (s *slimmer) verifyState(path string, copied map[string]struct{}) error {
 		return err
 	}
 	// also catches a read that stopped early, which RangeKeys does not report
-	if verified != len(copied) {
-		return fmt.Errorf("%w: %d nodes instead of %d", errVerifyMismatch, verified, len(copied))
+	if expected := copied.count(); verified != expected {
+		return fmt.Errorf("%w: %d nodes instead of %d", errVerifyMismatch, verified, expected)
 	}
 	s.logf("verified %d state nodes in the output", verified)
 
 	return nil
 }
 
-func (s *slimmer) walkState(root []byte, in trie.NodeReader, visited map[string]struct{}, onNode func(trie.StoredNode) error) error {
-	return s.walkStateIn(root, in, &layeredSet{added: visited}, onNode)
-}
+// walkState walks the accounts trie at root and the data trie of every account in it. It skips what done or
+// visited holds, and adds what it walks to visited.
+func (s *slimmer) walkState(root []byte, in trie.NodeReader, done, visited *stateNodes, onNode func(trie.StoredNode) error) error {
+	inAccounts := func(hash []byte) bool { return done.accounts.has(hash) || visited.accounts.has(hash) }
+	inData := func(hash []byte) bool { return done.data.has(hash) || visited.data.has(hash) }
 
-// walkStateIn walks the accounts trie at root and the data trie of every account in it
-func (s *slimmer) walkStateIn(root []byte, in trie.NodeReader, visited *layeredSet, onNode func(trie.StoredNode) error) error {
-	visit := func(n trie.StoredNode) error {
-		visited.added[string(n.Hash)] = struct{}{}
-		return onNode(n)
-	}
-
-	return trie.WalkStoredNodes(root, in, s.marshalizer, s.hasher, visited.has, func(n trie.StoredNode) error {
-		err := visit(n)
+	return trie.WalkStoredNodes(root, in, s.marshalizer, s.hasher, inAccounts, func(n trie.StoredNode) error {
+		visited.accounts.add(n.Hash)
+		err := onNode(n)
 		if err != nil || !n.IsLeaf {
 			return err
 		}
@@ -510,7 +508,10 @@ func (s *slimmer) walkStateIn(root []byte, in trie.NodeReader, visited *layeredS
 			s.dataTries++
 		}
 
-		err = trie.WalkStoredNodes(account.RootHash, in, s.marshalizer, s.hasher, visited.has, visit)
+		err = trie.WalkStoredNodes(account.RootHash, in, s.marshalizer, s.hasher, inData, func(n trie.StoredNode) error {
+			visited.data.add(n.Hash)
+			return onNode(n)
+		})
 		if err != nil {
 			return fmt.Errorf("data trie of account %x: %w", account.Address, err)
 		}
@@ -519,19 +520,47 @@ func (s *slimmer) walkStateIn(root []byte, in trie.NodeReader, visited *layeredS
 	})
 }
 
-type layeredSet struct {
-	base  map[string]struct{}
-	added map[string]struct{}
+type hashSet map[string]struct{}
+
+func (h hashSet) add(hash []byte) {
+	h[string(hash)] = struct{}{}
 }
 
-func (l *layeredSet) has(hash []byte) bool {
-	_, ok := l.added[string(hash)]
-	if ok {
-		return true
-	}
-	_, ok = l.base[string(hash)]
-
+func (h hashSet) has(hash []byte) bool {
+	_, ok := h[string(hash)]
 	return ok
+}
+
+// stateNodes keeps the two kinds of trie apart: contracts choose what their data tries hold, so a node there can
+// equal an accounts trie node, and only in the accounts trie does its leaf lead to another data trie.
+type stateNodes struct {
+	accounts hashSet
+	data     hashSet
+}
+
+func newStateNodes() *stateNodes {
+	return &stateNodes{accounts: make(hashSet), data: make(hashSet)}
+}
+
+func (sn *stateNodes) has(hash []byte) bool {
+	return sn.accounts.has(hash) || sn.data.has(hash)
+}
+
+func (sn *stateNodes) addAll(other *stateNodes) {
+	maps.Copy(sn.accounts, other.accounts)
+	maps.Copy(sn.data, other.data)
+}
+
+// count returns the number of distinct nodes
+func (sn *stateNodes) count() int {
+	total := len(sn.accounts)
+	for hash := range sn.data {
+		if _, ok := sn.accounts[hash]; !ok {
+			total++
+		}
+	}
+
+	return total
 }
 
 // newestFirst reads a key from the databases of several epochs, starting with the newest

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"fmt"
 	"io/fs"
@@ -310,4 +311,65 @@ func TestSlim_RefusesUnsafePaths(t *testing.T) {
 	require.NoError(t, os.Mkdir(leftover.output+partialSuffix, 0o700))
 	require.ErrorIs(t, leftover.run(), errOutputExists)
 	require.DirExists(t, leftover.output+partialSuffix)
+}
+
+// A data trie can hold the same nodes as the accounts trie. Reaching them there first must not hide the data
+// tries of the accounts they stand for.
+func TestCopyState_FollowsAccountsAlsoStoredInADataTrie(t *testing.T) {
+	t.Parallel()
+
+	hasher, err := hashingFactory.NewHasher("blake2b")
+	require.NoError(t, err)
+	marshalizer := &marshal.ProtoMarshalizer{}
+	db, err := leveldb.NewSerialDB(filepath.Join(t.TempDir(), "source"), 1, 1000, 10)
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	tsm, err := trie.NewTrieStorageManagerWithoutPruning(db)
+	require.NoError(t, err)
+
+	type entry struct{ key, value []byte }
+	commit := func(entries ...entry) []byte {
+		tr, errTrie := trie.NewTrie(tsm, marshalizer, hasher, 5)
+		require.NoError(t, errTrie)
+		for _, e := range entries {
+			require.NoError(t, tr.Update(e.key, e.value))
+		}
+		require.NoError(t, tr.Commit())
+		root, errTrie := tr.RootHash()
+		require.NoError(t, errTrie)
+		return root
+	}
+	account := func(key []byte, dataRoot []byte) entry {
+		raw, errMarshal := marshalizer.Marshal(&state.UserAccountData{Address: key, RootHash: dataRoot})
+		require.NoError(t, errMarshal)
+		return entry{key, raw}
+	}
+
+	dataRoot := commit(entry{bytes.Repeat([]byte{0x33}, 32), []byte("contract storage")})
+	first := account(bytes.Repeat([]byte{0x11}, 32), dataRoot)
+	second := account(append([]byte{0x12}, first.key[1:]...), nil)
+	// walked before the other two, and its data trie holds their leaves
+	copycat := account(make([]byte, 32), commit(first, second))
+
+	all := recentBlock{nonce: 1, root: commit(copycat, first, second)}
+	copycatOnly := recentBlock{nonce: 2, root: commit(copycat)}
+
+	for name, blocks := range map[string][]recentBlock{
+		"in the same state": {all},
+		"in an older state": {copycatOnly, all},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := &slimmer{marshalizer: marshalizer, hasher: hasher, logf: t.Logf}
+			output := filepath.Join(t.TempDir(), "out")
+			copied, errCopy := s.copyState(db, output, blocks)
+			require.NoError(t, errCopy)
+			require.NoError(t, s.verifyState(output, copied))
+
+			out, errOpen := leveldb.NewReadOnlyDB(output, 10)
+			require.NoError(t, errOpen)
+			defer func() { _ = out.Close() }()
+			_, errGet := out.Get(dataRoot)
+			require.NoError(t, errGet, "the data trie of an account is missing")
+		})
+	}
 }
