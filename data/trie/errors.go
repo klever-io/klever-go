@@ -110,3 +110,6 @@ var ErrInvalidTimeout = errors.New("invalid timeout value")
 
 // ErrInvalidMaxHardCapForMissingNodes signals that the maximum hardcap value for missing nodes is invalid
 var ErrInvalidMaxHardCapForMissingNodes = errors.New("invalid max hardcap for missing nodes")
+
+// ErrNodeHashMismatch signals that the bytes stored for a trie node do not hash to its key
+var ErrNodeHashMismatch = errors.New("stored trie node does not match its hash")

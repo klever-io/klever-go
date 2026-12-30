@@ -69,6 +69,7 @@ This creates the following executables in `./bin/`:
 - `operator` - CLI tool for blockchain operations
 - `seednode` - Network bootstrap node
 - `keygenerator` - Key generation utility
+- `dbslim` - Writes a smaller copy of a stopped node's database, see [cmd/dbslim/CLI.md](cmd/dbslim/CLI.md)
 - `connector` - Node connection provider
 - `indexer-backfill` - One-shot tool that writes `scAddresses` onto existing transaction documents
 

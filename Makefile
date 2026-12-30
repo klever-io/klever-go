@@ -210,9 +210,9 @@ benchmark: ## Run full validator benchmark (ARGS=<args>)
 # Build                                                                       #
 ###############################################################################
 
-.PHONY: build build-validator build-seednode build-operator build-keygenerator build-benchmark build-indexer-backfill clean
+.PHONY: build build-validator build-seednode build-operator build-keygenerator build-benchmark build-indexer-backfill build-dbslim clean
 
-build: build-validator build-seednode build-operator build-keygenerator build-benchmark build-indexer-backfill ## Build all binaries
+build: build-validator build-seednode build-operator build-keygenerator build-benchmark build-indexer-backfill build-dbslim ## Build all binaries
 
 build-validator: ## Build validator node binary
 	$(GOBUILD) -o ./bin/validator ./cmd/node
@@ -222,6 +222,9 @@ build-seednode: ## Build seednode binary
 
 build-operator: ## Build operator tools binary
 	$(GOBUILD) -o ./bin/operator ./cmd/operator
+
+build-dbslim: ## Build database slimming tool binary
+	$(GOBUILD) -o ./bin/dbslim ./cmd/dbslim
 
 build-keygenerator: ## Build key generator binary
 	$(GOBUILD) -o ./bin/keygenerator ./cmd/keygenerator
