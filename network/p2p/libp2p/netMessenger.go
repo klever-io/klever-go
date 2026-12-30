@@ -803,7 +803,7 @@ func (netMes *networkMessenger) CreateTopic(name string, createChannelForTopic b
 	// before Subscribe, so there is no moment in which pubsub forwards unvalidated messages
 	err := netMes.ensureTopicValidator(name)
 	if err != nil {
-		return fmt.Errorf("%w for topic %s", err, name)
+		return err
 	}
 
 	topic, err := netMes.pb.Join(name)
