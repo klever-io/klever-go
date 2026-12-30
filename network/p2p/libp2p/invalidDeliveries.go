@@ -22,6 +22,10 @@ const (
 // another originator. The deliverer did not author those bytes, so a single one is no proof
 // against it, while a peer that keeps delivering them does not validate what it forwards.
 //
+// The window is fixed: it opens at a peer's first delivery and does not slide. A peer can therefore
+// deliver up to 2*maxInvalidDeliveries-3 messages back to back around the end of a window without
+// being blacklisted, which still bounds its rate.
+//
 // Every delivery counts, also when its originator is already blacklisted: otherwise a peer could
 // flood this node at no cost with messages signed by one blacklisted identity. The price is that
 // maxInvalidDeliveries messages still blacklist a relay without a validator. This version is never

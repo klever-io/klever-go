@@ -849,7 +849,8 @@ func (netMes *networkMessenger) HasTopic(name string) bool {
 	return found
 }
 
-// HasTopicValidator returns true if the topic has a validator set
+// HasTopicValidator returns true if a message processor is registered on the topic. The permanent
+// pubsub validator every created topic has does not count.
 func (netMes *networkMessenger) HasTopicValidator(name string) bool {
 	return netMes.hasTopicProcessor(name)
 }
@@ -1039,14 +1040,20 @@ func (netMes *networkMessenger) recoverFromMessagePanic(r interface{}, topic str
 // authenticated: by the pubsub signature on gossip, by the connection itself on direct sends. A
 // connected peer that only delivered the message is blacklisted after repeated deliveries.
 func (netMes *networkMessenger) penalizeInvalidMessage(originator core.PeerID, fromConnectedPeer core.PeerID) {
-	netMes.blacklistPid(originator, core.WrongP2PMessageBlacklistDuration)
+	netMes.blacklistPid(originator, core.WrongP2PMessageBlacklistDuration, "originated a malformed message")
 
 	if fromConnectedPeer == originator || len(fromConnectedPeer) == 0 {
 		return
 	}
 	if netMes.invalidDeliveries.strike(fromConnectedPeer) {
-		netMes.blacklistPid(fromConnectedPeer, core.WrongP2PMessageBlacklistDuration)
+		netMes.blacklistPid(fromConnectedPeer, core.WrongP2PMessageBlacklistDuration, "repeatedly delivered malformed messages")
+		return
 	}
+
+	log.Trace("peer delivered a malformed message of another originator",
+		"pid", fromConnectedPeer.Pretty(),
+		"originator", originator.Pretty(),
+	)
 }
 
 func (netMes *networkMessenger) transformAndCheckMessage(pbMsg *pubsub.Message, pid core.PeerID, topic string) (p2p.MessageP2P, error) {
@@ -1077,7 +1084,7 @@ func (netMes *networkMessenger) transformAndCheckMessage(pbMsg *pubsub.Message, 
 	return msg, nil
 }
 
-func (netMes *networkMessenger) blacklistPid(pid core.PeerID, banDuration time.Duration) {
+func (netMes *networkMessenger) blacklistPid(pid core.PeerID, banDuration time.Duration, reason string) {
 	if netMes.connMonitorWrapper.PeerDenialEvaluator().IsDenied(pid) {
 		return
 	}
@@ -1087,6 +1094,7 @@ func (netMes *networkMessenger) blacklistPid(pid core.PeerID, banDuration time.D
 
 	log.Debug("blacklisted due to incompatible p2p message",
 		"pid", pid.Pretty(),
+		"reason", reason,
 		"time", banDuration,
 	)
 

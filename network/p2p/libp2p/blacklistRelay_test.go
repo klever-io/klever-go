@@ -175,6 +175,11 @@ func TestNetworkMessenger_TopicWithoutProcessorShouldNotForward(t *testing.T) {
 			require.NoError(t, mes.RegisterMessageProcessor(relayTestTopic, &mock.MessageProcessorStub{}))
 			require.NoError(t, mes.UnregisterMessageProcessor(relayTestTopic))
 		},
+		"all unregistered": func(t *testing.T, mes p2p.Messenger) {
+			require.NoError(t, mes.CreateTopic(relayTestTopic, false))
+			require.NoError(t, mes.RegisterMessageProcessor(relayTestTopic, &mock.MessageProcessorStub{}))
+			require.NoError(t, mes.UnregisterAllMessageProcessors())
+		},
 		"all unregistered and rejoined": func(t *testing.T, mes p2p.Messenger) {
 			require.NoError(t, mes.CreateTopic(relayTestTopic, false))
 			require.NoError(t, mes.RegisterMessageProcessor(relayTestTopic, &mock.MessageProcessorStub{}))
