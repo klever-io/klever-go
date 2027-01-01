@@ -84,7 +84,7 @@ jobs:
 
       - name: Create Release
         id: create_release
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           files: |
             bin/klevergo-node${{ matrix.extension }}
@@ -105,34 +105,34 @@ jobs:
         run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_ENV
 
       - name: Configure GCP service account
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: projects/1045602110429/locations/global/workloadIdentityPools/github-actions/providers/github-releases
           service_account: gh-release-uploads@common-staging-310514.iam.gserviceaccount.com
 
       - name: Upload operator files to bucket
-        uses: google-github-actions/upload-cloud-storage@6397bd7208e18d13ba2619ee21b9873edc94427a # v3.0.0
+        uses: google-github-actions/upload-cloud-storage@7098b6aca19d2b43620ba38a5c29b610ac159702 # v4.0.0
         with:
           path: 'bin/klevergo-operator${{ matrix.extension }}'
           destination: 'kleverchain-public/koperator/${{ matrix.name }}/${{ env.VERSION }}'
           predefinedAcl: 'publicRead'
 
       - name: Upload node files to bucket
-        uses: google-github-actions/upload-cloud-storage@6397bd7208e18d13ba2619ee21b9873edc94427a # v3.0.0
+        uses: google-github-actions/upload-cloud-storage@7098b6aca19d2b43620ba38a5c29b610ac159702 # v4.0.0
         with:
           path: 'bin/klevergo-node${{ matrix.extension }}'
           destination: 'kleverchain-public/knode/${{ matrix.name }}/${{ env.VERSION }}'
           predefinedAcl: 'publicRead'
 
       - name: Upload benchmark files to bucket
-        uses: google-github-actions/upload-cloud-storage@6397bd7208e18d13ba2619ee21b9873edc94427a # v3.0.0
+        uses: google-github-actions/upload-cloud-storage@7098b6aca19d2b43620ba38a5c29b610ac159702 # v4.0.0
         with:
           path: 'bin/klevergo-benchmark${{ matrix.extension }}'
           destination: 'kleverchain-public/kbenchmark/${{ matrix.name }}/${{ env.VERSION }}'
           predefinedAcl: 'publicRead'
 
       - name: Upload Klever Blockchain IDE operator files to bucket
-        uses: google-github-actions/upload-cloud-storage@6397bd7208e18d13ba2619ee21b9873edc94427a # v3.0.0
+        uses: google-github-actions/upload-cloud-storage@7098b6aca19d2b43620ba38a5c29b610ac159702 # v4.0.0
         with:
           path: 'bin/${{ matrix.name }}'
           destination: 'kleverchain-public/koperator/${{ matrix.name }}/${{ env.VERSION }}'
